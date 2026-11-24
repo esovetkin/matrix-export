@@ -31,6 +31,25 @@ pub async fn run(
     event: &EventId,
     directory: Option<&Path>,
 ) -> Result<PathBuf> {
+    run_with_auth(
+        local,
+        homeserver,
+        room,
+        event,
+        directory,
+        Auth::open_for_attachment,
+    )
+    .await
+}
+
+async fn run_with_auth(
+    local: LocalArgs,
+    homeserver: Option<Url>,
+    room: &RoomId,
+    event: &EventId,
+    directory: Option<&Path>,
+    open_auth: impl AsyncFnOnce(&Args) -> Result<Auth>,
+) -> Result<PathBuf> {
     let root = local
         .output
         .canonicalize()
@@ -38,13 +57,7 @@ pub async fn run(
     verify_private_dir(&root)?;
     let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
-    let room = snapshot
-        .rooms
-        .iter()
-        .find(|entry| entry.room.id == room)
-        .context("room is unavailable in the local archive")?;
-    let event = attachment_event(&root, room, event)?;
-    let attachment = Attachment::from_event(&event).context("no attachment on this message")?;
+    let (mut effective_event, mut attachment) = resolve_attachment(&root, &snapshot, room, event)?;
     let directory = match directory {
         Some(directory) => std::path::absolute(directory)?,
         None => dirs::download_dir()
@@ -77,17 +90,30 @@ pub async fn run(
         recover_keys: false,
         full: false,
     };
-    let auth = Auth::open_for_attachment(&args).await?;
+    let auth = open_auth(&args).await?;
+    let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
+        .context("no published Matrix archive")?;
+    if !snapshot.same_source(&current) {
+        (effective_event, attachment) = resolve_attachment(&root, &current, room, event)?;
+        if let Some(bytes) = current.retained_attachment(&root, &attachment) {
+            return save(
+                &root,
+                &directory,
+                attachment.display_name.as_deref(),
+                &bytes,
+            );
+        }
+    }
     let client = auth
         .connect(false)
         .await
         .context("opening the Matrix session saved by sync")?;
     ensure!(
-        client.homeserver().as_str() == snapshot.homeserver,
+        client.homeserver().as_str() == current.homeserver,
         "saved Matrix session uses a different homeserver"
     );
     let client = &client;
-    let bytes = download(&event, |request| async move {
+    let bytes = download(&effective_event, |request| async move {
         matrix::retry(|| async { client.media().get_media_content(&request, false).await }).await
     })
     .await
@@ -104,6 +130,22 @@ pub async fn run(
         attachment.display_name.as_deref(),
         &bytes,
     )
+}
+
+fn resolve_attachment(
+    root: &Path,
+    snapshot: &PublishedArchive,
+    room: &RoomId,
+    event: &EventId,
+) -> Result<(Event, Attachment)> {
+    let room = snapshot
+        .rooms
+        .iter()
+        .find(|entry| entry.room.id == room)
+        .context("room is unavailable in the local archive")?;
+    let event = attachment_event(root, room, event)?;
+    let attachment = Attachment::from_event(&event).context("no attachment on this message")?;
+    Ok((event, attachment))
 }
 
 fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<Event> {
@@ -247,6 +289,80 @@ mod tests {
         archive::Archive,
         matrix::{Membership, RoomInfo},
     };
+
+    #[tokio::test]
+    async fn queued_download_rejects_attachment_redacted_by_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let state = temp.path().join("state");
+        let directory = temp.path().join("downloads");
+        let account = "@alice:example.test";
+        let homeserver = Url::parse("https://example.test/").unwrap();
+        let room: RoomInfo = serde_json::from_value(json!({
+            "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
+        }))
+        .unwrap();
+        let mut archive = Archive::open(&root, account, homeserver.as_str()).unwrap();
+        let publish = |archive: &mut Archive, id, timestamp, kind, content| {
+            let run = archive
+                .start(std::slice::from_ref(&room), false, false, None)
+                .unwrap();
+            let event = Event::from_raw(
+                &room.id,
+                json!({
+                    "event_id": id, "sender": account, "origin_server_ts": timestamp,
+                    "type": kind, "content": content,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+            archive.commit_page(&run, &room.id, &[event], None).unwrap();
+            archive.publish(&run, None).unwrap().run_id
+        };
+        let before = publish(
+            &mut archive,
+            "$file",
+            1,
+            "m.room.message",
+            json!({"msgtype": "m.file", "body": "file.pdf", "url": "mxc://example.test/file"}),
+        );
+        let args = Args {
+            user: account.parse().unwrap(),
+            output: root.clone(),
+            homeserver: Some(homeserver.clone()),
+            non_interactive: true,
+            recover_keys: false,
+            full: false,
+        };
+        let sync_auth = Auth::open_at(&args, state.clone(), false).unwrap();
+        let error = run_with_auth(
+            LocalArgs {
+                user: Some(args.user),
+                output: root.clone(),
+            },
+            Some(homeserver),
+            &room.id,
+            event_id!("$file"),
+            Some(&directory),
+            async |args| {
+                assert!(Auth::open_at(args, state.clone(), false).is_err());
+                let after = publish(
+                    &mut archive,
+                    "$redaction",
+                    2,
+                    "m.room.redaction",
+                    json!({"redacts": "$file"}),
+                );
+                assert_ne!(before, after);
+                drop(sync_auth);
+                Auth::open_at(args, state, false)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "message has no readable attachment");
+        assert!(!directory.exists());
+    }
 
     #[tokio::test]
     async fn downloads_latest_same_sender_attachment_outside_archive() {
