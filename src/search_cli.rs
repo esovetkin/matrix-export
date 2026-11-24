@@ -288,10 +288,10 @@ fn visit_rows(
             rows.push(summary.row(&labels, &rooms, room, root, false, None));
         }
         rows.sort_unstable_by(|left, right| {
-            (right.when, &right.event_id, &right.room_id).cmp(&(
+            (right.when, &right.room_id, &right.event_id).cmp(&(
                 left.when,
-                &left.event_id,
                 &left.room_id,
+                &left.event_id,
             ))
         });
         return rows.into_iter().try_for_each(emit);
@@ -436,6 +436,57 @@ mod tests {
         matrix::{Event, Membership, RoomInfo, update_member_names},
         search::{advance_to, ensure_current},
     };
+
+    #[test]
+    fn collapsed_search_tie_order_is_consistent_across_query_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let account = "@alice:example.test";
+        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
+        let rooms: [RoomInfo; 2] = ["!main:example.test", "!zzz:example.test"].map(|id| {
+            serde_json::from_value(json!({"id": id, "membership": Membership::Joined})).unwrap()
+        });
+        let run = archive.start(&rooms, false, false, None).unwrap();
+        let event = |room: &OwnedRoomId, id: &str, when, body: &str| {
+            Event::from_raw(
+                room,
+                json!({
+                    "type": "m.room.message", "event_id": id, "origin_server_ts": when,
+                    "sender": account, "content": {"msgtype": "m.text", "body": body}
+                }),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let main = &rooms[0].id;
+        let other = &rooms[1].id;
+        let mut events = vec![event(main, "$z", 1, "tie pair")];
+        for i in 0..FIRST_BATCH - 1 {
+            let id = format!("$newer{i}");
+            let body = if i == 0 { "tie" } else { "tie bounded" };
+            events.push(event(main, &id, i as i64 + 2, body));
+        }
+        archive.commit_page(&run, main, &events, None).unwrap();
+        archive
+            .commit_page(&run, other, &[event(other, "$a", 1, "tie pair")], None)
+            .unwrap();
+        archive.publish(&run, None).unwrap();
+        let snapshot = archive.published_snapshot().unwrap().unwrap();
+        ensure_current(&archive, &snapshot, None).unwrap();
+        let reader = Reader::open(&root, None).unwrap();
+
+        for (query, count) in [
+            ("", FIRST_BATCH + 1),
+            ("tie", FIRST_BATCH + 1),
+            ("pair", 2),
+            ("pair OR bounded", FIRST_BATCH),
+        ] {
+            let rows = collect_rows(&reader, query, false).unwrap();
+            assert_eq!(rows.len(), count, "{query}");
+            assert_eq!(rows[count - 2].event_id, "$a", "{query}");
+            assert_eq!(rows[count - 1].event_id, "$z", "{query}");
+        }
+    }
 
     #[tokio::test]
     async fn search_orders_collapsed_roots_and_expanded_threads() {
