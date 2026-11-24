@@ -105,7 +105,7 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 | Query | Matches |
 |---|---|
 | `from:"alice"` | A case-insensitive substring of the sender's display name or Matrix ID |
-| `from:"@alice:example.org"` | Messages from that Matrix ID |
+| `from:"@alice:example.org"` | Exact, case-sensitive Matrix sender ID |
 | `room:"release planning"` | Rooms whose name contains that phrase, ignoring case |
 | `room:!room:example.org` | The room with that exact Matrix room ID |
 | `date:"2026-11-24"` | Messages on November 24 in your local time zone |

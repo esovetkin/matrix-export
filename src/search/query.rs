@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
-use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 
 use super::{
     Message, Room,
@@ -14,12 +14,17 @@ pub(crate) struct SearchQuery<'a> {
     pub text: Cow<'a, str>,
     pub lower: Option<[u8; 8]>,
     pub upper: Option<[u8; 8]>,
-    senders: Vec<String>,
+    senders: Vec<SenderFilter>,
     rooms: Vec<RoomFilter>,
 }
 
 enum RoomFilter {
     Id(String),
+    Name(String),
+}
+
+enum SenderFilter {
+    Id(OwnedUserId),
     Name(String),
 }
 
@@ -69,17 +74,24 @@ impl<'a> SearchQuery<'a> {
                         let reference = now.get_or_insert_with(&clock);
                         dates.intersect(DateRange::parse(value, reference)?);
                     }
+                    "from" => {
+                        let filter = match OwnedUserId::try_from(value) {
+                            Ok(id) => SenderFilter::Id(id),
+                            Err(_) => {
+                                let name = normalize_name(value);
+                                ensure!(!name.is_empty(), "from: needs a visible value");
+                                SenderFilter::Name(name)
+                            }
+                        };
+                        senders.push(filter);
+                    }
                     "room" if value.starts_with('!') => {
                         rooms.push(RoomFilter::Id(value.to_owned()))
                     }
                     _ => {
                         let value = normalize_name(value);
                         ensure!(!value.is_empty(), "{prefix}: needs a visible value");
-                        if prefix == "from" {
-                            senders.push(value);
-                        } else {
-                            rooms.push(RoomFilter::Name(value));
-                        }
+                        rooms.push(RoomFilter::Name(value));
                     }
                 }
                 words.push(None);
@@ -115,8 +127,10 @@ impl<'a> SearchQuery<'a> {
         })
     }
 
-    pub fn has_sender_filter(&self) -> bool {
-        !self.senders.is_empty()
+    pub fn needs_sender_names(&self) -> bool {
+        self.senders
+            .iter()
+            .any(|filter| matches!(filter, SenderFilter::Name(_)))
     }
 
     pub fn has_room_filter(&self) -> bool {
@@ -131,16 +145,20 @@ impl<'a> SearchQuery<'a> {
     }
 
     pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<OwnedRoomId, Room>) -> bool {
-        if !self.has_sender_filter() {
-            return true;
-        }
-        let sender = message.sender.to_lowercase();
-        let identity = rooms
-            .get(&message.room_id)
-            .and_then(|room| member_name(room, &message.sender))
-            .map(|name| format!("{} ({sender})", normalize_name(name)))
-            .unwrap_or(sender);
-        self.senders.iter().all(|term| identity.contains(term))
+        let mut identity = None;
+        self.senders.iter().all(|filter| match filter {
+            SenderFilter::Id(id) => message.sender == id.as_str(),
+            SenderFilter::Name(term) => identity
+                .get_or_insert_with(|| {
+                    let sender = message.sender.to_lowercase();
+                    rooms
+                        .get(&message.room_id)
+                        .and_then(|room| member_name(room, &message.sender))
+                        .map(|name| format!("{} ({sender})", normalize_name(name)))
+                        .unwrap_or(sender)
+                })
+                .contains(term),
+        })
     }
 }
 

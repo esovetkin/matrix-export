@@ -617,7 +617,7 @@ impl Reader {
         query: &SearchQuery<'_>,
         checkpoint: impl FnMut() -> Result<()>,
     ) -> Result<BTreeMap<OwnedRoomId, Room>> {
-        if !query.has_sender_filter() && !query.has_room_filter() {
+        if !query.needs_sender_names() && !query.has_room_filter() {
             return Ok(BTreeMap::new());
         }
         Ok(self

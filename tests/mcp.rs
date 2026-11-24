@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 const BIN: &str = env!("CARGO_BIN_EXE_matrix-export");
 const ACCOUNT: &str = "@alice:example.test";
 const BOB: &str = "@bob:example.test";
+const LONGER_ID: &str = "@alice:example.test.org";
 const MAIN: &str = "!main:example.test";
 const OTHER: &str = "!other:example.test";
 const SPACE: &str = "!space:example.test";
+const SENDERS: &str = "!senders:example.test";
 
 struct Client {
     child: Child,
@@ -260,6 +262,17 @@ fn publish(root: &Path, include_new: bool) {
             Vec::new(),
             "empty",
         ),
+        (
+            SENDERS,
+            json!({"id": SENDERS, "name": "Sender IDs", "membership": "joined",
+                   "member_names": {ACCOUNT: "Alice Chen", BOB: ACCOUNT}}),
+            vec![
+                event(SENDERS, "$alice", ACCOUNT, 40_010, "sender identifier"),
+                event(SENDERS, "$longer", LONGER_ID, 40_020, "sender identifier"),
+                event(SENDERS, "$bob", BOB, 40_030, "sender identifier"),
+            ],
+            "complete",
+        ),
     ] {
         events.sort_by_key(|event| event["origin_server_ts"].as_i64().unwrap());
         let file = format!("{run}-{}.jsonl", &id[1..].split(':').next().unwrap());
@@ -400,6 +413,30 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
             .collect::<std::collections::BTreeSet<_>>(),
         indexed_ids
     );
+
+    for (filter, expected) in [
+        (r#"from:"@alice:example.test""#, &["$alice"][..]),
+        ("from:@alice:example.test.org", &["$longer"][..]),
+        (r#"from:"@ALICE:example.test""#, &[][..]),
+        (r#"from:"@ALICE""#, &["$bob", "$longer", "$alice"][..]),
+        (
+            r#"from:"@alice:example.test" from:"ALICE CHEN""#,
+            &["$alice"][..],
+        ),
+    ] {
+        let query = format!(r#"{filter} "sender identifier""#);
+        let page = client.search(&query, 20, None);
+        let mcp_ids: Vec<_> = ids(&page).into_iter().map(|(_, event)| event).collect();
+        assert_eq!(mcp_ids, expected, "{query}");
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli(&config, &["search", "--query", &query])).unwrap();
+        let cli_ids: Vec<_> = rows
+            .iter()
+            .map(|row| row["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(cli_ids, expected, "{query}");
+    }
+
     assert!(ids(&client.search("room:absent", 4, None)).is_empty());
     assert_eq!(
         client.get(MAIN, "$reply")["body"],
