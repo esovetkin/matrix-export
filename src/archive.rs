@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::ruma::{OwnedRoomId, events::room::MediaSource};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -209,6 +209,15 @@ impl Attachment {
         } else {
             content
         }
+    }
+
+    pub(crate) fn same_media_source(first: &Event, second: &Event) -> bool {
+        fn descriptor(event: &Event) -> Option<serde_json::Value> {
+            let source = MediaSource::deserialize(Attachment::content(event)).ok()?;
+            serde_json::to_value(source).ok()
+        }
+
+        descriptor(first).is_some_and(|source| descriptor(second).as_ref() == Some(&source))
     }
 
     fn source_url(content: &serde_json::Value) -> &str {

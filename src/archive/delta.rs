@@ -1,5 +1,3 @@
-use matrix_sdk::ruma::events::room::MediaSource;
-
 use super::*;
 
 pub(super) const CURRENT: &str = "current";
@@ -249,11 +247,6 @@ pub(super) fn media_may_change(db: &Connection, run: &Run, previous: &Manifest) 
         [&run.id], |row| row.get(0))?)
 }
 
-fn media_source(event: &Event) -> Option<serde_json::Value> {
-    let source = MediaSource::deserialize(Attachment::content(event)).ok()?;
-    serde_json::to_value(source).ok()
-}
-
 struct HashWriter<W> {
     digest: Sha256,
     writer: W,
@@ -365,12 +358,9 @@ impl Archive {
                 let Some(mut attachment) = Attachment::from_event(&event) else {
                     continue;
                 };
-                let Some(source) = media_source(&event) else {
-                    continue;
-                };
                 let Some(path) = saved.path else { continue };
                 if saved.source == attachment.source
-                    && media_source(&old).as_ref() == Some(&source)
+                    && Attachment::same_media_source(&old, &event)
                     && maintenance::attachment_valid(&self.root, Path::new(&path))?
                 {
                     attachment.path = Some(path);

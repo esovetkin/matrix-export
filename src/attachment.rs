@@ -57,7 +57,7 @@ async fn run_with_auth(
     verify_private_dir(&root)?;
     let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
-    let (mut effective_event, mut attachment) = resolve_attachment(&root, &snapshot, room, event)?;
+    let mut attachment = resolve_attachment(&root, &snapshot, room, event)?;
     let directory = match directory {
         Some(directory) => std::path::absolute(directory)?,
         None => dirs::download_dir()
@@ -70,11 +70,11 @@ async fn run_with_auth(
         !directory.starts_with(&root),
         "download directory must be outside the archive"
     );
-    if let Some(bytes) = snapshot.retained_attachment(&root, &attachment) {
+    if let Some(bytes) = attachment.retained_bytes(&root, &snapshot) {
         return save(
             &root,
             &directory,
-            attachment.display_name.as_deref(),
+            attachment.record.display_name.as_deref(),
             &bytes,
         );
     }
@@ -94,12 +94,12 @@ async fn run_with_auth(
     let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
         .context("no published Matrix archive")?;
     if !snapshot.same_source(&current) {
-        (effective_event, attachment) = resolve_attachment(&root, &current, room, event)?;
-        if let Some(bytes) = current.retained_attachment(&root, &attachment) {
+        attachment = resolve_attachment(&root, &current, room, event)?;
+        if let Some(bytes) = attachment.retained_bytes(&root, &current) {
             return save(
                 &root,
                 &directory,
-                attachment.display_name.as_deref(),
+                attachment.record.display_name.as_deref(),
                 &bytes,
             );
         }
@@ -113,7 +113,7 @@ async fn run_with_auth(
         "saved Matrix session uses a different homeserver"
     );
     let client = &client;
-    let bytes = download(&effective_event, |request| async move {
+    let bytes = download(&attachment.event, |request| async move {
         matrix::retry(|| async { client.media().get_media_content(&request, false).await }).await
     })
     .await
@@ -127,9 +127,23 @@ async fn run_with_auth(
     save(
         &root,
         &directory,
-        attachment.display_name.as_deref(),
+        attachment.record.display_name.as_deref(),
         &bytes,
     )
+}
+
+struct ResolvedAttachment {
+    event: Event,
+    record: Attachment,
+    original_record: Option<Attachment>,
+}
+
+impl ResolvedAttachment {
+    fn retained_bytes(&self, root: &Path, snapshot: &PublishedArchive) -> Option<Vec<u8>> {
+        snapshot
+            .retained_attachment(root, &self.record)
+            .or_else(|| snapshot.retained_attachment(root, self.original_record.as_ref()?))
+    }
 }
 
 fn resolve_attachment(
@@ -137,18 +151,30 @@ fn resolve_attachment(
     snapshot: &PublishedArchive,
     room: &RoomId,
     event: &EventId,
-) -> Result<(Event, Attachment)> {
+) -> Result<ResolvedAttachment> {
     let room = snapshot
         .rooms
         .iter()
         .find(|entry| entry.room.id == room)
         .context("room is unavailable in the local archive")?;
-    let event = attachment_event(root, room, event)?;
-    let attachment = Attachment::from_event(&event).context("no attachment on this message")?;
-    Ok((event, attachment))
+    let (event, original) = attachment_event(root, room, event)?;
+    let record = Attachment::from_event(&event).context("no attachment on this message")?;
+    let original_record = original
+        .as_ref()
+        .filter(|original| Attachment::same_media_source(original, &event))
+        .and_then(Attachment::from_event);
+    Ok(ResolvedAttachment {
+        event,
+        record,
+        original_record,
+    })
 }
 
-fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<Event> {
+fn attachment_event(
+    root: &Path,
+    room: &PublishedRoom,
+    id: &EventId,
+) -> Result<(Event, Option<Event>)> {
     let mut original = None;
     let mut edits = BTreeMap::<_, Event>::new();
     room.visit_events(root, |event| {
@@ -177,9 +203,9 @@ fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<E
         != Some("m.replace")
         && let Some(edit) = edits.remove(&(original.sender.clone(), original.event_type.clone()))
     {
-        return Ok(edit);
+        return Ok((edit, Some(original)));
     }
-    Ok(original)
+    Ok((original, None))
 }
 
 pub(crate) async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
@@ -289,6 +315,98 @@ mod tests {
         archive::Archive,
         matrix::{Membership, RoomInfo},
     };
+
+    #[tokio::test]
+    async fn renamed_attachment_reuses_verified_original_with_same_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let directory = temp.path().join("downloads");
+        let account = "@alice:example.test";
+        let room: RoomInfo = serde_json::from_value(json!({
+            "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
+        }))
+        .unwrap();
+        let mut archive = Archive::open_legacy(&root, account, "https://example.test/").unwrap();
+        let run = archive
+            .start(std::slice::from_ref(&room), true, false, None)
+            .unwrap();
+        let plain = json!({"url": "mxc://example.test/plain"});
+        let encrypted = |iv| {
+            json!({"file": {
+                "url": "mxc://example.test/encrypted",
+                "key": {"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR",
+                        "k": "AA", "ext": true},
+                "iv": iv, "hashes": {"sha256": "AA"}, "v": "v2",
+            }})
+        };
+        let cases = [
+            ("plain", plain.clone(), plain, true),
+            ("encrypted", encrypted("AA"), encrypted("AA"), true),
+            ("changed-iv", encrypted("AA"), encrypted("AQ"), false),
+        ];
+        let make_event = |id, timestamp, content| {
+            Event::from_raw(
+                &room.id,
+                json!({
+                    "event_id": id, "sender": account, "origin_server_ts": timestamp,
+                    "type": "m.room.message", "content": content,
+                }),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut events = Vec::new();
+        for (name, original, edited, _) in &cases {
+            let id = format!("${name}");
+            let file = |mut source: serde_json::Value, filename: String| {
+                source["msgtype"] = json!("m.file");
+                source["body"] = json!(filename);
+                source
+            };
+            let original = make_event(id.clone(), 0, file(original.clone(), "original.pdf".into()));
+            let mut record = Attachment::from_event(&original).unwrap();
+            record.path = Some(archive.write_attachment(&run, name.as_bytes()).unwrap());
+            archive.save_attachment(&run, &record).unwrap();
+            events.push(original);
+            events.push(make_event(
+                format!("${name}-edit"),
+                1,
+                json!({
+                    "msgtype": "m.text", "body": "* edited",
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": id},
+                    "m.new_content": file(edited.clone(), format!("{name}.pdf")),
+                }),
+            ));
+        }
+        archive.commit_page(&run, &room.id, &events, None).unwrap();
+        let manifest = archive.publish(&run, None).unwrap();
+        assert!(manifest.media_index.is_some());
+        drop(archive);
+        fs::remove_file(root.join(".export/staging.sqlite3")).unwrap();
+        for (name, _, _, reusable) in cases {
+            let event = EventId::parse(format!("${name}")).unwrap();
+            let result = run_with_auth(
+                LocalArgs {
+                    user: None,
+                    output: root.clone(),
+                },
+                None,
+                &room.id,
+                &event,
+                Some(&directory),
+                async |_| bail!("Matrix session required"),
+            )
+            .await;
+            if reusable {
+                let saved = result.unwrap();
+                assert_eq!(saved, directory.join(format!("{name}.pdf")));
+                assert_eq!(fs::read(saved).unwrap(), name.as_bytes());
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "Matrix session required");
+                assert!(!directory.join(format!("{name}.pdf")).exists());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn queued_download_rejects_attachment_redacted_by_sync() {
@@ -414,7 +532,8 @@ mod tests {
         archive.commit_page(&run, &room.id, &events, None).unwrap();
         archive.publish(&run, None).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
-        let event = attachment_event(&root, &snapshot.rooms[0], event_id!("$original")).unwrap();
+        let (event, _) =
+            attachment_event(&root, &snapshot.rooms[0], event_id!("$original")).unwrap();
         assert_eq!(event.event_id, "$replacement");
         let attachment = Attachment::from_event(&event).unwrap();
         let bytes = download(&event, |request| {
