@@ -60,6 +60,13 @@ unsafe extern "C" {
         error: Output,
         context: *mut c_void,
     ) -> i32;
+    fn mx_term_count(
+        db: *mut c_void,
+        term: Input<'_>,
+        count: *mut u64,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
     fn mx_mutate(
         db: *mut c_void,
         terms: *const Input<'_>,
@@ -203,6 +210,20 @@ impl Reader {
 
     pub fn state(&self, key: &str) -> Result<State> {
         self.0.state(key)
+    }
+
+    pub fn term_count(&self, term: &str) -> Result<u64> {
+        let mut count = 0;
+        native(|error, context| unsafe {
+            mx_term_count(
+                self.0.ptr.as_ptr(),
+                term.as_bytes().into(),
+                &mut count,
+                error,
+                context,
+            )
+        })?;
+        Ok(count)
     }
 
     pub fn query(&self, query: Query<'_>) -> Result<Vec<Vec<u8>>> {

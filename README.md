@@ -63,7 +63,7 @@ Load `matrix-export.el` in Emacs 27 or later and run `M-x matrix-export`. If the
 
 The list opens in threaded view with all messages. The room column shows a space path when the archived room metadata includes one. The mode uses the same local index as the TUI and works offline. Results appear as they arrive, so you can browse the newest rows while older rows are still loading.
 
-Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. A search in this view shows the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
+Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. Thread messages show their position and the total, such as `[1/15]`. Press **Tab** on a thread to fold or unfold its replies. Threads stay folded when results refresh. A search in this view includes the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
 
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 

@@ -27,6 +27,15 @@ struct Row {
     room: String,
     thread: String,
     reply: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_info: Option<ThreadPosition>,
+}
+
+#[derive(Serialize)]
+struct ThreadPosition {
+    root: OwnedEventId,
+    position: u64,
+    total: u64,
 }
 
 #[derive(Serialize)]
@@ -176,6 +185,7 @@ impl Summary {
         room_id: OwnedRoomId,
         event_id: OwnedEventId,
         reply: bool,
+        thread_info: Option<ThreadPosition>,
     ) -> Row {
         Row {
             room: labels
@@ -191,6 +201,7 @@ impl Summary {
             from: single_line(&self.from),
             thread: self.preview,
             reply,
+            thread_info,
         }
     }
 }
@@ -261,7 +272,7 @@ fn visit_rows(
                 .message(&room, &root)?
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
-            rows.push(summary.row(&labels, &rooms, room, root, false));
+            rows.push(summary.row(&labels, &rooms, room, root, false, None));
         }
         rows.sort_unstable_by(|left, right| {
             (right.when, &right.event_id, &right.room_id).cmp(&(
@@ -285,11 +296,29 @@ fn visit_rows(
                 Some(message) if message.event_id != root => reader.message(&room, &root)?,
                 root_message => root_message,
             };
+            let total = if has_replies {
+                reader.thread_size(&room, &root)? + u64::from(root_message.is_none())
+            } else {
+                1
+            };
+            let position = |position| ThreadPosition {
+                root: root.clone(),
+                position,
+                total,
+            };
             let summary = root_message
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
-            emit(summary.row(&labels, &rooms, room.clone(), root.clone(), false))?;
-            if has_replies {
+            emit(summary.row(
+                &labels,
+                &rooms,
+                room.clone(),
+                root.clone(),
+                false,
+                (total > 1).then(|| position(1)),
+            ))?;
+            if total > 1 {
+                let mut number = 2;
                 let mut page = reader.timeline(&room, Some(&root), Page::First)?;
                 loop {
                     let next = if page.1 {
@@ -303,7 +332,15 @@ fn visit_rows(
                     };
                     for reply in page.0 {
                         let event = reply.event_id.clone();
-                        emit(Summary::from(reply).row(&labels, &rooms, room.clone(), event, true))?;
+                        emit(Summary::from(reply).row(
+                            &labels,
+                            &rooms,
+                            room.clone(),
+                            event,
+                            true,
+                            Some(position(number)),
+                        ))?;
+                        number += 1;
                     }
                     match next {
                         Some(next) => page = next,
@@ -477,6 +514,7 @@ mod tests {
         assert_eq!(all.last().unwrap().event_id, "$root");
         assert!(all.windows(2).all(|pair| pair[0].when > pair[1].when));
         assert!(all.iter().all(|row| row.room == "Projects/Release"));
+        assert!(all.iter().all(|row| row.thread_info.is_none()));
         let hits = collect_rows(&reader, "needle", false).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].event_id, "$root");
@@ -499,6 +537,25 @@ mod tests {
                 ("$reply1", true),
                 ("$reply2", true),
                 ("$message520", false),
+            ]
+        );
+        assert_eq!(
+            expanded
+                .iter()
+                .take(6)
+                .map(|row| row.thread_info.as_ref().map(|info| (
+                    info.root.as_str(),
+                    info.position,
+                    info.total,
+                )))
+                .collect::<Vec<_>>(),
+            [
+                Some(("$missing", 1, 2)),
+                Some(("$missing", 2, 2)),
+                Some(("$root", 1, 3)),
+                Some(("$root", 2, 3)),
+                Some(("$root", 3, 3)),
+                None,
             ]
         );
         let expanded_hits = collect_rows(&reader, "needle", true).unwrap();

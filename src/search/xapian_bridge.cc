@@ -93,6 +93,13 @@ int mx_read(void* db, bool writable, mx_slice key, uint64_t* revision, uint64_t*
     });
 }
 
+int mx_term_count(void* db, mx_slice term, uint64_t* count,
+                  mx_output error, void* context) noexcept {
+    return guarded(error, context, [&] {
+        *count = static_cast<Xapian::Database*>(db)->get_termfreq(get(term));
+    });
+}
+
 int mx_mutate(void* db, const mx_slice* terms, size_t count, mx_slice sort,
               mx_slice body, mx_slice data, mx_output error, void* context) noexcept {
     return guarded(error, context, [&] {

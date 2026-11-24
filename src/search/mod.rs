@@ -572,6 +572,10 @@ impl Reader {
         }
     }
 
+    pub fn thread_size(&self, room: &RoomId, root: &EventId) -> Result<u64> {
+        self.db.term_count(&thread_key(room, root))
+    }
+
     pub fn timeline(
         &self,
         room: &RoomId,

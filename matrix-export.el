@@ -32,6 +32,7 @@
 (defvar-local matrix-export--sync-log-owner nil)
 (defvar-local matrix-export--query "")
 (defvar-local matrix-export--threaded nil)
+(defvar-local matrix-export--folded-threads nil)
 (defvar-local matrix-export--command nil)
 (defvar-local matrix-export--status "")
 
@@ -139,13 +140,56 @@
     ""))
 
 (defun matrix-export--tabulated-row (row)
-  (list (cons (alist-get 'room_id row) (alist-get 'event_id row))
-        (vector (propertize (matrix-export--date (alist-get 'when row)) 'face 'shadow)
-                (propertize (or (alist-get 'display_name row) (alist-get 'from row))
-                            'face 'font-lock-variable-name-face)
-                (propertize (alist-get 'room row) 'face 'font-lock-type-face)
-                (concat (when (eq (alist-get 'reply row) t) "  -> ")
-                        (alist-get 'thread row)))))
+  (let* ((room (alist-get 'room_id row))
+         (thread (alist-get 'thread_info row))
+         (label (concat (when (eq (alist-get 'reply row) t) "  -> ")
+                        (when thread (format "[%d/%d] " (alist-get 'position thread)
+                                             (alist-get 'total thread)))
+                        (alist-get 'thread row))))
+    (when thread
+      (put-text-property 0 (length label) 'matrix-export-thread
+                         (cons room (alist-get 'root thread)) label))
+    (list (cons room (alist-get 'event_id row))
+          (vector (propertize (matrix-export--date (alist-get 'when row)) 'face 'shadow)
+                  (propertize (or (alist-get 'display_name row) (alist-get 'from row))
+                              'face 'font-lock-variable-name-face)
+                  (propertize (alist-get 'room row) 'face 'font-lock-type-face)
+                  label))))
+
+(defun matrix-export--thread-key (entry)
+  (when entry
+    (get-text-property 0 'matrix-export-thread (aref entry 3))))
+
+(defun matrix-export--print-row (id entry)
+  (let ((thread (matrix-export--thread-key entry)))
+    (unless (and thread (not (equal thread id))
+                 (gethash thread matrix-export--folded-threads))
+      (tabulated-list-print-entry id entry))))
+
+(defun matrix-export-toggle-thread ()
+  "Fold or unfold the thread at point."
+  (interactive)
+  (when-let* ((thread (and matrix-export--threaded
+                          (matrix-export--thread-key (tabulated-list-get-entry)))))
+    (beginning-of-line)
+    (while (and (not (bobp)) (not (equal thread (tabulated-list-get-id))))
+      (forward-line -1))
+    (let ((root (list thread (tabulated-list-get-entry)))
+          (inhibit-read-only t))
+      (save-excursion
+        (forward-line 1)
+        (if (gethash thread matrix-export--folded-threads)
+            (let ((replies (cdr (member root tabulated-list-entries))))
+              (remhash thread matrix-export--folded-threads)
+              (while (equal thread (matrix-export--thread-key (cadar replies)))
+                (apply #'tabulated-list-print-entry (pop replies))))
+          (puthash thread t matrix-export--folded-threads)
+          (let ((start (point)))
+            (while (equal thread (matrix-export--thread-key (tabulated-list-get-entry)))
+              (forward-line 1))
+            (delete-region start (point)))))
+      (set-buffer-modified-p nil)
+      (matrix-export--refresh-selection))))
 
 (defun matrix-export--refresh-selection ()
   (hl-line-highlight)
@@ -292,9 +336,12 @@
 
 (defun matrix-export--track-selection ()
   (setq-local hl-line-sticky-flag t
+              tabulated-list-printer #'matrix-export--print-row
               hl-line-range-function #'matrix-export--row-range
               mode-line-process '(:eval (concat matrix-export--status
                                                 (when matrix-export--sync-process " · Syncing…"))))
+  (unless matrix-export--folded-threads
+    (setq matrix-export--folded-threads (make-hash-table :test 'equal)))
   (hl-line-mode 1)
   (when (buffer-live-p matrix-export--preview)
     (let ((owner (current-buffer)))
@@ -421,13 +468,15 @@
 
 (define-key matrix-export-search-mode-map (kbd "q") #'matrix-export--quit-search)
 (define-key matrix-export-search-mode-map (kbd "t") #'matrix-export-toggle-threads)
+(define-key matrix-export-search-mode-map (kbd "TAB") #'matrix-export-toggle-thread)
+(define-key matrix-export-search-mode-map (kbd "<tab>") #'matrix-export-toggle-thread)
 (define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
 (define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
 
 (define-derived-mode matrix-export-search-mode tabulated-list-mode "Matrix Search"
   "Browse and search Matrix messages and thread roots."
   (setq tabulated-list-format
-        [("When" 17 nil) ("From" 27 nil) ("Space/Room" 30 nil) ("Thread" 0 nil)]
+        [("When" 17 nil) ("From" 18 nil) ("Space/Room" 30 nil) ("Thread" 0 nil)]
         tabulated-list-padding 2
         matrix-export--threaded t)
   (add-hook 'kill-buffer-hook #'matrix-export--cancel nil t)
