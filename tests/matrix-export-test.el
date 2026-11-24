@@ -1,5 +1,6 @@
 ;;; matrix-export-test.el --- Matrix search tests -*- lexical-binding: t; -*-
 
+(require 'cl-lib)
 (require 'ert)
 (require 'matrix-export)
 
@@ -34,4 +35,51 @@
           (let ((matrix-export--read-state nil))
             (matrix-export--load-read-state)
             (should (gethash id (cdr matrix-export--read-state)))))
+      (delete-directory directory t))))
+
+(ert-deftest matrix-export-failed-search-clears-actionable-results ()
+  (let* ((directory (make-temp-file "matrix-search-state-" t))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (matrix-export-search-history nil)
+         (row '((room_id . "!room:example.test") (event_id . "$message")
+                (from . "Alice") (room . "Example") (thread . "Message"))))
+    (unwind-protect
+        (with-temp-buffer
+          (matrix-export-search-mode)
+          (setq matrix-export--command
+                (list "/bin/sh" "-c"
+                      "case \"$4\" in
+                         --query=date:bad-date) exit 1 ;;
+                         --query=partial) printf '%s\\n' \"$1\"; exit 1 ;;
+                         *) printf '%s\\n' \"$1\" ;;
+                       esac"
+                      "matrix-export-test" (json-serialize (vector row))))
+          (cl-labels ((search-for (query)
+                        (cl-letf (((symbol-function 'read-string) (lambda (&rest _) query)))
+                          (call-interactively (key-binding (kbd "s"))))
+                        (let ((deadline (+ (float-time) 5)))
+                          (while (and matrix-export--process (< (float-time) deadline))
+                            (accept-process-output nil 0.1)))
+                        (should-not matrix-export--process)
+                        (goto-char (point-min)))
+                      (check-cleared ()
+                        (should (equal matrix-export--status " Request failed"))
+                        (should-not tabulated-list-entries)
+                        (should-not (tabulated-list-get-id))
+                        (call-interactively (key-binding (kbd "r")))
+                        (should-not (file-exists-p matrix-export-read-state-file))))
+            (dolist (query '("date:bad-date" "partial"))
+              (search-for "")
+              (should (equal (tabulated-list-get-id) '("!room:example.test" . "$message")))
+              (search-for query)
+              (check-cleared))
+            (search-for "")
+            (should (tabulated-list-get-id))
+            (cl-letf (((symbol-function 'make-process)
+                       (lambda (&rest _) (error "Could not launch test command"))))
+              (should-error (search-for "failed launch")))
+            (check-cleared)))
       (delete-directory directory t))))

@@ -154,6 +154,10 @@
       (error
        (kill-buffer output)
        (kill-buffer errors)
+       (when on-error
+         (funcall on-error)
+         (setq matrix-export--status " Request failed")
+         (force-mode-line-update))
        (signal (car problem) (cdr problem))))))
 
 (defun matrix-export--date (milliseconds)
@@ -411,6 +415,12 @@
                 (if loading " · Loading…" "")))
   (force-mode-line-update))
 
+(defun matrix-export--clear-results ()
+  (matrix-export--reset-unread-replies)
+  (setq tabulated-list-entries nil)
+  (tabulated-list-print)
+  (matrix-export--refresh-selection))
+
 (defun matrix-export-refresh ()
   "Reload the current Matrix search."
   (interactive)
@@ -425,10 +435,7 @@
              (when matrix-export--threaded (list "--threads")))
      (lambda (_)
        (when first
-         (matrix-export--reset-unread-replies)
-         (setq tabulated-list-entries nil)
-         (tabulated-list-print)
-         (matrix-export--refresh-selection))
+         (matrix-export--clear-results))
        (matrix-export--result-status count nil))
      (lambda (rows)
        (when first
@@ -458,12 +465,7 @@
          (matrix-export--result-status count t)
          (when (and first-batch (get-buffer-window (current-buffer)))
            (redisplay))))
-     (lambda ()
-       (unless first
-         (matrix-export--reset-unread-replies)
-         (setq tabulated-list-entries nil)
-         (tabulated-list-print)
-         (matrix-export--refresh-selection))))))
+     #'matrix-export--clear-results)))
 
 (defun matrix-export-toggle-threads ()
   "Toggle grouping by thread and sorting by latest activity."
