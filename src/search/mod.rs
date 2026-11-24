@@ -669,6 +669,48 @@ impl Reader {
         self.db.term_count(&thread_key(room, root))
     }
 
+    pub fn room_context(
+        &self,
+        room: &RoomId,
+        older_from: &EventId,
+        newer_from: &EventId,
+    ) -> Result<(Option<Message>, Option<Message>)> {
+        let boundary = |event| {
+            self.message(room, event)?
+                .map(|message| message.sort_key())
+                .context("context message is unavailable in the local index")
+        };
+        let upper = boundary(older_from)?;
+        let mut lower = if older_from == newer_from {
+            upper.clone()
+        } else {
+            boundary(newer_from)?
+        };
+        lower.push(0);
+        let room = room_key(room);
+        let terms = &[MESSAGE, &room];
+        let older = self
+            .query::<Message>(Query {
+                terms,
+                upper: &upper,
+                order: Order::Newest,
+                limit: 2,
+                ..Query::default()
+            })?
+            .into_iter()
+            .find(|message| message.event_id != older_from);
+        let newer = self
+            .query(Query {
+                terms,
+                lower: &lower,
+                limit: 1,
+                ..Query::default()
+            })?
+            .into_iter()
+            .next();
+        Ok((older, newer))
+    }
+
     pub fn timeline(
         &self,
         room: &RoomId,

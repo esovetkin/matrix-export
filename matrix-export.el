@@ -65,6 +65,8 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 (defvar-local matrix-export--folded-threads nil)
 (defvar-local matrix-export--unread-replies nil)
 (defvar-local matrix-export--unread-reply-threads nil)
+(defvar-local matrix-export--context-bounds nil)
+(defvar-local matrix-export--context-entries nil)
 (defvar-local matrix-export--command nil)
 (defvar-local matrix-export--status "")
 
@@ -255,7 +257,8 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defun matrix-export--refresh-unread-rows (ids &optional roots)
   (save-excursion
-    (if (and (null roots) (= (hash-table-count ids) 1) (gethash (tabulated-list-get-id) ids))
+    (if (and (null matrix-export--context-entries)
+             (null roots) (= (hash-table-count ids) 1) (gethash (tabulated-list-get-id) ids))
         (matrix-export--refresh-unread-row (line-beginning-position) (line-beginning-position 2))
       (goto-char (point-min))
       (let ((matches (lambda (_ id) (or (gethash id ids) (and roots (gethash id roots)))))
@@ -311,9 +314,10 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
             (end (region-end))
             ids)
         (if (and (= start (point-min)) (= end (point-max)))
-            (dolist (entry tabulated-list-entries)
-              (unless (string-empty-p (aref (cadr entry) 1))
-                (push (car entry) ids)))
+            (dolist (entries (list tabulated-list-entries matrix-export--context-entries))
+              (dolist (entry entries)
+                (unless (string-empty-p (aref (cadr entry) 1))
+                  (push (car entry) ids))))
           (save-excursion
             (goto-char start)
             (while (< (point) end)
@@ -350,9 +354,14 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (and (not (string-empty-p (aref entry 1)))
        (not (gethash id (cdr matrix-export--read-state)))))
 
+(defun matrix-export--context-group (entry)
+  (when entry
+    (get-text-property 0 'matrix-export-context (aref entry 3))))
+
 (defun matrix-export--row-unread-p (id entry)
   (or (matrix-export--message-unread-p id entry)
-      (and (gethash id matrix-export--folded-threads)
+      (and (not (matrix-export--context-group entry))
+           (gethash id matrix-export--folded-threads)
            (gethash id matrix-export--unread-replies))))
 
 (defun matrix-export--reset-unread-replies ()
@@ -418,6 +427,99 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (hl-line-highlight)
   (matrix-export--follow-selection))
 
+(defun matrix-export--row-group (&optional position)
+  (let ((entry (tabulated-list-get-entry position)))
+    (when entry
+      (or (matrix-export--context-group entry)
+          (matrix-export--thread-key entry)
+          (tabulated-list-get-id position)))))
+
+(defun matrix-export--insert-context-row (row group seen)
+  (when row
+    (let* ((record (matrix-export--tabulated-row row))
+           (id (car record))
+           (entry (cadr record)))
+      (unless (gethash id seen)
+        (aset entry 3 (propertize (concat "  [Context] " (aref entry 3))
+                                 'matrix-export-context group))
+        (matrix-export--print-row id entry)
+        (push record matrix-export--context-entries)
+        (puthash id t seen)
+        t))))
+
+(defun matrix-export--insert-room-context (group older newer)
+  (let ((selection (copy-marker (point) t))
+        (seen (make-hash-table :test 'equal))
+        (inhibit-read-only t)
+        start added)
+    (unwind-protect
+        (progn
+          (beginning-of-line)
+          (while (and (not (bobp))
+                      (equal group (matrix-export--row-group (line-beginning-position 0))))
+            (forward-line -1))
+          (setq start (point))
+          (while (and (not (eobp)) (equal group (matrix-export--row-group)))
+            (puthash (tabulated-list-get-id) t seen)
+            (forward-line 1))
+          (setq added (matrix-export--insert-context-row older group seen))
+          (goto-char start)
+          (setq added (or (matrix-export--insert-context-row newer group seen) added))
+          (set-buffer-modified-p nil))
+      (goto-char selection)
+      (set-marker selection nil))
+    (matrix-export--refresh-selection)
+    added))
+
+(defun matrix-export-expand-room-context ()
+  "Add the next older and newer messages from the selected message's room."
+  (interactive)
+  (let ((id (matrix-export--message-row-id))
+        (group (matrix-export--row-group)))
+    (unless id
+      (user-error "Select an archived message to expand its room context"))
+    (let* ((bounds (alist-get group matrix-export--context-bounds nil nil #'equal))
+           (older-from (or (car bounds) (cdr id)))
+           (newer-from (or (cdr bounds) (cdr id)))
+           (entries tabulated-list-entries)
+           (command matrix-export--command)
+           (context
+            (with-temp-buffer
+              (let ((status (apply #'process-file (car command) nil '(t t) nil
+                                   (append (cdr command)
+                                           (list "context" (concat "--room=" (car id))
+                                                 (concat "--event=" (cdr id))
+                                                 (concat "--older-from=" older-from)
+                                                 (concat "--newer-from=" newer-from))))))
+                (unless (eq status 0)
+                  (user-error "%s" (string-trim (buffer-string))))
+                (goto-char (point-min))
+                (json-parse-buffer :object-type 'alist :null-object nil)))))
+      (when (and (eq entries tabulated-list-entries) (equal group (matrix-export--row-group)))
+        (let ((older (alist-get 'older context))
+              (newer (alist-get 'newer context)))
+          (setf (alist-get group matrix-export--context-bounds nil nil #'equal)
+                (cons (or (alist-get 'event_id older) older-from)
+                      (or (alist-get 'event_id newer) newer-from)))
+          (unless (matrix-export--insert-room-context group older newer)
+            (message (if (or older newer) "Adjacent room messages are already shown"
+                       "No more messages in this room"))))))))
+
+(defun matrix-export--append-search-rows (entries)
+  (save-excursion
+    (goto-char (point-max))
+    (when-let* ((thread (matrix-export--thread-key (cadar entries))))
+      (while (and (not (bobp))
+                  (equal thread (matrix-export--context-group
+                                 (tabulated-list-get-entry (line-beginning-position 0)))))
+        (forward-line -1))
+      (while (equal thread (matrix-export--thread-key (cadar entries)))
+        (apply tabulated-list-printer (pop entries))))
+    (goto-char (point-max))
+    (dolist (entry entries)
+      (apply tabulated-list-printer entry))
+    (set-buffer-modified-p nil)))
+
 (defun matrix-export--result-status (count loading)
   (setq matrix-export--status
         (format " %s%d %s%s" (if matrix-export--threaded "Threaded · " "")
@@ -427,7 +529,9 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defun matrix-export--clear-results ()
   (matrix-export--reset-unread-replies)
-  (setq tabulated-list-entries nil)
+  (setq tabulated-list-entries nil
+        matrix-export--context-bounds nil
+        matrix-export--context-entries nil)
   (tabulated-list-print)
   (matrix-export--refresh-selection))
 
@@ -457,13 +561,11 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
          (if first
              (progn
                (setq first nil
+                     matrix-export--context-bounds nil
+                     matrix-export--context-entries nil
                      tabulated-list-entries entries)
                (tabulated-list-print t))
-           (save-excursion
-             (goto-char (point-max))
-             (dolist (entry entries)
-               (apply tabulated-list-printer entry))
-             (set-buffer-modified-p nil))
+           (matrix-export--append-search-rows entries)
            (setcdr tail entries))
          (when continued
            (let ((ids (make-hash-table :test 'equal)))
@@ -799,6 +901,7 @@ An empty query shows all messages."
 (define-key matrix-export-search-mode-map (kbd "<tab>") #'matrix-export-toggle-thread)
 (define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
 (define-key matrix-export-search-mode-map (kbd "r") #'matrix-export-mark-read)
+(define-key matrix-export-search-mode-map (kbd "n") #'matrix-export-expand-room-context)
 (define-key matrix-export-search-mode-map (kbd "v") #'matrix-export-view-attachment)
 (define-key matrix-export-search-mode-map (kbd "o") #'matrix-export-open-in-element)
 (define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)

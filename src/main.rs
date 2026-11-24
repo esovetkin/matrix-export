@@ -96,6 +96,17 @@ enum Command {
         #[arg(long)]
         event: OwnedEventId,
     },
+    /// Read the neighboring messages in the same room as JSON
+    Context {
+        #[arg(long)]
+        room: OwnedRoomId,
+        #[arg(long)]
+        event: OwnedEventId,
+        #[arg(long)]
+        older_from: Option<OwnedEventId>,
+        #[arg(long)]
+        newer_from: Option<OwnedEventId>,
+    },
     /// Download one archived message's attachment outside the archive
     Attachment {
         #[arg(long)]
@@ -290,6 +301,18 @@ fn run_local(cli: &Cli) -> Result<()> {
         Some(Command::Message { room, event }) => {
             search_cli::message(&local.output, account, room, event)
         }
+        Some(Command::Context {
+            room,
+            event,
+            older_from,
+            newer_from,
+        }) => search_cli::context(
+            &local.output,
+            account,
+            room,
+            older_from.as_deref().unwrap_or(event),
+            newer_from.as_deref().unwrap_or(event),
+        ),
         Some(Command::Attachment {
             room,
             event,

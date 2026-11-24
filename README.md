@@ -105,6 +105,8 @@ The list opens in threaded view with all messages. The room column shows a space
 
 Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. Thread messages show their position and the total, such as `[1/15]`. Press **Tab** on a thread to fold or unfold its replies. Threads stay folded when results refresh. A search in this view includes the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
 
+Press **n** in the results list to show the neighboring messages from the selected message’s room, including messages outside the thread or search. Newer context appears above the result group and older context below it. Each press expands the context one message farther in both directions.
+
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 
 Press **v** on a message in the results or preview to choose a viewer, download its attachment in the background, and open the file. Press Enter at the viewer prompt to use the suggested system opener. Set `matrix-export-download-directory` to change where the files are saved. If you signed in using `--homeserver`, set `matrix-export-homeserver` to the same URL.

@@ -469,6 +469,31 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     assert_eq!(rows[1]["event_id"], "$root");
     assert_eq!(rows[1]["display_name"], "Alice Chen");
     assert_eq!(rows[2]["thread_info"]["position"], 2);
+    let context: Value = serde_json::from_slice(&cli(
+        &config,
+        &["context", "--room", MAIN, "--event", "$reply"],
+    ))
+    .unwrap();
+    assert_eq!(context["older"]["event_id"], "$root");
+    assert_eq!(context["newer"]["event_id"], "$tie");
+    assert_eq!(context["newer"]["room_id"], MAIN);
+    let context: Value = serde_json::from_slice(&cli(
+        &config,
+        &[
+            "context",
+            "--room",
+            MAIN,
+            "--event",
+            "$reply",
+            "--older-from",
+            "$root",
+            "--newer-from",
+            "$tie",
+        ],
+    ))
+    .unwrap();
+    assert!(context["older"].is_null());
+    assert_eq!(context["newer"]["event_id"], "$redacted");
     let json = cli(&config, &["search", "--threads", "--query", date_query]);
     assert_eq!(serde_json::from_slice::<Vec<Value>>(&json).unwrap(), rows);
     let mixed_query =

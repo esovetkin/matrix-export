@@ -51,6 +51,12 @@ struct Detail {
     body: String,
 }
 
+#[derive(Serialize)]
+struct RoomContext {
+    older: Option<Row>,
+    newer: Option<Row>,
+}
+
 pub fn search(
     root: &Path,
     account: Option<&str>,
@@ -99,6 +105,30 @@ fn ensure_current_reader(root: &Path, account: Option<&str>, reader: &Reader) ->
 pub fn message(root: &Path, account: Option<&str>, room: &RoomId, event: &EventId) -> Result<()> {
     write_json(&with_reader(root, account, |reader| {
         message_detail(reader, room, event)
+    })?)
+}
+
+pub fn context(
+    root: &Path,
+    account: Option<&str>,
+    room: &RoomId,
+    older_from: &EventId,
+    newer_from: &EventId,
+) -> Result<()> {
+    write_json(&with_reader(root, account, |reader| {
+        let (older, newer) = reader.room_context(room, older_from, newer_from)?;
+        let rooms = reader.rooms()?;
+        let labels = room_labels(&rooms);
+        let rooms = rooms.iter().map(|room| (&*room.info.id, room)).collect();
+        let row = |message: Message| {
+            let room = message.room_id.clone();
+            let event = message.event_id.clone();
+            Summary::from(message).row(&labels, &rooms, room, event, false, None)
+        };
+        Ok(RoomContext {
+            older: older.map(row),
+            newer: newer.map(row),
+        })
     })?)
 }
 

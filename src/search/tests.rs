@@ -515,6 +515,19 @@ fn chronological_paging_and_long_ids_round_trip() {
             .windows(2)
             .all(|pair| pair[0].sort_key() > pair[1].sort_key())
     );
+    let (older, newer) = reader
+        .room_context(&long, &events[50].event_id, &events[50].event_id)
+        .unwrap();
+    assert_eq!(older.unwrap().event_id, events[49].event_id);
+    assert_eq!(newer.unwrap().event_id, events[51].event_id);
+    let (older, newer) = reader
+        .room_context(
+            &long,
+            &events[0].event_id,
+            &events[events.len() - 1].event_id,
+        )
+        .unwrap();
+    assert!(older.is_none() && newer.is_none());
 }
 
 #[test]
