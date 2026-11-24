@@ -135,6 +135,7 @@ int mx_query(void* db, mx_slice text, const mx_slice* terms, size_t term_count,
                 Xapian::QueryParser::FLAG_PHRASE | Xapian::QueryParser::FLAG_BOOLEAN |
                 Xapian::QueryParser::FLAG_CJK_NGRAM);
         }
+        if (limit == 0) return;
         for (size_t i = 0; i < term_count; ++i) {
             query = Xapian::Query(Xapian::Query::OP_FILTER, query, Xapian::Query(get(terms[i])));
         }

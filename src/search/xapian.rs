@@ -252,6 +252,14 @@ impl Reader {
         Ok(count)
     }
 
+    pub fn validate_query(&self, text: &str) -> Result<()> {
+        self.query(Query {
+            text,
+            ..Query::default()
+        })?;
+        Ok(())
+    }
+
     pub fn query(&self, query: Query<'_>) -> Result<Vec<Vec<u8>>> {
         let terms: Vec<_> = query
             .terms

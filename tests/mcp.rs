@@ -511,6 +511,31 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     }
 
     assert!(ids(&client.search("room:absent", 4, None)).is_empty());
+    let valid_missing_room = "alpha AND beta room:absent";
+    assert!(ids(&client.search(valid_missing_room, 4, None)).is_empty());
+    assert_eq!(
+        cli(&config, &["search", "--query", valid_missing_room]),
+        b"[]\n"
+    );
+    for query in [
+        "alpha AND (beta OR) room:project",
+        "alpha AND (beta OR) room:absent",
+    ] {
+        for flags in [&[][..], &["--threads", "--stream"][..]] {
+            let output = matrix_export(&config)
+                .args(["search", "--query", query])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{query}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("invalid search syntax"));
+        }
+        failure(
+            client.call("search_messages", json!({"query": query})),
+            "invalid_query",
+        );
+    }
     assert_eq!(
         client.get(MAIN, "$reply")["body"],
         "review plan reply\nSecond line"

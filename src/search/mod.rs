@@ -596,6 +596,10 @@ impl Reader {
         let rooms = self.query_rooms(query, &mut checkpoint)?;
         let room_filter = query.has_room_filter();
         if room_filter && rooms.is_empty() {
+            if !query.text.is_empty() {
+                checkpoint()?;
+                self.db.validate_query(&query.text)?;
+            }
             return Ok(());
         }
         let room_term = if room_filter && rooms.len() == 1 {
