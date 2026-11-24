@@ -3,6 +3,7 @@
 (require 'browse-url)
 (require 'hl-line)
 (require 'json)
+(require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'url-util)
@@ -505,19 +506,51 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
             (message (if (or older newer) "Adjacent room messages are already shown"
                        "No more messages in this room"))))))))
 
+(defun matrix-export--remove-replaced-context (entries)
+  (when matrix-export--context-entries
+    (let ((replacements (make-hash-table :test 'equal)))
+      (setq matrix-export--context-entries
+            (seq-remove (lambda (row)
+                          (when-let* ((replacement (assoc (car row) entries)))
+                            (puthash (car row) replacement replacements)))
+                        matrix-export--context-entries))
+      (unless (zerop (hash-table-count replacements))
+        (let ((selected (and (matrix-export--context-group (tabulated-list-get-entry))
+                             (gethash (tabulated-list-get-id) replacements)))
+              (inhibit-read-only t))
+          (save-excursion
+            (goto-char (point-min))
+            (while (not (eobp))
+              (if (and (gethash (tabulated-list-get-id) replacements)
+                       (matrix-export--context-group (tabulated-list-get-entry)))
+                  (delete-region (point) (line-beginning-position 2))
+                (forward-line 1))))
+          selected)))))
+
 (defun matrix-export--append-search-rows (entries)
-  (save-excursion
-    (goto-char (point-max))
-    (when-let* ((thread (matrix-export--thread-key (cadar entries))))
-      (while (and (not (bobp))
-                  (equal thread (matrix-export--context-group
-                                 (tabulated-list-get-entry (line-beginning-position 0)))))
-        (forward-line -1))
-      (while (equal thread (matrix-export--thread-key (cadar entries)))
-        (apply tabulated-list-printer (pop entries))))
-    (goto-char (point-max))
-    (dolist (entry entries)
-      (apply tabulated-list-printer entry))
+  (let ((selected (matrix-export--remove-replaced-context entries)))
+    (save-excursion
+      (goto-char (point-max))
+      (when-let* ((thread (matrix-export--thread-key (cadar entries))))
+        (while (and (not (bobp))
+                    (equal thread (matrix-export--context-group
+                                   (tabulated-list-get-entry (line-beginning-position 0)))))
+          (forward-line -1))
+        (while (equal thread (matrix-export--thread-key (cadar entries)))
+          (apply tabulated-list-printer (pop entries))))
+      (goto-char (point-max))
+      (dolist (entry entries)
+        (apply tabulated-list-printer entry)))
+    (when selected
+      (let* ((thread (matrix-export--thread-key (cadr selected)))
+             (id (if (and thread (gethash thread matrix-export--folded-threads))
+                     thread
+                   (car selected)))
+             (match (save-excursion
+                      (goto-char (point-min))
+                      (text-property-search-forward 'tabulated-list-id id t))))
+        (when match
+          (goto-char (prop-match-beginning match)))))
     (set-buffer-modified-p nil)))
 
 (defun matrix-export--result-status (count loading)
