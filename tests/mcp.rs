@@ -325,6 +325,43 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
+    assert_local_date_searches(
+        "America/Santiago",
+        &[
+            ("$previous-noon", "2026-09-05T16:00:00Z"),
+            ("$before-gap", "2026-09-06T03:59:59.999Z"),
+            ("$after-gap", "2026-09-06T04:00:00Z"),
+            ("$next-noon", "2026-09-06T15:00:00Z"),
+            ("$ordinary-noon", "2026-09-07T15:00:00Z"),
+        ],
+        &[
+            ("2026-09-05", &["$before-gap", "$previous-noon"]),
+            ("2026-09-06", &["$next-noon", "$after-gap"]),
+            ("2026-09-07", &["$ordinary-noon"]),
+            ("..2026-09-05", &["$before-gap", "$previous-noon"]),
+            (
+                "2026-09-06..",
+                &["$ordinary-noon", "$next-noon", "$after-gap"],
+            ),
+        ],
+    );
+    assert_local_date_searches(
+        "America/Sao_Paulo",
+        &[
+            ("$previous-noon", "2018-11-03T15:00:00Z"),
+            ("$before-gap", "2018-11-04T02:59:59.999Z"),
+            ("$after-gap", "2018-11-04T03:00:00Z"),
+            ("$next-noon", "2018-11-04T14:00:00Z"),
+        ],
+        &[
+            ("2018-11-03", &["$before-gap", "$previous-noon"]),
+            ("2018-11-04", &["$next-noon", "$after-gap"]),
+        ],
+    );
+}
+
+#[test]
 fn searches_both_occurrences_of_a_repeated_local_minute() {
     assert_local_date_searches(
         "Europe/Amsterdam",

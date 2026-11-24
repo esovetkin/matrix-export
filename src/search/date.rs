@@ -74,20 +74,31 @@ fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> 
     );
     let (stamp, precision) = expression(input, reference)?;
     let boundary = precision.boundary(stamp, end)?;
-    let resolve = |stamp| {
+    let resolve = |stamp, end| {
         zone.as_ref().map_or_else(
             || resolve_local(&Local, stamp, end),
             |zone| resolve_local(zone, stamp, end),
         )
     };
     if precision < Precision::Hour {
-        return resolve(boundary);
+        return resolve(boundary, end).or_else(|| {
+            // Chrono's UTC offsets are strictly within one day in either direction.
+            (1..TimeDelta::days(2).num_seconds()).find_map(|seconds| {
+                resolve(
+                    boundary.checked_add_signed(TimeDelta::seconds(seconds))?,
+                    false,
+                )
+            })
+        });
     }
     let opposite = precision.boundary(stamp, !end)?;
     let width = (boundary - opposite).num_seconds().abs();
     let instant = (0..width).find_map(|skip| {
         let seconds = if end { -1 - skip } else { skip };
-        resolve(boundary.checked_add_signed(TimeDelta::seconds(seconds))?)
+        resolve(
+            boundary.checked_add_signed(TimeDelta::seconds(seconds))?,
+            end,
+        )
     })?;
     instant.checked_add(i64::from(end) * 1000)
 }
