@@ -15,6 +15,7 @@ dirs = "6"
 fs2 = "0.4"
 matrix-sdk = { version = "=0.16.0", default-features = false, features = ["e2e-encryption", "sqlite", "rustls-tls", "sso-login"] }
 rand = "0.9"
+rmcp = { version = "3.11.0", default-features = false, features = ["server", "macros", "schemars", "transport-io"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 rusqlite = "0.37"
 serde = { version = "1", features = ["derive"] }

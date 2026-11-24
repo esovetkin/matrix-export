@@ -48,6 +48,34 @@ These commands work offline using `--config` and `--output`. With an explicit ou
 
 The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
+## Search from an agent with MCP
+
+Register `matrix-export mcp` as a local stdio MCP server. Use absolute paths so the host can start it from any directory. For hosts that use an `mcpServers` configuration, add this entry.
+
+```json
+{
+  "mcpServers": {
+    "matrix-archive": {
+      "command": "/absolute/path/to/matrix-export",
+      "args": ["--config", "/absolute/path/to/matrix-export.toml", "mcp"]
+    }
+  }
+}
+```
+
+You can also use `--output /absolute/path/to/matrix-archive` in place of `--config`. The server searches the local Xapian index and works offline. Sync the archive separately with `matrix-export sync`. New tool calls pick up the published index once indexing finishes. If the index is missing or remains stale, run `matrix-export index rebuild` with the same configuration. An account mismatch requires correcting the configured Matrix user or archive path.
+
+| Tool | Arguments and results |
+|---|---|
+| `search_messages` | Pass `query`, an optional `limit` from 1 to 50 (default 20), and an optional `cursor`. Returns matching messages newest first. Each hit includes a room label and ID, sender name and ID, timestamp in milliseconds, thread root ID when applicable, and the message's permalink. |
+| `get_message` | Pass the hit's `room_id` and `event_id`. Returns its indexed text and status. Long bodies set `body_truncated`. |
+
+For example, pass `{"query":"decision room:\"Release Planning\" from:\"Alice\" date:\"last week\"","limit":10}` to `search_messages`. Use an empty query for the newest messages across all rooms. Pass a response's `next_cursor` with the same query to read the next page. A null cursor means the search is complete. If the server returns `stale_cursor` after an index update, repeat the query without the cursor.
+
+The server accepts concurrent tool calls and queues them when its workers are occupied. Xapian operations run one at a time within the server process. The ten-second request deadline includes queue time.
+
+The tools are read-only. The host and its model provider can receive the returned chat text, including decrypted messages and DMs. Register the archive with hosts you trust with that content.
+
 ## Browse in Emacs
 
 Load `matrix-export.el` in Emacs 27 or later and run `M-x matrix-export`. If the binary or TOML config is outside the current directory, set their paths in your Emacs init file.

@@ -1,17 +1,16 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Local;
+use chrono::{DateTime, Local};
 use matrix_sdk::ruma::OwnedRoomId;
 
 use super::{
     Message, Room,
     date::DateRange,
-    project::{member_name, timestamp_key},
-    sanitize,
+    project::{member_name, sanitize, timestamp_key},
 };
 
-pub(super) struct SearchQuery<'a> {
+pub(crate) struct SearchQuery<'a> {
     pub text: Cow<'a, str>,
     pub lower: Option<[u8; 8]>,
     pub upper: Option<[u8; 8]>,
@@ -26,6 +25,14 @@ enum RoomFilter {
 
 impl<'a> SearchQuery<'a> {
     pub fn parse(text: &'a str) -> Result<Self> {
+        Self::parse_with_clock(text, Local::now)
+    }
+
+    pub fn parse_at(text: &'a str, now: DateTime<Local>) -> Result<Self> {
+        Self::parse_with_clock(text, || now)
+    }
+
+    fn parse_with_clock(text: &'a str, clock: impl Fn() -> DateTime<Local>) -> Result<Self> {
         ensure!(
             text.len() <= 4096,
             "search query is too long (limit 4096 bytes)"
@@ -58,8 +65,10 @@ impl<'a> SearchQuery<'a> {
                 let value = value.trim();
                 ensure!(!value.is_empty(), "{prefix}: needs a value");
                 match prefix {
-                    "date" => dates
-                        .intersect(DateRange::parse(value, now.get_or_insert_with(Local::now))?),
+                    "date" => {
+                        let reference = now.get_or_insert_with(&clock);
+                        dates.intersect(DateRange::parse(value, reference)?);
+                    }
                     "room" if value.starts_with('!') => {
                         rooms.push(RoomFilter::Id(value.to_owned()))
                     }

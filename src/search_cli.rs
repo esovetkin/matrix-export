@@ -7,11 +7,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::Serialize;
-use unicode_segmentation::UnicodeSegmentation;
 
-use crate::search::{Message, Reader, Room, member_name, sanitize};
+use crate::search::{
+    Message, Reader, Room,
+    presentation::{RoomLabels, message_preview, room_labels, sender_display_name, single_line},
+};
 
-type RoomLabels = BTreeMap<OwnedRoomId, String>;
 type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
 type ThreadKey = (OwnedRoomId, OwnedEventId);
 const FIRST_BATCH: usize = 24;
@@ -88,7 +89,7 @@ pub fn search(
 
 fn ensure_current_reader(root: &Path, account: Option<&str>, reader: &Reader) -> Result<()> {
     ensure!(
-        Reader::open(root, account)?.revision == reader.revision,
+        reader.is_current(root, account)?,
         "search index changed while reading it; retry the command"
     );
     Ok(())
@@ -127,11 +128,6 @@ fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Det
     })
 }
 
-fn sender_display_name(room: &Room, sender: &str) -> Option<String> {
-    let name = single_line(member_name(room, sender)?);
-    (!name.is_empty()).then_some(name)
-}
-
 fn write_json(data: &impl Serialize) -> Result<()> {
     write_json_line(&mut io::BufWriter::new(io::stdout().lock()), data)
 }
@@ -153,7 +149,7 @@ fn with_reader<T>(
         match read(&reader) {
             Err(error) if Reader::is_modified(&error) => continue,
             result => {
-                if Reader::open(root, account)?.revision == reader.revision {
+                if reader.is_current(root, account)? {
                     return result;
                 }
             }
@@ -207,25 +203,12 @@ impl Summary {
 
 impl From<Message> for Summary {
     fn from(message: Message) -> Self {
-        let preview = single_line(message.description());
-        let mut parts = preview.graphemes(true);
-        let mut short = parts.by_ref().take(180).collect::<String>();
-        if parts.next().is_some() {
-            short.push('…');
-        }
         Self {
+            preview: message_preview(&message, usize::MAX),
             when: message.timestamp,
             from: message.sender,
-            preview: short,
         }
     }
-}
-
-fn single_line(text: &str) -> String {
-    sanitize(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn thread_key(message: &Message) -> ThreadKey {
@@ -378,48 +361,6 @@ fn visit_rows(
         flush(when, batch)?;
     }
     Ok(())
-}
-
-fn room_labels(rooms: &[Room]) -> RoomLabels {
-    let names = rooms
-        .iter()
-        .map(|room| {
-            let label = single_line(room.label());
-            let label = if label.is_empty() {
-                room.info.id.to_string()
-            } else {
-                label
-            };
-            (&room.info.id, label)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut parents = BTreeMap::new();
-    for space in rooms {
-        let parent = &space.info.id;
-        for child in &space.info.space_children {
-            if child != parent && names.contains_key(child) {
-                let selected = parents.entry(child).or_insert(parent);
-                *selected = (*selected).min(parent);
-            }
-        }
-    }
-    names
-        .keys()
-        .map(|&room| {
-            let mut path = vec![names[room].as_str()];
-            let mut visited = BTreeSet::from([room]);
-            let mut current = room;
-            while let Some(&parent) = parents.get(current) {
-                if !visited.insert(parent) {
-                    break;
-                }
-                path.push(names[parent].as_str());
-                current = parent;
-            }
-            path.reverse();
-            (room.clone(), path.join("/"))
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1,6 +1,21 @@
-use std::{ffi::c_void, os::unix::ffi::OsStrExt, path::Path, ptr::NonNull, slice};
+use std::{
+    ffi::c_void,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    ptr::NonNull,
+    slice,
+    sync::{Mutex, PoisonError},
+};
 
 use anyhow::{Result, bail};
+
+static XAPIAN: Mutex<()> = Mutex::new(());
+
+fn serialized<T>(operation: impl FnOnce() -> T) -> T {
+    // Keep native calls from overlapping even when workers open separate handles.
+    let _guard = XAPIAN.lock().unwrap_or_else(PoisonError::into_inner);
+    operation()
+}
 
 #[derive(Debug)]
 pub struct Modified;
@@ -12,6 +27,17 @@ impl std::fmt::Display for Modified {
 }
 
 impl std::error::Error for Modified {}
+
+#[derive(Debug)]
+pub struct InvalidQuery;
+
+impl std::fmt::Display for InvalidQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Xapian operation failed (invalid search syntax)")
+    }
+}
+
+impl std::error::Error for InvalidQuery {}
 
 #[repr(C)]
 struct Input<'a> {
@@ -113,9 +139,10 @@ extern "C" fn receive_row(context: *mut c_void, data: *const u8, len: usize) {
 
 fn native(operation: impl FnOnce(Output, *mut c_void) -> i32) -> Result<()> {
     let mut error = Vec::new();
-    match operation(receive, (&raw mut error).cast()) {
+    match serialized(|| operation(receive, (&raw mut error).cast())) {
         0 => Ok(()),
         2 => Err(Modified.into()),
+        3 => Err(InvalidQuery.into()),
         _ => bail!(
             "Xapian operation failed ({})",
             String::from_utf8_lossy(&error)
@@ -171,7 +198,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        unsafe { mx_close(self.ptr.as_ptr(), self.writable) };
+        serialized(|| unsafe { mx_close(self.ptr.as_ptr(), self.writable) });
     }
 }
 

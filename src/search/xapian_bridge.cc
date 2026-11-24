@@ -32,8 +32,7 @@ int guarded(mx_output error, void* context, Operation operation) noexcept {
     } catch (const Xapian::DatabaseModifiedError&) {
         return 2;
     } catch (const Xapian::QueryParserError&) {
-        emit(error, context, "invalid search syntax");
-        return 1;
+        return 3;
     } catch (const Xapian::Error& failure) {
         error(context, failure.get_type(), std::char_traits<char>::length(failure.get_type()));
         return 1;

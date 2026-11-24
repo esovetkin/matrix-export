@@ -1,4 +1,5 @@
 mod date;
+pub(crate) mod presentation;
 mod project;
 mod query;
 mod xapian;
@@ -7,6 +8,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::ErrorKind,
+    ops::ControlFlow,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -24,8 +26,8 @@ use crate::{
 };
 
 use project::{MESSAGE, REPLY, ROOM, key, message_key, room_key, thread_key};
-pub use project::{Message, Room, member_name, sanitize};
-use query::SearchQuery;
+pub use project::{Message, Room};
+pub(crate) use query::SearchQuery;
 use xapian::{Order, Query, Transaction};
 
 const VERSION: u32 = 1;
@@ -56,10 +58,17 @@ struct Pointer {
     generation: Uuid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Revision {
     generation: Uuid,
     native: u64,
+}
+
+#[cfg(test)]
+impl Revision {
+    pub fn same_generation(self, other: Self) -> bool {
+        self.generation == other.generation
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -474,6 +483,14 @@ impl Reader {
         error.downcast_ref::<xapian::Modified>().is_some()
     }
 
+    pub fn is_current(&self, root: &Path, account: Option<&str>) -> Result<bool> {
+        Ok(Self::open(root, account)?.revision == self.revision)
+    }
+
+    pub fn is_invalid_query(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<xapian::InvalidQuery>().is_some()
+    }
+
     fn query<T: DeserializeOwned>(&self, query: Query<'_>) -> Result<Vec<T>> {
         self.db
             .query(query)?
@@ -483,8 +500,16 @@ impl Reader {
     }
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
+        self.rooms_with_checkpoint(|| Ok(()))
+    }
+
+    pub fn rooms_with_checkpoint(
+        &self,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Room>> {
         let mut rooms = Vec::new();
         loop {
+            checkpoint()?;
             let batch = self.query::<Room>(Query {
                 terms: &[ROOM],
                 offset: rooms.len().try_into()?,
@@ -517,7 +542,25 @@ impl Reader {
         mut visit: impl FnMut(Message) -> Result<()>,
     ) -> Result<()> {
         let query = SearchQuery::parse(text)?;
-        let rooms = self.query_rooms(&query)?;
+        self.scan_newest(
+            &query,
+            None,
+            || Ok(()),
+            |message| {
+                visit(message)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+    }
+
+    pub fn scan_newest(
+        &self,
+        query: &SearchQuery<'_>,
+        before: Option<&[u8]>,
+        mut checkpoint: impl FnMut() -> Result<()>,
+        mut visit: impl FnMut(Message) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let rooms = self.query_rooms(query, &mut checkpoint)?;
         let room_filter = query.has_room_filter();
         if room_filter && rooms.is_empty() {
             return Ok(());
@@ -530,8 +573,17 @@ impl Reader {
         let mut terms = vec![MESSAGE];
         terms.extend(room_term.as_deref());
         const BATCH: u32 = 512;
-        let mut upper = query.upper.map_or_else(Vec::new, |key| key.to_vec());
+        let mut upper = query
+            .upper
+            .as_ref()
+            .map(|key| key.as_slice())
+            .into_iter()
+            .chain(before)
+            .min()
+            .unwrap_or_default()
+            .to_vec();
         loop {
+            checkpoint()?;
             let batch = self.query::<Message>(Query {
                 text: &query.text,
                 terms: &terms,
@@ -548,8 +600,9 @@ impl Reader {
                     upper = key;
                     if (!room_filter || rooms.contains_key(&message.room_id))
                         && query.matches_sender(&message, &rooms)
+                        && visit(message)?.is_break()
                     {
-                        visit(message)?;
+                        return Ok(());
                     }
                 }
             }
@@ -559,12 +612,16 @@ impl Reader {
         }
     }
 
-    fn query_rooms(&self, query: &SearchQuery<'_>) -> Result<BTreeMap<OwnedRoomId, Room>> {
+    fn query_rooms(
+        &self,
+        query: &SearchQuery<'_>,
+        checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<BTreeMap<OwnedRoomId, Room>> {
         if !query.has_sender_filter() && !query.has_room_filter() {
             return Ok(BTreeMap::new());
         }
         Ok(self
-            .rooms()?
+            .rooms_with_checkpoint(checkpoint)?
             .into_iter()
             .filter(|room| query.matches_room(room))
             .map(|room| (room.info.id.clone(), room))

@@ -2,6 +2,7 @@ mod archive;
 mod auth;
 mod export;
 mod matrix;
+mod mcp;
 mod search;
 mod search_cli;
 
@@ -74,6 +75,8 @@ struct Cli {
 enum Command {
     /// Sync Matrix history and update the local search index
     Sync,
+    /// Serve local Matrix archive search over MCP stdio
+    Mcp,
     /// List messages and thread roots as JSON
     Search {
         #[arg(
@@ -237,9 +240,20 @@ fn run_local(cli: &Cli) -> Result<()> {
             && !cli.full,
         "sync options require the sync command"
     );
-    let local = cli.resolve_local(Path::new(DEFAULT_CONFIG))?;
+    let local = cli
+        .resolve_local(Path::new(DEFAULT_CONFIG))
+        .map_err(|error| {
+            if matches!(cli.command, Some(Command::Mcp)) {
+                anyhow::anyhow!(
+                    "could not resolve the archive configuration; check --config and --output"
+                )
+            } else {
+                error
+            }
+        })?;
     let account = local.user.as_deref().map(|user| user.as_str());
     match &cli.command {
+        Some(Command::Mcp) => mcp::run(local.output, local.user),
         Some(Command::Search {
             query,
             threads,

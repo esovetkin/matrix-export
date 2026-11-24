@@ -1,0 +1,537 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_matrix-export");
+const ACCOUNT: &str = "@alice:example.test";
+const BOB: &str = "@bob:example.test";
+const MAIN: &str = "!main:example.test";
+const OTHER: &str = "!other:example.test";
+const SPACE: &str = "!space:example.test";
+
+struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Receiver<Value>,
+    id: u64,
+}
+
+impl Client {
+    fn new(config: &Path, override_account: Option<&str>) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--config"]).arg(config);
+        if let Some(account) = override_account {
+            cmd.args(["--user", account]);
+        }
+        let mut child = cmd
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            input,
+            output: rx,
+            id: 0,
+        };
+        let result = client.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "matrix-export-test", "version": "1"}
+            }),
+        );
+        assert_eq!(result["serverInfo"]["name"], "matrix-export");
+        assert_eq!(result["protocolVersion"], "2025-11-25");
+        assert!(result["capabilities"]["tools"].is_object());
+        client.write(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        client
+    }
+
+    fn write(&mut self, packet: Value) {
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{packet}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.id += 1;
+        self.write(json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}));
+        self.id
+    }
+
+    fn receive(&self) -> Value {
+        self.output.recv_timeout(Duration::from_secs(15)).unwrap()
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let response = self.receive();
+        assert_eq!(response["id"], id);
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn search(&mut self, query: &str, limit: u32, cursor: Option<&Value>) -> Value {
+        success(self.call(
+            "search_messages",
+            json!({"query": query, "limit": limit, "cursor": cursor}),
+        ))
+    }
+
+    fn get(&mut self, room: &str, event: &str) -> Value {
+        success(self.call("get_message", json!({"room_id": room, "event_id": event})))["message"]
+            .clone()
+    }
+
+    fn finish(mut self) {
+        self.input.take();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(exit) = self.child.try_wait().unwrap() {
+                assert!(exit.success(), "{exit}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP process did not exit at EOF"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            self.output.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn success(result: Value) -> Value {
+    assert_ne!(result["isError"], true, "{result}");
+    let data: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(data, result["structuredContent"]);
+    data
+}
+
+fn failure(result: Value, code: &str) {
+    assert_eq!(result["isError"], true, "{result}");
+    let error: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error["code"], code, "{result}");
+    assert!(!result.to_string().contains("private sentinel"));
+}
+
+fn event(room: &str, id: &str, sender: &str, time: i64, body: &str) -> Value {
+    json!({
+        "room_id": room, "event_id": id, "sender": sender, "origin_server_ts": time,
+        "type": "m.room.message", "status": "readable",
+        "raw": {"content": {"msgtype": "m.text", "body": body}}
+    })
+}
+
+fn relation(event: &mut Value, kind: &str, target: &str) {
+    event["raw"]["content"]["m.relates_to"] = json!({"rel_type": kind, "event_id": target});
+}
+
+fn publish(root: &Path, include_new: bool) {
+    let mut main = vec![
+        event(MAIN, "$root", ACCOUNT, 10_010, "review plan root"),
+        event(MAIN, "$tie", ACCOUNT, 10_040, "review plan tie"),
+        event(
+            MAIN,
+            "$reply",
+            ACCOUNT,
+            10_030,
+            "review plan reply\nSecond line",
+        ),
+        event(MAIN, "$edit", ACCOUNT, 10_050, "* review plan edited"),
+        event(
+            MAIN,
+            "$redacted",
+            BOB,
+            10_060,
+            "private sentinel hidden body",
+        ),
+        event(MAIN, "$locked", BOB, 10_070, ""),
+        event(MAIN, "$attachment", BOB, 10_080, ""),
+        event(MAIN, "$long", BOB, 10_090, &"💬\"\n".repeat(4_000)),
+    ];
+    relation(&mut main[2], "m.thread", "$root");
+    main[2]["raw"]["content"]["m.relates_to"]["m.in_reply_to"] = json!({"event_id": "$root"});
+    relation(&mut main[3], "m.replace", "$root");
+    main[3]["raw"]["content"]["m.new_content"] =
+        json!({"msgtype": "m.text", "body": "review plan edited"});
+    main[4]["status"] = json!("redacted");
+    main[5]["type"] = json!("m.room.encrypted");
+    main[5]["status"] = json!("undecryptable");
+    main[5]["raw"]["content"] = json!({"ciphertext": "private sentinel ciphertext"});
+    main[6]["raw"]["content"] = json!({"msgtype": "m.image", "url": "mxc://example.test/image"});
+    if include_new {
+        main.push(event(MAIN, "$new", ACCOUNT, 50_000, "review plan new"));
+    }
+    let mut other = vec![event(
+        OTHER,
+        "$tie",
+        ACCOUNT,
+        10_040,
+        "review plan matching tie",
+    )];
+    other.extend((0..525).map(|n| {
+        event(
+            OTHER,
+            &format!("$noise{n}"),
+            BOB,
+            20_000 + n,
+            "review plan noise",
+        )
+    }));
+    other.extend((0..50).map(|n| {
+        event(
+            MAIN,
+            &format!("$budget{n}"),
+            BOB,
+            30_000 + n,
+            &format!("budget {}", "\"💬".repeat(180)),
+        )
+    }));
+    let budget_rows = other.split_off(526);
+    main.extend(budget_rows);
+    let run = uuid::Uuid::new_v4().to_string();
+    let mut rooms = Vec::new();
+    for (id, room, mut events, status) in [
+        (
+            MAIN,
+            json!({"id": MAIN, "name": "Main Project", "membership": "joined",
+          "via": ["example.test"], "member_names": {ACCOUNT: "Alice Chen", BOB: "\"".repeat(500)}}),
+            main,
+            "partial",
+        ),
+        (
+            OTHER,
+            json!({"id": OTHER, "name": "Former Project", "membership": "left"}),
+            other,
+            "complete",
+        ),
+        (
+            SPACE,
+            json!({"id": SPACE, "name": "Engineering", "membership": "joined",
+          "space_children": [MAIN]}),
+            Vec::new(),
+            "empty",
+        ),
+    ] {
+        events.sort_by_key(|event| event["origin_server_ts"].as_i64().unwrap());
+        let file = format!("{run}-{}.jsonl", &id[1..].split(':').next().unwrap());
+        let mut out = fs::File::create(root.join(&file)).unwrap();
+        for event in &events {
+            writeln!(out, "{event}").unwrap();
+        }
+        rooms.push(json!({"room": room, "path": file, "events": events.len(),
+            "status": status, "undecryptable": u8::from(id == MAIN)}));
+    }
+    let temp = root.join("manifest.next.json");
+    fs::write(&temp, json!({
+        "format_version": 1, "run_id": run, "account": ACCOUNT, "homeserver": "https://example.test/",
+        "rooms": rooms
+    }).to_string()).unwrap();
+    fs::rename(temp, root.join("manifest.json")).unwrap();
+}
+
+fn cli(config: &Path, args: &[&str]) -> Vec<u8> {
+    let result = Command::new(BIN)
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    result.stdout
+}
+
+fn ids(page: &Value) -> Vec<(&str, &str)> {
+    page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["room_id"].as_str().unwrap(),
+                row["event_id"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn serves_search_lookup_and_index_publications_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let mut client = Client::new(&config, None);
+    let list = client.request("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["outputSchema"]["type"], "object");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+    failure(
+        client.call("search_messages", json!({"query": ""})),
+        "index_unavailable",
+    );
+    publish(&root, false);
+    cli(&config, &["index", "rebuild"]);
+    let mut other_account = Client::new(&config, Some(BOB));
+    failure(
+        other_account.call("search_messages", json!({"query": ""})),
+        "index_unavailable",
+    );
+    other_account.finish();
+
+    let query = r#"room:project from:alice "review plan""#;
+    let first = client.search(query, 1, None);
+    let second = client.search(query, 1, Some(&first["next_cursor"]));
+    let mut restarted = Client::new(&config, None);
+    assert_eq!(
+        restarted.search(query, 1, Some(&first["next_cursor"])),
+        second
+    );
+    restarted.finish();
+    let third = client.search(query, 1, Some(&second["next_cursor"]));
+    let fourth = client.search(query, 1, Some(&third["next_cursor"]));
+    assert_eq!(ids(&first), vec![(OTHER, "$tie")]);
+    assert_eq!(ids(&second), vec![(MAIN, "$tie")]);
+    assert_eq!(ids(&third), vec![(MAIN, "$reply")]);
+    assert_eq!(ids(&fourth), vec![(MAIN, "$root")]);
+    assert!(fourth["next_cursor"].is_null());
+    assert_eq!(first["messages"][0]["sender_display_name"], Value::Null);
+    assert_eq!(third["messages"][0]["thread_root_event_id"], "$root");
+    assert_eq!(third["messages"][0]["reply_to_event_id"], "$root");
+    assert!(
+        third["messages"][0]["permalink"]
+            .as_str()
+            .unwrap()
+            .contains("$reply?via=example.test")
+    );
+    assert_eq!(fourth["messages"][0]["thread_root_event_id"], "$root");
+    assert_eq!(fourth["messages"][0]["sender_display_name"], "Alice Chen");
+    assert_eq!(fourth["messages"][0]["room"], "Engineering/Main Project");
+    assert_eq!(fourth["messages"][0]["edited"], true);
+    assert_eq!(fourth["messages"][0]["snippet"], "review plan edited");
+
+    let date_query = r#"room:!main:example.test from:"Alice Chen" date:@10 "review plan""#;
+    let found = client.search(date_query, 50, None);
+    assert_eq!(
+        ids(&found),
+        vec![(MAIN, "$tie"), (MAIN, "$reply"), (MAIN, "$root")]
+    );
+    let emacs = cli(
+        &config,
+        &["search", "--stream", "--threads", "--query", date_query],
+    );
+    let rows: Vec<_> = emacs
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .flat_map(|line| serde_json::from_slice::<Vec<Value>>(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["event_id"], "$tie");
+    assert_eq!(rows[1]["event_id"], "$root");
+    assert_eq!(rows[1]["display_name"], "Alice Chen");
+    assert_eq!(rows[2]["thread_info"]["position"], 2);
+    let json = cli(&config, &["search", "--threads", "--query", date_query]);
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&json).unwrap(), rows);
+    let indexed_ids: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["room_id"].as_str().unwrap(),
+                row["event_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids(&found)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        indexed_ids
+    );
+    assert!(ids(&client.search("room:absent", 4, None)).is_empty());
+    assert_eq!(
+        client.get(MAIN, "$reply")["body"],
+        "review plan reply\nSecond line"
+    );
+    assert_eq!(client.get(MAIN, "$redacted")["status"], "redacted");
+    assert_eq!(client.get(MAIN, "$redacted")["body"], "[Redacted message]");
+    assert_eq!(client.get(MAIN, "$locked")["status"], "undecryptable");
+    assert_eq!(
+        client.get(MAIN, "$locked")["body"],
+        "[Encrypted event · no local key]"
+    );
+    assert_eq!(client.get(MAIN, "$attachment")["has_attachment"], true);
+    assert_eq!(client.get(MAIN, "$attachment")["body"], "[Attachment]");
+    let long = client.get(MAIN, "$long");
+    assert_eq!(long["body_truncated"], true);
+    let body = long["body"].as_str().unwrap();
+    assert!(body.len() <= 16 * 1024 && body.contains("💬\"\n"));
+
+    let budget = client.search("budget", 50, None);
+    assert!((1..50).contains(&ids(&budget).len()));
+    assert!(budget.to_string().len() <= 64 * 1024);
+    assert!(budget["next_cursor"].is_string());
+    let remainder = client.search("budget", 50, Some(&budget["next_cursor"]));
+    assert!(remainder["next_cursor"].is_null());
+    let mut budget_ids = ids(&budget);
+    budget_ids.extend(ids(&remainder));
+    assert_eq!(budget_ids.len(), 50);
+    for ((room, event), i) in budget_ids.into_iter().zip((0..50).rev()) {
+        assert_eq!(room, MAIN);
+        assert_eq!(event, format!("$budget{i}"));
+    }
+
+    failure(
+        client.call("search_messages", json!({"query": query, "limit": 51})),
+        "invalid_arguments",
+    );
+    failure(
+        client.call(
+            "search_messages",
+            json!({"query": query, "cursor": "?private sentinel?"}),
+        ),
+        "invalid_cursor",
+    );
+    failure(
+        client.call(
+            "search_messages",
+            json!({"query": "another search", "cursor": first["next_cursor"]}),
+        ),
+        "invalid_cursor",
+    );
+    failure(
+        client.call(
+            "search_messages",
+            json!({"query": "date:\"private sentinel\""}),
+        ),
+        "invalid_query",
+    );
+    failure(
+        client.call("search_messages", json!({"query": "review AND"})),
+        "invalid_query",
+    );
+    failure(
+        client.call(
+            "search_messages",
+            json!({"query": query, "limit": "private sentinel"}),
+        ),
+        "invalid_arguments",
+    );
+    let bad_call = client.send("tools/call", json!({"name": "unknown", "arguments": {}}));
+    let response = client.receive();
+    assert_eq!(response["id"], bad_call);
+    assert_eq!(response["error"]["code"], -32602);
+    failure(
+        client.call(
+            "get_message",
+            json!({"room_id": "private sentinel", "event_id": "$root"}),
+        ),
+        "invalid_arguments",
+    );
+    failure(
+        client.call(
+            "get_message",
+            json!({"room_id": OTHER, "event_id": "$root"}),
+        ),
+        "message_not_found",
+    );
+
+    for _ in 0..4 {
+        let mut requests = std::collections::BTreeMap::new();
+        for n in 0..12 {
+            let search = n % 3 != 0;
+            let params = if search {
+                json!({"name": "search_messages", "arguments": {"query": query}})
+            } else {
+                json!({"name": "get_message", "arguments": {"room_id": MAIN, "event_id": "$root"}})
+            };
+            requests.insert(client.send("tools/call", params), search);
+        }
+        while !requests.is_empty() {
+            let response = client.receive();
+            let search = requests.remove(&response["id"].as_u64().unwrap()).unwrap();
+            let result = success(response["result"].clone());
+            if search {
+                assert_eq!(
+                    ids(&result),
+                    vec![
+                        (OTHER, "$tie"),
+                        (MAIN, "$tie"),
+                        (MAIN, "$reply"),
+                        (MAIN, "$root")
+                    ]
+                );
+            } else {
+                assert_eq!(result["message"]["body"], "review plan edited");
+            }
+        }
+    }
+
+    publish(&root, true);
+    failure(
+        client.call("search_messages", json!({"query": query})),
+        "index_unavailable",
+    );
+    cli(&config, &["index", "rebuild"]);
+    failure(
+        client.call(
+            "search_messages",
+            json!({"query": query, "cursor": first["next_cursor"]}),
+        ),
+        "stale_cursor",
+    );
+    assert_eq!(ids(&client.search(query, 1, None)), vec![(MAIN, "$new")]);
+    client.finish();
+}
