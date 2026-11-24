@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
@@ -161,8 +164,15 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
     })
 }
 
-pub async fn update_space_children(client: &Client, rooms: &mut BTreeMap<OwnedRoomId, RoomInfo>) {
+pub async fn update_space_children(
+    client: &Client,
+    rooms: &mut BTreeMap<OwnedRoomId, RoomInfo>,
+    omitted: &BTreeSet<OwnedRoomId>,
+) {
     for space in client.rooms().into_iter().filter(|room| room.is_space()) {
+        if omitted.contains(space.room_id()) {
+            continue;
+        }
         let Some(info) = rooms.get_mut(space.room_id()) else {
             continue;
         };

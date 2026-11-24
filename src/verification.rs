@@ -1124,6 +1124,7 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             Some(SyncCheckpoint {
                 token: "s1",
                 changes: None,
+                omitted: &Default::default(),
             }),
         )
         .unwrap();
@@ -1160,6 +1161,7 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             Some(SyncCheckpoint {
                 token: "s2",
                 changes: Some(&changes),
+                omitted: &Default::default(),
             }),
         )
         .unwrap();
@@ -1185,6 +1187,7 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             Some(SyncCheckpoint {
                 token: "s3",
                 changes: None,
+                omitted: &Default::default(),
             }),
         )
         .unwrap();
@@ -1214,5 +1217,197 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             json_lines(&root.join(entry["path"].as_str().unwrap())).len(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
+    use std::{collections::BTreeMap, future::ready};
+
+    use crate::{
+        archive::SyncCheckpoint,
+        export::{fetch_inventory, select_rooms},
+        matrix::Inventory,
+        search,
+    };
+    use matrix_sdk::ruma::event_id;
+
+    const USER: &str = "@alice:example.test";
+    const SERVER: &str = "https://example.test/";
+    for (full, resume_old_run) in [(false, false), (true, false), (true, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let a = room("!a:example.test", Membership::Joined);
+        let mut b = room("!b:example.test", Membership::Joined);
+        b.name = Some("Archived room".into());
+        let original_rooms = [a.clone(), b.clone()];
+        let message = |room: &RoomInfo, id, timestamp| {
+            Event::from_raw(&room.id, raw_message(id, timestamp, USER))
+                .unwrap()
+                .unwrap()
+        };
+        let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+        let baseline = archive
+            .start(
+                &original_rooms,
+                false,
+                false,
+                Some(SyncCheckpoint {
+                    token: "saved",
+                    changes: None,
+                    omitted: &Default::default(),
+                }),
+            )
+            .unwrap();
+        archive
+            .commit_page(&baseline, &a.id, &[message(&a, "$a1", 1)], None)
+            .unwrap();
+        archive
+            .commit_page(&baseline, &b.id, &[message(&b, "$b1", 2)], None)
+            .unwrap();
+        archive.publish(&baseline, None).unwrap();
+        let original = archive.published_snapshot().unwrap().unwrap();
+        search::advance_to(&archive, None, &original, None).unwrap();
+        let original_manifest = read_json(&root.join("manifest.json"));
+        let b_path = summary(&original_manifest, b.id.as_str())["path"]
+            .as_str()
+            .unwrap();
+
+        if resume_old_run {
+            archive
+                .start(
+                    std::slice::from_ref(&a),
+                    false,
+                    full,
+                    Some(SyncCheckpoint {
+                        token: "refreshed",
+                        changes: None,
+                        omitted: &Default::default(),
+                    }),
+                )
+                .unwrap();
+            drop(archive);
+            archive = Archive::open(&root, USER, SERVER).unwrap();
+        }
+
+        let (published_token, previous_rooms) = archive.published_inventory().unwrap();
+        let mut requests = Vec::new();
+        let refreshed = fetch_inventory(published_token.as_deref().filter(|_| !full), |since| {
+            requests.push(since);
+            ready(match since {
+                Some("saved") => Err(sdk_error(400, ErrorKind::InvalidParam)),
+                None => Ok(Inventory {
+                    rooms: vec![a.clone()],
+                    next_batch: "refreshed".into(),
+                    changes: None,
+                }),
+                _ => unreachable!(),
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            requests,
+            if full {
+                vec![None]
+            } else {
+                vec![Some("saved"), None]
+            }
+        );
+        assert!(select_rooms(previous_rooms.clone(), vec![], true).is_err());
+        let selected =
+            select_rooms(previous_rooms, refreshed.rooms, refreshed.changes.is_none()).unwrap();
+        assert_eq!(selected.omitted, [b.id.clone()].into());
+        let rooms = selected.rooms.into_values().collect::<Vec<_>>();
+        let fallback = archive
+            .start(
+                &rooms,
+                false,
+                full,
+                Some(SyncCheckpoint {
+                    token: &refreshed.next_batch,
+                    changes: None,
+                    omitted: &selected.omitted,
+                }),
+            )
+            .unwrap();
+        let omitted = archive
+            .rooms(&fallback)
+            .unwrap()
+            .into_iter()
+            .find(|progress| progress.info.id == b.id)
+            .unwrap();
+        assert!(!omitted.check_history);
+        assert!(
+            omitted
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("absent from the refreshed Matrix inventory")
+        );
+        archive
+            .commit_page(&fallback, &a.id, &[message(&a, "$a1", 1)], None)
+            .unwrap();
+        archive.retain_failed_full_room_history(&fallback).unwrap();
+        assert!(archive.publish(&fallback, None).unwrap().partial());
+        let refreshed_snapshot = archive.published_snapshot().unwrap().unwrap();
+        search::advance_to(&archive, Some(&original), &refreshed_snapshot, None).unwrap();
+        archive.collect_after_index(&refreshed_snapshot).unwrap();
+        let refreshed_manifest = read_json(&root.join("manifest.json"));
+        let archived_b = summary(&refreshed_manifest, b.id.as_str());
+        assert_eq!(archived_b["status"], "partial");
+        assert_eq!(archived_b["room"]["name"], "Archived room");
+        assert_eq!(archived_b["path"], b_path);
+        let reader = search::Reader::open(&root, Some(USER)).unwrap();
+        assert_eq!(
+            reader
+                .message(&b.id, event_id!("$b1"))
+                .unwrap()
+                .unwrap()
+                .body,
+            "$b1"
+        );
+        drop(reader);
+
+        let (token, previous_rooms) = archive.published_inventory().unwrap();
+        assert_eq!(token.as_deref(), Some("refreshed"));
+        let selected = select_rooms(previous_rooms, vec![a.clone()], false).unwrap();
+        assert!(selected.omitted.is_empty());
+        let rooms = selected.rooms.into_values().collect::<Vec<_>>();
+        let changes = BTreeMap::from([(a.id.clone(), vec![message(&a, "$a2", 3)])]);
+        let next = archive
+            .start(
+                &rooms,
+                false,
+                false,
+                Some(SyncCheckpoint {
+                    token: "next",
+                    changes: Some(&changes),
+                    omitted: &selected.omitted,
+                }),
+            )
+            .unwrap();
+        archive.commit_page(&next, &a.id, &[], None).unwrap();
+        archive
+            .room_error(&next, &b.id, "Matrix HTTP 404 (M_NOT_FOUND)")
+            .unwrap();
+        archive.publish(&next, None).unwrap();
+        let current = archive.published_snapshot().unwrap().unwrap();
+        search::advance_to(&archive, Some(&refreshed_snapshot), &current, None).unwrap();
+        archive.collect_after_index(&current).unwrap();
+
+        assert!(
+            !root
+                .join(format!("snapshots/{}.json", original.run_id))
+                .exists()
+        );
+        assert_eq!(
+            summary(&read_json(&root.join("manifest.json")), b.id.as_str())["path"],
+            b_path
+        );
+        assert_eq!(json_lines(&root.join(b_path))[0]["event_id"], "$b1");
+        let reader = search::Reader::open(&root, Some(USER)).unwrap();
+        assert!(reader.message(&b.id, event_id!("$b1")).unwrap().is_some());
+        assert!(reader.message(&a.id, event_id!("$a2")).unwrap().is_some());
     }
 }

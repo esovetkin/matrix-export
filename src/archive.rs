@@ -22,6 +22,7 @@ mod tests;
 
 const STAGING_DB: &str = ".export/staging.sqlite3";
 const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
+const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory";
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
@@ -145,6 +146,7 @@ pub struct RoomProgress {
 pub struct SyncCheckpoint<'a> {
     pub token: &'a str,
     pub changes: Option<&'a BTreeMap<OwnedRoomId, Vec<Event>>>,
+    pub omitted: &'a BTreeSet<OwnedRoomId>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -559,16 +561,23 @@ impl Archive {
         Ok(changed)
     }
 
+    pub fn published_token(&self) -> Result<Option<String>> {
+        let Some(id) = &self.published_run_id else {
+            return Ok(None);
+        };
+        Ok(self.db.query_row(
+            "SELECT sync_token FROM runs WHERE id = ?1",
+            [self.storage_id(id)],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[cfg(test)]
     pub fn published_inventory(&self) -> Result<(Option<String>, Vec<RoomInfo>)> {
         let Some(id) = &self.published_run_id else {
             return Ok((None, Vec::new()));
         };
         let id = self.storage_id(id);
-        let token =
-            self.db
-                .query_row("SELECT sync_token FROM runs WHERE id = ?1", [id], |row| {
-                    row.get(0)
-                })?;
         let mut query = self
             .db
             .prepare("SELECT info FROM rooms WHERE run_id = ?1 ORDER BY room_id")?;
@@ -577,7 +586,7 @@ impl Archive {
         while let Some(row) = rows.next()? {
             rooms.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
         }
-        Ok((token, rooms))
+        Ok((self.published_token()?, rooms))
     }
 
     pub fn start(
@@ -604,6 +613,9 @@ impl Archive {
                 !self.managed || run.full_scan || run.base_run_id == self.published_run_id,
                 "pending sync belongs to a different archive revision"
             );
+            if let Some(sync) = sync {
+                self.retain_rooms_on_resume(&run, sync.omitted)?;
+            }
             return Ok(run);
         }
         let run = Run {
@@ -627,7 +639,11 @@ impl Archive {
         let changes = sync.as_ref().and_then(|sync| sync.changes);
         for room in inventory {
             let delta = changes.and_then(|changes| changes.get(&room.id));
-            let check_history = if room.membership.accessible() {
+            let omitted = sync
+                .as_ref()
+                .is_some_and(|sync| sync.omitted.contains(&room.id));
+            let error = (omitted && room.membership.accessible()).then_some(OMITTED_ROOM);
+            let check_history = if room.membership.accessible() && !omitted {
                 changes.is_none()
                     || delta.is_some()
                     || !tx.query_row(
@@ -641,15 +657,16 @@ impl Archive {
             };
             let events = delta.map_or(&[][..], Vec::as_slice);
             tx.execute(
-                "INSERT INTO rooms (run_id, room_id, info, done, check_history, sync_events)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO rooms (run_id, room_id, info, done, check_history, sync_events, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     run.id,
                     room.id.as_str(),
                     serde_json::to_string(room)?,
-                    room.membership.accessible() && !check_history,
+                    room.membership.accessible() && !check_history && !omitted,
                     check_history,
-                    serde_json::to_string(events)?
+                    serde_json::to_string(events)?,
+                    error,
                 ],
             )?;
         }
@@ -663,6 +680,37 @@ impl Archive {
         }
         tx.commit()?;
         Ok(run)
+    }
+
+    fn retain_rooms_on_resume(&mut self, run: &Run, omitted: &BTreeSet<OwnedRoomId>) -> Result<()> {
+        let previous = self.published_snapshot()?;
+        let tx = self.db.transaction()?;
+        for entry in previous.iter().flat_map(|snapshot| &snapshot.rooms) {
+            let room = &entry.room;
+            let error = room.membership.accessible().then_some(OMITTED_ROOM);
+            let added = tx.execute(
+                "INSERT INTO rooms (run_id, room_id, info, check_history, error)
+                 VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT DO NOTHING",
+                params![
+                    run.id,
+                    room.id.as_str(),
+                    serde_json::to_string(room)?,
+                    error
+                ],
+            )?;
+            if added > 0 && !self.managed {
+                seed_history(&tx, run, Some(room.id.as_str()))?;
+            }
+        }
+        for room in omitted {
+            tx.execute(
+                "UPDATE rooms SET check_history = 0, error = ?3
+                 WHERE run_id = ?1 AND room_id = ?2 AND json_extract(info, '$.membership') IN ('joined','left')",
+                params![run.id, room.as_str(), OMITTED_ROOM],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn rooms(&self, run: &Run) -> Result<Vec<RoomProgress>> {

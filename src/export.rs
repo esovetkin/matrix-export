@@ -25,7 +25,7 @@ use crate::{
         Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir, require_staging_file,
     },
     auth::Auth,
-    matrix::{self, Event},
+    matrix::{self, Event, Inventory, RoomInfo},
     search,
 };
 
@@ -93,29 +93,13 @@ async fn export(
         search::ensure_current(&archive, previous, Some(interrupted))
             .context("indexing the existing archive")?;
     }
-    let (published_token, previous_rooms) = archive.published_inventory()?;
+    let published_token = archive.published_token()?;
     let since = if args.full {
         None
     } else {
         published_token.as_deref()
     };
-    let mut sync = matrix::retry(|| matrix::inventory(client, since)).await;
-    if since.is_some()
-        && sync
-            .as_ref()
-            .err()
-            .is_some_and(|error| matrix::status(error) == Some(400))
-    {
-        eprintln!("Saved Matrix sync token was rejected. Refreshing the room inventory.");
-        sync = matrix::retry(|| matrix::inventory(client, None)).await;
-    }
-    let sync = sync.map_err(|error| {
-        if matrix::unknown_token(&error) {
-            anyhow::Error::new(error)
-        } else {
-            anyhow::anyhow!("discovering rooms: {}", matrix::safe_error(&error))
-        }
-    })?;
+    let sync = fetch_inventory(since, |since| matrix::inventory(client, since)).await?;
     let changes = sync
         .changes
         .map(|changes| {
@@ -128,18 +112,13 @@ async fn export(
                 .collect::<Result<BTreeMap<_, _>>>()
         })
         .transpose()?;
-    let mut rooms = BTreeMap::new();
-    if changes.is_some() {
-        rooms.extend(
-            previous_rooms
-                .into_iter()
-                .map(|room| (room.id.clone(), room)),
-        );
-    } else if sync.rooms.is_empty() && !previous_rooms.is_empty() {
-        anyhow::bail!("Matrix returned an empty room inventory for an existing archive");
-    }
-    rooms.extend(sync.rooms.into_iter().map(|room| (room.id.clone(), room)));
-    matrix::update_space_children(client, &mut rooms).await;
+    let previous_rooms = previous
+        .iter()
+        .flat_map(|snapshot| &snapshot.rooms)
+        .map(|room| room.room.clone());
+    let RoomSelection { mut rooms, omitted } =
+        select_rooms(previous_rooms, sync.rooms, changes.is_none())?;
+    matrix::update_space_children(client, &mut rooms, &omitted).await;
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
         &rooms,
@@ -148,6 +127,7 @@ async fn export(
         Some(SyncCheckpoint {
             token: &sync.next_batch,
             changes: changes.as_ref(),
+            omitted: &omitted,
         }),
     )?;
     let old_server =
@@ -247,6 +227,9 @@ async fn export(
         if !info.membership.accessible() {
             continue;
         }
+        if omitted.contains(&info.id) {
+            continue;
+        }
         let mut names = previous_names
             .get(&info.id)
             .copied()
@@ -310,6 +293,63 @@ async fn export(
         manifest.rooms.len(),
     );
     Ok(manifest.partial())
+}
+
+pub(crate) async fn fetch_inventory<'a, F, Fut>(
+    since: Option<&'a str>,
+    mut fetch: F,
+) -> Result<Inventory>
+where
+    F: FnMut(Option<&'a str>) -> Fut,
+    Fut: Future<Output = Result<Inventory, SdkError>>,
+{
+    let mut response = matrix::retry(|| fetch(since)).await;
+    if since.is_some()
+        && response
+            .as_ref()
+            .is_err_and(|error| matrix::status(error) == Some(400))
+    {
+        eprintln!("Saved Matrix sync token was rejected. Refreshing the room inventory.");
+        response = matrix::retry(|| fetch(None)).await;
+    }
+    response.map_err(|error| {
+        if matrix::unknown_token(&error) {
+            anyhow::Error::new(error)
+        } else {
+            anyhow::anyhow!("discovering rooms: {}", matrix::safe_error(&error))
+        }
+    })
+}
+
+pub(crate) struct RoomSelection {
+    pub rooms: BTreeMap<OwnedRoomId, RoomInfo>,
+    pub omitted: BTreeSet<OwnedRoomId>,
+}
+
+pub(crate) fn select_rooms(
+    previous: impl IntoIterator<Item = RoomInfo>,
+    reported: Vec<RoomInfo>,
+    fresh: bool,
+) -> Result<RoomSelection> {
+    let mut rooms = reported
+        .into_iter()
+        .map(|room| (room.id.clone(), room))
+        .collect::<BTreeMap<_, _>>();
+    let mut previous = previous.into_iter().peekable();
+    anyhow::ensure!(
+        !fresh || !rooms.is_empty() || previous.peek().is_none(),
+        "Matrix returned an empty room inventory for an existing archive"
+    );
+    let mut omitted = BTreeSet::new();
+    for room in previous {
+        if let std::collections::btree_map::Entry::Vacant(entry) = rooms.entry(room.id.clone()) {
+            if fresh {
+                omitted.insert(room.id.clone());
+            }
+            entry.insert(room);
+        }
+    }
+    Ok(RoomSelection { rooms, omitted })
 }
 
 pub(crate) async fn scan_room<F, Fut>(

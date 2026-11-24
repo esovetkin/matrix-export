@@ -123,6 +123,7 @@ fn legacy_compaction_preserves_pending_run_and_cross_run_media() {
             Some(SyncCheckpoint {
                 token: "pending",
                 changes: None,
+                omitted: &Default::default(),
             }),
         )
         .unwrap();
@@ -236,6 +237,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
                 Some(SyncCheckpoint {
                     token: &token,
                     changes: Some(&changes),
+                    omitted: &Default::default(),
                 }),
             )
             .unwrap();
@@ -277,6 +279,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
             Some(SyncCheckpoint {
                 token: "rename",
                 changes: Some(&changes),
+                omitted: &Default::default(),
             }),
         )
         .unwrap();
@@ -386,6 +389,7 @@ fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
                 Some(SyncCheckpoint {
                     token: "prepared-token",
                     changes: None,
+                    omitted: &Default::default(),
                 }),
             )
             .unwrap();
