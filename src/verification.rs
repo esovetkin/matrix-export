@@ -304,6 +304,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         homeserver: Some("http://localhost/".parse().unwrap()),
         include_media: false,
         non_interactive: true,
+        recover_keys: false,
         full: false,
     };
     let state_dir = dir.path().join("state");

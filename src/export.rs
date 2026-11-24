@@ -101,7 +101,11 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
         .filter(|room| room.info.membership.accessible())
         .filter_map(|room| client.get_room(&room.info.id))
         .any(|room| encrypted(&room) || room.state() == matrix_sdk::RoomState::Left);
-    let mut recovery_error = if needs_keys {
+    let encryption = client.encryption();
+    if needs_keys || args.recover_keys {
+        encryption.wait_for_e2ee_initialization_tasks().await;
+    }
+    let mut recovery_error = if args.recover_keys {
         auth.recover(client)
             .await
             .err()
@@ -109,7 +113,6 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
     } else {
         None
     };
-    let encryption = client.encryption();
     let backups = encryption.backups();
     let use_backup = needs_keys && backups.are_enabled().await;
     for mut progress in pending {
@@ -194,9 +197,9 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
     if let Some(error) = &manifest.recovery_error {
         eprintln!("{error}");
     }
-    if undecryptable > 0 && args.non_interactive {
+    if undecryptable > 0 && !args.recover_keys {
         eprintln!(
-            "For additional key recovery options, rerun with --full and without --non-interactive."
+            "To unlock a Matrix key backup or import room keys, rerun interactively with --recover-keys --full."
         );
     }
     println!(

@@ -44,6 +44,12 @@ struct Cli {
     non_interactive: bool,
     #[arg(
         long,
+        conflicts_with = "non_interactive",
+        help = "Prompt to unlock the Matrix key backup or import room keys"
+    )]
+    recover_keys: bool,
+    #[arg(
+        long,
         help = "Rescan the full accessible history instead of updating the existing archive"
     )]
     full: bool,
@@ -55,6 +61,7 @@ struct Args {
     homeserver: Option<url::Url>,
     include_media: bool,
     non_interactive: bool,
+    recover_keys: bool,
     full: bool,
 }
 
@@ -98,6 +105,7 @@ impl Cli {
             homeserver: self.homeserver,
             include_media: self.include_media,
             non_interactive: self.non_interactive,
+            recover_keys: self.recover_keys,
             full: self.full,
         })
     }
@@ -183,6 +191,7 @@ mod tests {
         ])
         .unwrap();
         assert!(!args.include_media);
+        assert!(!args.recover_keys);
         assert!(
             Cli::try_parse_from(["matrix-export", "--user", "alice", "--output", "archive"])
                 .is_err()
@@ -228,6 +237,17 @@ mod tests {
         assert_eq!(args.user.as_str(), "@bob:example.test");
         assert_eq!(args.output, PathBuf::from("./override"));
         assert!(args.non_interactive);
+    }
+
+    #[test]
+    fn key_recovery_requires_an_explicit_interactive_request() {
+        let cli = Cli::try_parse_from(["matrix-export", "--recover-keys"]).unwrap();
+        assert!(cli.recover_keys);
+        let conflict =
+            Cli::try_parse_from(["matrix-export", "--recover-keys", "--non-interactive"])
+                .err()
+                .unwrap();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

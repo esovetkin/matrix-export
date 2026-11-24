@@ -451,10 +451,6 @@ impl Auth {
     }
 
     pub async fn recover(&self, client: &Client) -> Result<()> {
-        #[cfg(test)]
-        if self.test_transport.is_some() {
-            return Ok(());
-        }
         if self.non_interactive {
             return Ok(());
         }
@@ -699,6 +695,7 @@ mod tests {
             homeserver: Some("https://example.test/".parse().unwrap()),
             include_media: false,
             non_interactive: true,
+            recover_keys: false,
             full: false,
         };
         let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();
@@ -721,6 +718,7 @@ mod tests {
             homeserver: Some("https://example.test/".parse().unwrap()),
             include_media: false,
             non_interactive: true,
+            recover_keys: false,
             full: false,
         };
         let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();

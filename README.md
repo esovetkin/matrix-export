@@ -22,7 +22,9 @@ Use `--config path/to/export.toml` to select another file. A relative `output` i
 
 The first run prompts for the login supported by your homeserver. For browser sign-in, complete the sign-in in your browser and return to the terminal. Use `--homeserver https://matrix.example.org` if discovery cannot find the server. The command creates the output directory with private permissions. An existing output directory must be private.
 
-When prompted about encryption keys, press Enter to use saved keys, choose `b` to unlock an existing Matrix key backup, or choose `i` to import a passphrase-protected room-key export from Element or another device. The CLI can only decrypt messages for which it has the room key. Use `--non-interactive` once a session is saved to run without login or recovery prompts.
+Ordinary exports use the SDK's saved room keys and download available keys from an already unlocked Matrix backup. When a room rotates its encryption key, the exporter can use the new room key as soon as the device receives it through sync or can download it from that backup.
+
+If you replace the backup recovery key or the export reports missing room keys, run `matrix-export --recover-keys --full`. Choose `b` to unlock the current backup or `i` to import a passphrase-protected room-key export from Element or another device. The SDK stores the recovered keys in its encrypted local store. `--full` retries old history after recovery. Use `--non-interactive` for unattended runs with a saved session.
 
 Use `--include-media` to download attachments through Matrix. Downloads run one at a time with a two-minute budget per attachment. The CLI skips attachments whose declared size exceeds 32 MiB and rejects oversized responses before saving them. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
