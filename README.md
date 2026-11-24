@@ -28,7 +28,7 @@ If you replace the backup recovery key or the export reports missing room keys, 
 
 Use `--include-media` to download attachments through Matrix. Downloads run one at a time with a two-minute budget per attachment. The CLI skips attachments whose declared size exceeds 32 MiB and rejects oversized responses before saving them. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
-Rerun the same command and options after Ctrl+C to resume. With an existing archive, repeat exports are incremental by default. The exporter fetches backward to a known event in each previously completed room and keeps the cumulative history in the new snapshot. It scans all visible history for new rooms and rooms whose previous boundary cannot be used. Earlier snapshots remain available.
+Rerun the same command and options after Ctrl+C to resume. With an existing archive, repeat exports are incremental by default. The exporter saves the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history, and earlier snapshots remain available.
 
 ```sh
 matrix-export --non-interactive

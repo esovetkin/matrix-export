@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::{
     Args,
-    archive::{Archive, Attachment, RoomProgress, Run, private_dir},
+    archive::{Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir},
     auth::Auth,
     matrix::{self, Event},
 };
@@ -61,22 +61,67 @@ pub(crate) async fn run_with_auth(args: &Args, auth: &Auth) -> Result<bool> {
 }
 
 async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
-    let (rooms, sync_token) =
-        matrix::retry(|| matrix::inventory(client))
-            .await
-            .map_err(|error| {
-                if matrix::unknown_token(&error) {
-                    anyhow::Error::new(error)
-                } else {
-                    anyhow::anyhow!("discovering rooms: {}", matrix::safe_error(&error))
-                }
-            })?;
     let mut archive = Archive::open(
         &args.output,
         args.user.as_str(),
         client.homeserver().as_str(),
     )?;
-    let run = archive.start(&rooms, args.include_media, args.full)?;
+    let (published_token, previous_rooms) = archive.published_inventory()?;
+    let since = if args.full {
+        None
+    } else {
+        published_token.as_deref()
+    };
+    let mut sync = matrix::retry(|| matrix::inventory(client, since)).await;
+    if since.is_some()
+        && sync
+            .as_ref()
+            .err()
+            .is_some_and(|error| matrix::status(error) == Some(400))
+    {
+        eprintln!("Saved Matrix sync token was rejected. Refreshing the room inventory.");
+        sync = matrix::retry(|| matrix::inventory(client, None)).await;
+    }
+    let sync = sync.map_err(|error| {
+        if matrix::unknown_token(&error) {
+            anyhow::Error::new(error)
+        } else {
+            anyhow::anyhow!("discovering rooms: {}", matrix::safe_error(&error))
+        }
+    })?;
+    let changes = sync
+        .changes
+        .map(|changes| {
+            changes
+                .into_iter()
+                .map(|(id, timeline)| {
+                    let records = normalize(&id, &timeline)?;
+                    Ok((id, records))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()
+        })
+        .transpose()?;
+    let mut rooms = BTreeMap::new();
+    if changes.is_some() {
+        rooms.extend(
+            previous_rooms
+                .into_iter()
+                .map(|room| (room.id.clone(), room)),
+        );
+    } else if sync.rooms.is_empty() && !previous_rooms.is_empty() {
+        anyhow::bail!("Matrix returned an empty room inventory for an existing archive");
+    }
+    rooms.extend(sync.rooms.into_iter().map(|room| (room.id.clone(), room)));
+    let rooms = rooms.into_values().collect::<Vec<_>>();
+    let run = archive.start(
+        &rooms,
+        args.include_media,
+        args.full,
+        Some(SyncCheckpoint {
+            token: &sync.next_batch,
+            changes: changes.as_ref(),
+        }),
+    )?;
     let old_server =
         matrix::retry(|| async { client.supported_versions().await.map_err(SdkError::from) })
             .await
@@ -89,7 +134,8 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
             .versions
             .iter()
             .all(|version| *version < MatrixVersion::V1_3);
-    let starting_token = old_server.then_some(sync_token.as_str());
+    let starting_token =
+        old_server.then_some(run.sync_token.as_deref().unwrap_or(&sync.next_batch));
     let inventory: BTreeMap<_, _> = rooms
         .iter()
         .map(|room| (&room.id, room.membership))
@@ -98,7 +144,7 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
     let encrypted = |room: &Room| room.encryption_state().is_encrypted();
     let needs_keys = pending
         .iter()
-        .filter(|room| room.info.membership.accessible())
+        .filter(|room| room.info.membership.accessible() && !room.done && room.error.is_none())
         .filter_map(|room| client.get_room(&room.info.id))
         .any(|room| encrypted(&room) || room.state() == matrix_sdk::RoomState::Left);
     let encryption = client.encryption();
@@ -164,7 +210,8 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
     }
 
     for progress in archive.rooms(&run)? {
-        if progress.done
+        if progress.check_history
+            && progress.done
             && progress.error.is_none()
             && progress.info.membership.accessible()
             && let Some(room) = client.get_room(&progress.info.id)

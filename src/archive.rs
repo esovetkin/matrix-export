@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{BufWriter, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -18,12 +19,13 @@ const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
     include_media INTEGER NOT NULL, started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0,
-    base_run_id TEXT, full_scan INTEGER NOT NULL DEFAULT 0
+    base_run_id TEXT, full_scan INTEGER NOT NULL DEFAULT 0, sync_token TEXT
 );
 CREATE TABLE rooms (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, info TEXT NOT NULL,
     cursor TEXT, done INTEGER NOT NULL DEFAULT 0, restarted INTEGER NOT NULL DEFAULT 0,
-    error TEXT, PRIMARY KEY(run_id, room_id)
+    error TEXT, check_history INTEGER NOT NULL DEFAULT 1, sync_events TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY(run_id, room_id)
 );
 CREATE TABLE seen_cursors (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, token TEXT NOT NULL,
@@ -43,7 +45,7 @@ CREATE TABLE media (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, record TEXT NOT NULL,
     PRIMARY KEY(run_id, room_id, event_id)
 );
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 pub fn private_dir(path: &Path) -> Result<()> {
@@ -108,6 +110,7 @@ pub struct Run {
     started: i64,
     base_run_id: Option<String>,
     full_scan: bool,
+    pub sync_token: Option<String>,
 }
 
 pub struct RoomProgress {
@@ -116,6 +119,12 @@ pub struct RoomProgress {
     pub done: bool,
     pub restarted: bool,
     pub error: Option<String>,
+    pub check_history: bool,
+}
+
+pub struct SyncCheckpoint<'a> {
+    pub token: &'a str,
+    pub changes: Option<&'a BTreeMap<OwnedRoomId, Vec<Event>>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -190,16 +199,23 @@ impl Archive {
                 transaction.execute_batch(SCHEMA)?;
                 transaction.commit()?;
             }
-            1 => {
+            1 | 2 => {
                 let transaction = db.transaction()?;
+                if version == 1 {
+                    transaction.execute_batch(
+                        "ALTER TABLE runs ADD COLUMN base_run_id TEXT;
+                         ALTER TABLE runs ADD COLUMN full_scan INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
                 transaction.execute_batch(
-                    "ALTER TABLE runs ADD COLUMN base_run_id TEXT;
-                     ALTER TABLE runs ADD COLUMN full_scan INTEGER NOT NULL DEFAULT 0;
-                     PRAGMA user_version = 2;",
+                    "ALTER TABLE runs ADD COLUMN sync_token TEXT;
+                     ALTER TABLE rooms ADD COLUMN check_history INTEGER NOT NULL DEFAULT 1;
+                     ALTER TABLE rooms ADD COLUMN sync_events TEXT NOT NULL DEFAULT '[]';
+                     PRAGMA user_version = 3;",
                 )?;
                 transaction.commit()?;
             }
-            2 => {}
+            3 => {}
             _ => bail!("unsupported staging database version {version}"),
         }
         let previous: Option<(String, String)> = db
@@ -241,15 +257,36 @@ impl Archive {
         })
     }
 
+    pub fn published_inventory(&self) -> Result<(Option<String>, Vec<RoomInfo>)> {
+        let Some(id) = &self.published_run_id else {
+            return Ok((None, Vec::new()));
+        };
+        let token =
+            self.db
+                .query_row("SELECT sync_token FROM runs WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })?;
+        let mut query = self
+            .db
+            .prepare("SELECT info FROM rooms WHERE run_id = ?1 ORDER BY room_id")?;
+        let mut rows = query.query([id])?;
+        let mut rooms = Vec::new();
+        while let Some(row) = rows.next()? {
+            rooms.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok((token, rooms))
+    }
+
     pub fn start(
         &mut self,
         inventory: &[RoomInfo],
         include_media: bool,
         full_scan: bool,
+        sync: Option<SyncCheckpoint<'_>>,
     ) -> Result<Run> {
         let pending = self.db.query_row(
-            "SELECT id, include_media, started, base_run_id, full_scan FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
-            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)?, base_run_id: row.get(3)?, full_scan: row.get(4)? }),
+            "SELECT id, include_media, started, base_run_id, full_scan, sync_token FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
+            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)?, base_run_id: row.get(3)?, full_scan: row.get(4)?, sync_token: row.get(5)? }),
         ).optional()?;
         if let Some(run) = pending {
             ensure!(
@@ -272,25 +309,54 @@ impl Archive {
                 self.published_run_id.clone()
             },
             full_scan,
+            sync_token: sync.as_ref().map(|sync| sync.token.to_owned()),
         };
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![run.id, self.account, self.homeserver, run.include_media, run.started, run.base_run_id, run.full_scan],
+            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![run.id, self.account, self.homeserver, run.include_media, run.started, run.base_run_id, run.full_scan, run.sync_token],
         )?;
+        let changes = sync.as_ref().and_then(|sync| sync.changes);
         for room in inventory {
+            let delta = changes.and_then(|changes| changes.get(&room.id));
+            let check_history = if room.membership.accessible() {
+                changes.is_none()
+                    || delta.is_some()
+                    || !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM rooms WHERE run_id = ?1 AND room_id = ?2
+                      AND done = 1 AND error IS NULL AND json_extract(info, '$.membership') = ?3)",
+                        params![run.base_run_id, room.id.as_str(), room.membership.as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )?
+            } else {
+                false
+            };
+            let events = delta.map_or(&[][..], Vec::as_slice);
             tx.execute(
-                "INSERT INTO rooms (run_id, room_id, info) VALUES (?1, ?2, ?3)",
-                params![run.id, room.id.as_str(), serde_json::to_string(room)?],
+                "INSERT INTO rooms (run_id, room_id, info, done, check_history, sync_events)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    run.id,
+                    room.id.as_str(),
+                    serde_json::to_string(room)?,
+                    room.membership.accessible() && !check_history,
+                    check_history,
+                    serde_json::to_string(events)?
+                ],
             )?;
         }
         seed_history(&tx, &run, None)?;
+        if let Some(changes) = changes {
+            for (room, events) in changes {
+                store_events(&tx, &run.id, room.as_str(), events)?;
+            }
+        }
         tx.commit()?;
         Ok(run)
     }
 
     pub fn rooms(&self, run: &Run) -> Result<Vec<RoomProgress>> {
-        let mut query = self.db.prepare("SELECT info, cursor, done, restarted, error FROM rooms WHERE run_id = ?1 ORDER BY room_id")?;
+        let mut query = self.db.prepare("SELECT info, cursor, done, restarted, error, check_history FROM rooms WHERE run_id = ?1 ORDER BY room_id")?;
         let mut rows = query.query([&run.id])?;
         let mut rooms = Vec::new();
         while let Some(row) = rows.next()? {
@@ -300,6 +366,7 @@ impl Archive {
                 done: row.get(2)?,
                 restarted: row.get(3)?,
                 error: row.get(4)?,
+                check_history: row.get(5)?,
             });
         }
         Ok(rooms)
@@ -352,6 +419,13 @@ impl Archive {
         )?;
         tx.execute("UPDATE rooms SET cursor = NULL, done = 0, restarted = 1 WHERE run_id = ?1 AND room_id = ?2", values)?;
         seed_history(&tx, run, Some(id.as_str()))?;
+        let events: String = tx.query_row(
+            "SELECT sync_events FROM rooms WHERE run_id = ?1 AND room_id = ?2",
+            values,
+            |row| row.get(0),
+        )?;
+        let events: Vec<Event> = serde_json::from_str(&events)?;
+        store_events(&tx, &run.id, id.as_str(), &events)?;
         tx.commit()?;
         Ok(())
     }

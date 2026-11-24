@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
-    Client, Error as SdkError, HttpError,
+    Client, Error as SdkError, HttpError, RoomState,
     config::{SyncSettings, SyncToken},
     deserialized_responses::TimelineEvent,
     room::{Messages, MessagesOptions, Room},
@@ -12,6 +12,7 @@ use matrix_sdk::{
         presence::PresenceState,
         uint,
     },
+    store::{StateStoreDataKey, StateStoreDataValue},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,46 +48,97 @@ pub struct RoomInfo {
     pub membership: Membership,
 }
 
-pub async fn inventory(client: &Client) -> Result<(Vec<RoomInfo>, String), SdkError> {
+pub struct Inventory {
+    pub rooms: Vec<RoomInfo>,
+    pub next_batch: String,
+    pub changes: Option<BTreeMap<OwnedRoomId, Vec<TimelineEvent>>>,
+}
+
+fn room_name(room: &Room) -> Option<String> {
+    room.cached_display_name()
+        .map(|name| name.to_string())
+        .or_else(|| room.name())
+        .or_else(|| room.canonical_alias().map(|alias| alias.to_string()))
+}
+
+pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory, SdkError> {
+    let cached_token = client
+        .state_store()
+        .get_kv_data(StateStoreDataKey::SyncToken)
+        .await?;
     let mut filter = FilterDefinition::default();
     filter.room.include_leave = true;
-    filter.room.timeline.limit = Some(uint!(1));
+    filter.room.timeline.limit = Some(if since.is_some() { uint!(20) } else { uint!(1) });
+    filter.room.ephemeral.types = Some(Vec::new());
     let sync = client
         .sync_once(
             SyncSettings::new()
-                .token(SyncToken::NoToken)
+                .token(since.map_or(SyncToken::NoToken, |token| {
+                    SyncToken::Specific(token.to_owned())
+                }))
                 .filter(filter.into())
                 .set_presence(PresenceState::Offline)
                 .timeout(Duration::ZERO),
         )
         .await?;
+    let updates = sync.rooms;
+    let duplicate = matches!(cached_token, Some(StateStoreDataValue::SyncToken(token)) if token == sync.next_batch);
     let mut rooms = Vec::new();
-    let updates = &sync.rooms;
-    for (membership, ids) in [
-        (
-            Membership::Joined,
-            updates.joined.keys().collect::<Vec<_>>(),
-        ),
-        (Membership::Left, updates.left.keys().collect()),
-        (Membership::Invited, updates.invited.keys().collect()),
-        (Membership::Knocked, updates.knocked.keys().collect()),
-    ] {
-        for id in ids {
-            let name = client.get_room(id).and_then(|room| {
-                room.cached_display_name()
-                    .map(|name| name.to_string())
-                    .or_else(|| room.name())
-                    .or_else(|| room.canonical_alias().map(|alias| alias.to_string()))
-            });
+    let mut changes = since
+        .filter(|since| !duplicate || *since == sync.next_batch)
+        .map(|_| BTreeMap::new());
+    if duplicate && changes.is_none() {
+        for room in client.rooms() {
+            let membership = match room.state() {
+                RoomState::Joined => Membership::Joined,
+                RoomState::Left | RoomState::Banned => Membership::Left,
+                RoomState::Invited => Membership::Invited,
+                RoomState::Knocked => Membership::Knocked,
+            };
             rooms.push(RoomInfo {
-                id: id.clone(),
-                name,
+                id: room.room_id().to_owned(),
+                name: room_name(&room),
                 membership,
             });
         }
+    } else {
+        let add = |rooms: &mut Vec<RoomInfo>, id: OwnedRoomId, membership| {
+            let name = client.get_room(&id).as_ref().and_then(room_name);
+            rooms.push(RoomInfo {
+                id,
+                name,
+                membership,
+            });
+        };
+        for (id, update) in updates.joined {
+            if let Some(changes) = &mut changes
+                && (update.timeline.limited || !update.timeline.events.is_empty())
+            {
+                changes.insert(id.clone(), update.timeline.events);
+            }
+            add(&mut rooms, id, Membership::Joined);
+        }
+        for (id, update) in updates.left {
+            if let Some(changes) = &mut changes
+                && (update.timeline.limited || !update.timeline.events.is_empty())
+            {
+                changes.insert(id.clone(), update.timeline.events);
+            }
+            add(&mut rooms, id, Membership::Left);
+        }
+        for id in updates.invited.into_keys() {
+            add(&mut rooms, id, Membership::Invited);
+        }
+        for id in updates.knocked.into_keys() {
+            add(&mut rooms, id, Membership::Knocked);
+        }
     }
-    rooms.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok((rooms, sync.next_batch))
+
+    Ok(Inventory {
+        rooms,
+        next_batch: sync.next_batch,
+        changes,
+    })
 }
 
 pub async fn messages(room: &Room, cursor: Option<&str>, limit: u32) -> Result<Messages, SdkError> {
