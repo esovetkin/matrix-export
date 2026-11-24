@@ -102,6 +102,74 @@ fn search_count(reader: &Reader, text: &str) -> usize {
 }
 
 #[test]
+fn search_filters_by_room_display_name_id_and_date_before_paging() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let mut main = room(&ROOM_ID, "Main", Membership::Joined);
+    main.member_names
+        .insert(ACCOUNT.try_into().unwrap(), "Resident Álïce".into());
+    let run = archive
+        .start(
+            &[main, room(&LEFT, "Former", Membership::Left)],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    for (id, count, initial, step) in [(&*ROOM_ID, 60, 10_000, 100), (&*LEFT, 530, 20_000, 1)] {
+        let events: Vec<_> = (0..count)
+            .map(|n| message(id, &format!("${n}"), initial + n * step, "review plan"))
+            .collect();
+        archive.commit_page(&run, id, &events, None).unwrap();
+    }
+    archive.publish(&run, None).unwrap();
+    ensure_current(
+        &archive,
+        &archive.published_snapshot().unwrap().unwrap(),
+        None,
+    )
+    .unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    let term = r#"from:"ÁLÏ" AND "review plan""#;
+    let (first, more) = reader.search(term, None, None, 0).unwrap();
+    let (last, done) = reader.search(term, None, None, PAGE_SIZE).unwrap();
+    assert!(more && !done);
+    let results: BTreeSet<_> = first
+        .into_iter()
+        .chain(last)
+        .map(|message| message.event_id)
+        .collect();
+    assert_eq!(results.len(), 60);
+
+    let mut candidates = Vec::new();
+    reader
+        .visit_newest(
+            r#"from:"ÁLÏ" date:"@10..@11" (review OR absent)"#,
+            |message| {
+                candidates.push(message.timestamp);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        candidates,
+        (100..120).rev().map(|n| n * 100).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        search_count(&reader, r#"from:"@alice:example.test" date:"@20..""#),
+        PAGE_SIZE as usize
+    );
+    assert_eq!(search_count(&reader, r#"from:"ÁLÏ" date:"@20..""#), 0);
+    assert!(reader.search(r#"date:"incorrect""#, None, None, 0).is_err());
+    assert!(
+        reader
+            .search(r#"from:"unterminated"#, None, None, 0)
+            .is_err()
+    );
+}
+
+#[test]
 fn native_index_backfills_copied_published_data_and_validates_failures() {
     let temp = tempfile::tempdir().unwrap();
     let src = temp.path().join("source");

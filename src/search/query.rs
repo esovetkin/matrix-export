@@ -1,0 +1,151 @@
+use std::{borrow::Cow, collections::BTreeMap};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::Local;
+use matrix_sdk::ruma::OwnedRoomId;
+
+use super::{
+    Message, Room,
+    date::DateRange,
+    project::{member_name, timestamp_key},
+    sanitize,
+};
+
+pub(super) struct SearchQuery<'a> {
+    pub text: Cow<'a, str>,
+    pub lower: Option<[u8; 8]>,
+    pub upper: Option<[u8; 8]>,
+    senders: Vec<String>,
+}
+
+impl<'a> SearchQuery<'a> {
+    pub fn parse(text: &'a str) -> Result<Self> {
+        ensure!(
+            text.len() <= 4096,
+            "search query is too long (limit 4096 bytes)"
+        );
+        let mut senders = Vec::new();
+        let mut dates = DateRange::default();
+        let mut words = Vec::new();
+        let mut rest = text;
+        let mut depth = 0;
+        let mut now = None;
+        while !rest.trim_start().is_empty() {
+            rest = rest.trim_start();
+            let (word, remaining) = rest.split_at(word_end(rest));
+            rest = remaining;
+            let head = word.trim_start_matches(['-', '+']);
+            let field = head
+                .strip_prefix("from:")
+                .map(|value| ("from", value))
+                .or_else(|| head.strip_prefix("date:").map(|value| ("date", value)));
+            if let Some((prefix, value)) = field {
+                ensure!(
+                    depth == 0 && head == word,
+                    "{prefix}: must be a top-level filter"
+                );
+                let value = if value.starts_with('"') {
+                    unquote(value).with_context(|| format!("invalid quoted {prefix}: value"))?
+                } else {
+                    value.to_owned()
+                };
+                let value = value.trim();
+                ensure!(!value.is_empty(), "{prefix}: needs a value");
+                if prefix == "from" {
+                    let value = normalize_name(value);
+                    ensure!(!value.is_empty(), "from: needs a visible value");
+                    senders.push(value);
+                } else {
+                    dates.intersect(DateRange::parse(value, now.get_or_insert_with(Local::now))?);
+                }
+                words.push(None);
+            } else {
+                depth += i32::from(word == "(") - i32::from(word == ")");
+                words.push(Some(word));
+            }
+        }
+        let body = if words.iter().any(Option::is_none) {
+            let mut body = Vec::new();
+            for (i, word) in words.iter().enumerate() {
+                let Some(word) = *word else { continue };
+                let joins_filter = i.checked_sub(1).is_some_and(|i| words[i].is_none())
+                    || words.get(i + 1) == Some(&None);
+                if joins_filter && word == "AND" {
+                    continue;
+                }
+                if joins_filter && matches!(word, "OR" | "NOT" | "XOR") {
+                    bail!("combine from: and date: filters with AND");
+                }
+                body.push(word);
+            }
+            Cow::Owned(body.join(" "))
+        } else {
+            Cow::Borrowed(text)
+        };
+        Ok(Self {
+            text: body,
+            lower: dates.start.map(timestamp_key),
+            upper: dates.end.map(timestamp_key),
+            senders,
+        })
+    }
+
+    pub fn has_sender_filter(&self) -> bool {
+        !self.senders.is_empty()
+    }
+
+    pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<OwnedRoomId, Room>) -> bool {
+        if !self.has_sender_filter() {
+            return true;
+        }
+        let sender = message.sender.to_lowercase();
+        let identity = rooms
+            .get(&message.room_id)
+            .and_then(|room| member_name(room, &message.sender))
+            .map(|name| format!("{} ({sender})", normalize_name(name)))
+            .unwrap_or(sender);
+        self.senders.iter().all(|term| identity.contains(term))
+    }
+}
+
+fn normalize_name(name: &str) -> String {
+    sanitize(name)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn word_end(text: &str) -> usize {
+    if text.starts_with(['(', ')']) {
+        return 1;
+    }
+    let mut quoted = false;
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => {
+                chars.next();
+            }
+            c if !quoted && (c.is_whitespace() || c == '(' || c == ')') => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn unquote(value: &str) -> Result<String> {
+    let mut result = String::new();
+    let mut chars = value[1..].chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if chars.next_if_eq(&'"').is_some() => result.push('"'),
+            '"' if chars.peek().is_none() => return Ok(result),
+            '"' => bail!("unexpected text after closing quote"),
+            '\\' if matches!(chars.peek(), Some('"' | '\\')) => result.push(chars.next().unwrap()),
+            c => result.push(c),
+        }
+    }
+    bail!("missing closing quote")
+}

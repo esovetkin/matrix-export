@@ -76,9 +76,7 @@ impl Message {
     pub fn sort_key(&self) -> Vec<u8> {
         let mut key =
             Vec::with_capacity(9 + self.room_id.as_str().len() + self.event_id.as_str().len());
-        let timestamp = self.timestamp.to_be_bytes();
-        key.extend_from_slice(&timestamp);
-        key[0] ^= 0x80;
+        key.extend_from_slice(&timestamp_key(self.timestamp));
         key.extend_from_slice(self.event_id.as_bytes());
         key.push(0);
         key.extend_from_slice(self.room_id.as_bytes());
@@ -95,6 +93,17 @@ impl Message {
             EventStatus::Readable => &self.body,
         }
     }
+}
+
+pub fn timestamp_key(timestamp: i64) -> [u8; 8] {
+    let mut key = timestamp.to_be_bytes();
+    key[0] ^= 0x80;
+    key
+}
+
+pub fn member_name<'a>(room: &'a Room, sender: &str) -> Option<&'a str> {
+    let sender = <&matrix_sdk::ruma::UserId>::try_from(sender).ok()?;
+    room.info.member_names.get(sender).map(String::as_str)
 }
 
 pub fn key(prefix: &str, fields: &[&str]) -> String {

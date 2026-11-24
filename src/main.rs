@@ -79,7 +79,11 @@ enum Command {
     Tui,
     /// List messages and thread roots as JSON
     Search {
-        #[arg(long, default_value = "")]
+        #[arg(
+            long,
+            default_value = "",
+            help = "Search message text with optional from: and date: filters"
+        )]
         query: String,
         #[arg(long, help = "Expand threads and sort by their latest message")]
         threads: bool,

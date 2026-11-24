@@ -5,11 +5,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::search::{Message, Page, Reader, Room, sanitize};
+use crate::search::{Message, Page, Reader, Room, member_name, sanitize};
 
 type RoomLabels = BTreeMap<OwnedRoomId, String>;
 type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
@@ -128,8 +128,7 @@ fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Det
 }
 
 fn sender_display_name(room: &Room, sender: &str) -> Option<String> {
-    let sender = <&UserId>::try_from(sender).ok()?;
-    let name = single_line(room.info.member_names.get(sender)?);
+    let name = single_line(member_name(room, sender)?);
     (!name.is_empty()).then_some(name)
 }
 

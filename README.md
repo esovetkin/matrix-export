@@ -69,6 +69,25 @@ The **From** column shows the sender's room display name when available. The pre
 
 Press **s** to search, **Enter** to open the preview, and **g** to sync in the background and reload the current search. Sync failures and incomplete results show a short message in the minibuffer. Press **C-c l** to open the latest sync log and **q** to return. The current row is highlighted. **Up** and **Down** update the open preview while focus stays in the list. Use **C-x o** to focus the preview. **q** closes the preview from either pane. With the preview closed, **q** returns filtered results to All Messages and leaves All Messages open.
 
+## Search queries
+
+Use these queries in Emacs with **s**, in the TUI search prompt, or with `./matrix-export search --query '…'`.
+
+| Query | Matches |
+|---|---|
+| `from:"alice"` | A case-insensitive substring of the sender's display name or Matrix ID |
+| `from:"@alice:example.org"` | Messages from that Matrix ID |
+| `date:"2026-11-24"` | Messages on November 24 in your local time zone |
+| `date:"yesterday..today"` | Messages on either of those two days |
+| `date:"last week"` | Messages during the previous calendar week |
+| `date:"two weeks ago.."` | Messages from the start of the calendar week two weeks ago onward |
+| `date:"..2026-11"` | Messages up to and including the whole of November 2026 |
+| `"meeting notes" from:"alice" date:"2026-11"` | Messages that match all three conditions |
+
+`date:` uses the Matrix event timestamp. A single expression covers the time it describes. Range bounds include the full named day, month, year, or other time unit, and either bound may be omitted. ISO timestamps with an offset and Unix timestamps such as `date:@1700000000` are also accepted. [Notmuch date and time search](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html#date-and-time-search)
+
+`from:` and `date:` are top-level filters. Combine them with spaces or `AND`. Body expressions can still use grouping, such as `(agenda OR minutes) from:"alice"`. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
+
 ## Read the archive
 
 Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. With media enabled, the manifest links to a media index that maps room and event IDs to local files or download errors.

@@ -7,7 +7,7 @@ rust-version = "1.92"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.28"
 ratatui = "0.29"
 unicode-segmentation = "1"

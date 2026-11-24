@@ -1,4 +1,6 @@
+mod date;
 mod project;
+mod query;
 mod xapian;
 
 use std::{
@@ -12,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use matrix_sdk::ruma::{EventId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -22,7 +24,8 @@ use crate::{
 };
 
 use project::{MESSAGE, REPLY, ROOM, key, message_key, room_key, thread_key};
-pub use project::{Message, Room, sanitize};
+pub use project::{Message, Room, member_name, sanitize};
+use query::SearchQuery;
 use xapian::{Order, Query, Transaction};
 
 const VERSION: u32 = 1;
@@ -516,23 +519,50 @@ impl Reader {
         sender: Option<&str>,
         offset: u32,
     ) -> Result<(Vec<Message>, bool)> {
-        ensure!(
-            text.len() <= 4096,
-            "search query is too long (limit 4096 bytes)"
-        );
+        let query = SearchQuery::parse(text)?;
+        let rooms = self.sender_rooms(&query)?;
         let room = room.map(room_key);
         let sender = sender.map(|sender| key("S", &[sender]));
         let mut terms = vec![MESSAGE];
         terms.extend(room.as_deref());
         terms.extend(sender.as_deref());
-        let mut rows = self.query(Query {
-            text,
-            terms: &terms,
-            offset,
-            limit: PAGE_SIZE + 1,
-            order: Order::Relevance,
-            ..Query::default()
-        })?;
+        let (mut index, mut skip, limit) = if query.has_sender_filter() {
+            (0, offset, 512)
+        } else {
+            (offset, 0, PAGE_SIZE + 1)
+        };
+        let mut rows = Vec::new();
+        'pages: loop {
+            let candidates = self.query::<Message>(Query {
+                text: &query.text,
+                terms: &terms,
+                lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
+                upper: query.upper.as_ref().map_or(&[], |key| &key[..]),
+                offset: index,
+                limit,
+                order: Order::Relevance,
+            })?;
+            let count = candidates.len() as u32;
+            for message in candidates
+                .into_iter()
+                .filter(|message| query.matches_sender(message, &rooms))
+            {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    rows.push(message);
+                    if rows.len() > PAGE_SIZE as usize {
+                        break 'pages;
+                    }
+                }
+            }
+            if count < limit {
+                break;
+            }
+            index = index
+                .checked_add(count)
+                .context("search offset is too large")?;
+        }
         let more = rows.len() > PAGE_SIZE as usize;
         rows.truncate(PAGE_SIZE as usize);
         Ok((rows, more))
@@ -543,16 +573,15 @@ impl Reader {
         text: &str,
         mut visit: impl FnMut(Message) -> Result<()>,
     ) -> Result<()> {
-        ensure!(
-            text.len() <= 4096,
-            "search query is too long (limit 4096 bytes)"
-        );
+        let query = SearchQuery::parse(text)?;
+        let rooms = self.sender_rooms(&query)?;
         const BATCH: u32 = 512;
-        let mut upper = Vec::new();
+        let mut upper = query.upper.map_or_else(Vec::new, |key| key.to_vec());
         loop {
             let batch = self.query::<Message>(Query {
-                text,
+                text: &query.text,
                 terms: &[MESSAGE],
+                lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
                 upper: &upper,
                 order: Order::Newest,
                 limit: BATCH,
@@ -563,13 +592,26 @@ impl Reader {
                 let key = message.sort_key();
                 if key != upper {
                     upper = key;
-                    visit(message)?;
+                    if query.matches_sender(&message, &rooms) {
+                        visit(message)?;
+                    }
                 }
             }
             if last {
                 return Ok(());
             }
         }
+    }
+
+    fn sender_rooms(&self, query: &SearchQuery<'_>) -> Result<BTreeMap<OwnedRoomId, Room>> {
+        if !query.has_sender_filter() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self
+            .rooms()?
+            .into_iter()
+            .map(|room| (room.info.id.clone(), room))
+            .collect())
     }
 
     pub fn thread_size(&self, room: &RoomId, root: &EventId) -> Result<u64> {

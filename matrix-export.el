@@ -257,7 +257,8 @@
   (matrix-export-refresh))
 
 (defun matrix-export-search ()
-  "Read a Matrix search query. An empty query shows all messages."
+  "Search message text with optional from: and date: filters.
+An empty query shows all messages."
   (interactive)
   (setq matrix-export--query
         (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history)))
