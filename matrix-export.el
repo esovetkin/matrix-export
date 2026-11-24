@@ -971,7 +971,7 @@ An empty query shows all messages."
   "Browse and search Matrix messages and thread roots."
   (setq tabulated-list-format
         [("When" 17 nil) ("From" 18 nil) ("Space/Room" 30 nil) ("Thread" 0 nil)]
-        tabulated-list-padding 2
+        tabulated-list-padding 0
         matrix-export--threaded t)
   (add-hook 'kill-buffer-hook #'matrix-export--cancel nil t)
   (add-hook 'kill-buffer-hook #'matrix-export--kill-preview nil t)
