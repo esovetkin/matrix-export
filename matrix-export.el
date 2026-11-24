@@ -5,6 +5,7 @@
 (require 'json)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'url-util)
 
 (defgroup matrix-export nil
   "Browse a local Matrix archive."
@@ -21,6 +22,10 @@
 (defcustom matrix-export-output-directory nil
   "Optional archive directory that overrides the CLI configuration."
   :type '(choice (const :tag "Use CLI configuration" nil) directory))
+
+(defcustom matrix-export-element-url "https://app.element.io"
+  "Base URL of the Element Web instance used to open messages."
+  :type 'string)
 
 (defvar matrix-export-search-history nil)
 (defvar-local matrix-export--preview nil)
@@ -378,6 +383,19 @@
             matrix-export--command command)
       (matrix-export--load-preview id))))
 
+(defun matrix-export-open-in-element ()
+  "Open the selected or previewed message in Element Web."
+  (interactive)
+  (let ((id (if (derived-mode-p 'matrix-export-message-mode)
+                matrix-export--preview-id
+              (tabulated-list-get-id))))
+    (unless (consp id)
+      (user-error "No message selected"))
+    (browse-url
+     (concat (string-trim-right matrix-export-element-url "/+")
+             "/#/room/" (url-hexify-string (car id))
+             "/" (url-hexify-string (cdr id))))))
+
 (defun matrix-export--write-sync-log (title details)
   (unless (buffer-live-p matrix-export--sync-log)
     (setq matrix-export--sync-log (generate-new-buffer "*Matrix sync log*"))
@@ -471,6 +489,7 @@
 (define-key matrix-export-search-mode-map (kbd "TAB") #'matrix-export-toggle-thread)
 (define-key matrix-export-search-mode-map (kbd "<tab>") #'matrix-export-toggle-thread)
 (define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
+(define-key matrix-export-search-mode-map (kbd "o") #'matrix-export-open-in-element)
 (define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
 
 (define-derived-mode matrix-export-search-mode tabulated-list-mode "Matrix Search"
@@ -491,6 +510,7 @@
     map))
 
 (define-key matrix-export-message-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
+(define-key matrix-export-message-mode-map (kbd "o") #'matrix-export-open-in-element)
 
 (define-derived-mode matrix-export-message-mode special-mode "Matrix Message"
   "Read an archived Matrix message."
