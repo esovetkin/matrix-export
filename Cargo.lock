@@ -1887,6 +1887,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "toml",
  "url",
  "uuid",
  "zeroize",

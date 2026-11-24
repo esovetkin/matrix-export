@@ -4,7 +4,8 @@ mod export;
 mod matrix;
 
 use std::{
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -13,19 +14,28 @@ use std::{
     time::Duration,
 };
 
+use anyhow::{Context, Result};
 use clap::Parser;
 use matrix_sdk::ruma::OwnedUserId;
+use serde::Deserialize;
+
+const DEFAULT_CONFIG: &str = "matrix-export.toml";
 
 #[derive(Parser)]
 #[command(
     version,
     about = "Export accessible Matrix room history to a local archive"
 )]
-struct Args {
-    #[arg(long)]
-    user: OwnedUserId,
-    #[arg(long)]
-    output: PathBuf,
+struct Cli {
+    #[arg(
+        long,
+        help = "Read user and output from a TOML file (default: matrix-export.toml)"
+    )]
+    config: Option<PathBuf>,
+    #[arg(long, help = "Matrix user ID, overriding the configured user")]
+    user: Option<OwnedUserId>,
+    #[arg(long, help = "Archive directory, overriding the configured output")]
+    output: Option<PathBuf>,
     #[arg(long)]
     homeserver: Option<url::Url>,
     #[arg(long)]
@@ -39,8 +49,62 @@ struct Args {
     full: bool,
 }
 
+struct Args {
+    user: OwnedUserId,
+    output: PathBuf,
+    homeserver: Option<url::Url>,
+    include_media: bool,
+    non_interactive: bool,
+    full: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    user: Option<OwnedUserId>,
+    output: Option<PathBuf>,
+}
+
+impl Cli {
+    fn resolve(self, default_config: &Path) -> Result<Args> {
+        let path = self.config.as_deref().unwrap_or(default_config);
+        let config: Config = match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text)
+                .with_context(|| format!("invalid config {}", path.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.config.is_none() => {
+                Config::default()
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading config {}", path.display()));
+            }
+        };
+
+        let user = self
+            .user
+            .or(config.user)
+            .context("specify --user or set user in the config file")?;
+        let output = self
+            .output
+            .or_else(|| {
+                config
+                    .output
+                    .map(|output| path.parent().unwrap_or(Path::new("")).join(output))
+            })
+            .context("specify --output or set output in the config file")?;
+
+        Ok(Args {
+            user,
+            output,
+            homeserver: self.homeserver,
+            include_media: self.include_media,
+            non_interactive: self.non_interactive,
+            full: self.full,
+        })
+    }
+}
+
 fn main() -> ExitCode {
-    let args = match Args::try_parse() {
+    let cli = match Cli::try_parse() {
         Ok(args) => args,
         Err(error) => {
             let failed = error.use_stderr();
@@ -50,6 +114,13 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::SUCCESS
             };
+        }
+    };
+    let args = match cli.resolve(Path::new(DEFAULT_CONFIG)) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("matrix-export: {error:#}");
+            return ExitCode::FAILURE;
         }
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -102,8 +173,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_required_arguments_and_rejects_invalid_ids() {
-        let args = Args::try_parse_from([
+    fn parses_cli_flags_and_rejects_invalid_ids() {
+        let args = Cli::try_parse_from([
             "matrix-export",
             "--user",
             "@alice:example.test",
@@ -113,16 +184,86 @@ mod tests {
         .unwrap();
         assert!(!args.include_media);
         assert!(
-            Args::try_parse_from(["matrix-export", "--user", "alice", "--output", "archive"])
+            Cli::try_parse_from(["matrix-export", "--user", "alice", "--output", "archive"])
                 .is_err()
         );
         assert_eq!(
-            Args::try_parse_from(["matrix-export", "--help"])
+            Cli::try_parse_from(["matrix-export", "--help"])
                 .err()
                 .unwrap()
                 .kind(),
             clap::error::ErrorKind::DisplayHelp
         );
+    }
+    #[test]
+    fn resolves_default_and_explicit_configs_with_cli_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(DEFAULT_CONFIG);
+        fs::write(
+            &config,
+            "user = \"@alice:example.test\"\noutput = \"archive\"\n",
+        )
+        .unwrap();
+
+        let args = Cli::try_parse_from(["matrix-export"])
+            .unwrap()
+            .resolve(&config)
+            .unwrap();
+        assert_eq!(args.user.as_str(), "@alice:example.test");
+        assert_eq!(args.output, dir.path().join("archive"));
+
+        let args = Cli::try_parse_from([
+            "matrix-export",
+            "--config",
+            config.to_str().unwrap(),
+            "--user",
+            "@bob:example.test",
+            "--output",
+            "./override",
+            "--non-interactive",
+        ])
+        .unwrap()
+        .resolve(Path::new("unused.toml"))
+        .unwrap();
+        assert_eq!(args.user.as_str(), "@bob:example.test");
+        assert_eq!(args.output, PathBuf::from("./override"));
+        assert!(args.non_interactive);
+    }
+
+    #[test]
+    fn missing_default_is_optional_but_explicit_config_must_be_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(DEFAULT_CONFIG);
+        let flags = [
+            "matrix-export",
+            "--user",
+            "@alice:example.test",
+            "--output",
+            "archive",
+        ];
+        assert!(Cli::try_parse_from(flags).unwrap().resolve(&config).is_ok());
+        assert!(
+            Cli::try_parse_from(["matrix-export"])
+                .unwrap()
+                .resolve(&config)
+                .is_err()
+        );
+
+        let explicit = ["matrix-export", "--config", config.to_str().unwrap()];
+        let missing = Cli::try_parse_from(explicit)
+            .unwrap()
+            .resolve(&config)
+            .err()
+            .unwrap();
+        assert!(missing.to_string().contains("reading config"));
+
+        fs::write(&config, "user = \"invalid\"").unwrap();
+        let invalid = Cli::try_parse_from(explicit)
+            .unwrap()
+            .resolve(&config)
+            .err()
+            .unwrap();
+        assert!(invalid.to_string().contains("invalid config"));
     }
 }
 

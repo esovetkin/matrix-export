@@ -8,8 +8,17 @@ Build on Linux with Rust 1.92, a C toolchain, and SQLite development libraries.
 
 ```sh
 cargo install --path . --locked
-matrix-export --user '@you:your-homeserver' --output ./matrix-archive
+matrix-export
 ```
+
+By default, the CLI reads `matrix-export.toml` in the current directory. Set the Matrix account and archive directory with these keys.
+
+```toml
+user = "@you:your-homeserver"
+output = "./matrix-archive"
+```
+
+Use `--config path/to/export.toml` to select another file. A relative `output` in the file is resolved from that file's directory. The `--user` and `--output` flags override the corresponding settings. A relative `--output` is resolved from the current directory. If the default file is absent, supply both flags.
 
 The first run prompts for the login supported by your homeserver. For browser sign-in, complete the sign-in in your browser and return to the terminal. Use `--homeserver https://matrix.example.org` if discovery cannot find the server. The command creates the output directory with private permissions. An existing output directory must be private.
 
@@ -20,7 +29,7 @@ Use `--include-media` to download attachments through Matrix. Downloads run one 
 Rerun the same command and options after Ctrl+C to resume. With an existing archive, repeat exports are incremental by default. The exporter fetches backward to a known event in each previously completed room and keeps the cumulative history in the new snapshot. It scans all visible history for new rooms and rooms whose previous boundary cannot be used. Earlier snapshots remain available.
 
 ```sh
-matrix-export --user '@you:your-homeserver' --output ./matrix-archive --non-interactive
+matrix-export --non-interactive
 ```
 
 Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. The manifest records the base run ID for incremental exports.
