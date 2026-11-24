@@ -140,6 +140,8 @@ Adjacent calendar periods meet at midnight. If midnight repeats, they meet at it
 
 `from:`, `date:`, and `room:` are top-level filters. Filter names and operators are case-insensitive. Combine filters with spaces or `and`. Body expressions can use grouping, such as `(agenda or minutes) FROM:"alice" ROOM:"release planning"`. Quote words such as `"and"` to search for them literally. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
 
+A quoted room filter such as `room:"!alerts"` searches room names when the index has no room with that exact ID.
+
 ## Read the archive
 
 Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. Older snapshots may also have a media index linking to previously saved attachments.

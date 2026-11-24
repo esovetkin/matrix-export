@@ -267,7 +267,7 @@ fn publish(root: &Path, include_new: bool) {
         ),
         (
             SENDERS,
-            json!({"id": SENDERS, "name": "Sender IDs", "membership": "joined",
+            json!({"id": SENDERS, "name": "!alerts", "membership": "joined",
                    "member_names": {ACCOUNT: "Alice Chen", BOB: ACCOUNT}}),
             vec![
                 event(SENDERS, "$alice", ACCOUNT, 40_010, "sender identifier"),
@@ -542,21 +542,51 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     assert_eq!(fourth["messages"][0]["edited"], true);
     assert_eq!(fourth["messages"][0]["snippet"], "review plan edited");
 
-    for filter in [
-        r#"room:"! Release Planning""#,
-        r#"room:"Release Planning""#,
-        "room:!other:example.test",
-        r#"room:"!other:example.test""#,
+    for (query, room, event) in [
+        (
+            r#"room:"! Release Planning" "review plan" date:@10"#,
+            OTHER,
+            "$tie",
+        ),
+        (
+            r#"room:"Release Planning" "review plan" date:@10"#,
+            OTHER,
+            "$tie",
+        ),
+        (
+            r#"room:!other:example.test "review plan" date:@10"#,
+            OTHER,
+            "$tie",
+        ),
+        (
+            r#"room:"!other:example.test" "review plan" date:@10"#,
+            OTHER,
+            "$tie",
+        ),
+        (
+            r#"room:"!alerts" from:@alice:example.test"#,
+            SENDERS,
+            "$alice",
+        ),
+        (
+            r#"room:"alerts" from:@alice:example.test"#,
+            SENDERS,
+            "$alice",
+        ),
+        (
+            "room:!senders:example.test from:@alice:example.test",
+            SENDERS,
+            "$alice",
+        ),
     ] {
-        let query = format!(r#"{filter} "review plan" date:@10"#);
         let rows: Vec<Value> =
-            serde_json::from_slice(&cli(&config, &["search", "--query", &query])).unwrap();
+            serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();
         assert_eq!(rows.len(), 1, "{query}");
-        assert_eq!(rows[0]["room_id"], OTHER, "{query}");
-        assert_eq!(rows[0]["event_id"], "$tie", "{query}");
+        assert_eq!(rows[0]["room_id"], room, "{query}");
+        assert_eq!(rows[0]["event_id"], event, "{query}");
         assert_eq!(
-            ids(&client.search(&query, 10, None)),
-            [(OTHER, "$tie")],
+            ids(&client.search(query, 10, None)),
+            [(room, event)],
             "{query}"
         );
     }

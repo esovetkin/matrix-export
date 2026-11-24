@@ -661,10 +661,9 @@ impl Reader {
         if !query.needs_sender_names() && !query.has_room_filter() {
             return Ok(BTreeMap::new());
         }
-        Ok(self
-            .rooms_with_checkpoint(checkpoint)?
+        Ok(query
+            .filter_rooms(self.rooms_with_checkpoint(checkpoint)?)
             .into_iter()
-            .filter(|room| query.matches_room(room))
             .map(|room| (room.info.id.clone(), room))
             .collect())
     }

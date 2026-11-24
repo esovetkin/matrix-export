@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
@@ -20,7 +23,10 @@ pub(crate) struct SearchQuery<'a> {
 }
 
 enum RoomFilter {
-    Id(String),
+    Id {
+        id: String,
+        name_fallback: Option<String>,
+    },
     Name(String),
 }
 
@@ -66,7 +72,8 @@ impl<'a> SearchQuery<'a> {
                     depth == 0 && head == word,
                     "{prefix}: must be a top-level filter"
                 );
-                let value = if value.starts_with('"') {
+                let quoted = value.starts_with('"');
+                let value = if quoted {
                     unquote(value).with_context(|| format!("invalid quoted {prefix}: value"))?
                 } else {
                     value.to_owned()
@@ -90,7 +97,10 @@ impl<'a> SearchQuery<'a> {
                         senders.push(filter);
                     }
                     "room" if value.starts_with('!') && !value.contains(char::is_whitespace) => {
-                        rooms.push(RoomFilter::Id(value.to_owned()))
+                        rooms.push(RoomFilter::Id {
+                            id: value.to_owned(),
+                            name_fallback: quoted.then(|| normalize_name(value)),
+                        });
                     }
                     _ => {
                         let value = normalize_name(value);
@@ -154,11 +164,31 @@ impl<'a> SearchQuery<'a> {
         !self.rooms.is_empty()
     }
 
-    pub fn matches_room(&self, room: &Room) -> bool {
-        self.rooms.iter().all(|filter| match filter {
-            RoomFilter::Id(id) => room.info.id.as_str() == id,
-            RoomFilter::Name(name) => normalize_name(room.label()).contains(name),
-        })
+    pub fn filter_rooms(&self, mut rooms: Vec<Room>) -> Vec<Room> {
+        let exact_ids: BTreeSet<_> = self
+            .rooms
+            .iter()
+            .filter_map(|filter| match filter {
+                RoomFilter::Id {
+                    id,
+                    name_fallback: Some(_),
+                } if rooms.iter().any(|room| room.info.id.as_str() == id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        rooms.retain(|room| {
+            self.rooms.iter().all(|filter| match filter {
+                RoomFilter::Id {
+                    id,
+                    name_fallback: Some(name),
+                } if !exact_ids.contains(id.as_str()) => {
+                    normalize_name(room.label()).contains(name)
+                }
+                RoomFilter::Id { id, .. } => room.info.id.as_str() == id,
+                RoomFilter::Name(name) => normalize_name(room.label()).contains(name),
+            })
+        });
+        rooms
     }
 
     pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<OwnedRoomId, Room>) -> bool {
