@@ -38,9 +38,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     Args,
-    archive::{atomic_write, hash, lock, private_dir},
+    archive::{atomic_write, hash, open_lock, private_dir, try_lock},
     matrix,
 };
+
+const ATTACHMENT_LOCK_WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -165,7 +167,7 @@ pub struct Auth {
     profile_dir: PathBuf,
     credentials: CredentialStore,
     non_interactive: bool,
-    _lock: File,
+    account_lock: File,
     #[cfg(test)]
     test_transport: Option<reqwest::Client>,
     #[cfg(test)]
@@ -174,13 +176,28 @@ pub struct Auth {
 
 impl Auth {
     pub fn open(args: &Args) -> Result<Self> {
-        let state = dirs::state_dir()
+        Self::open_at(args, Self::state_directory()?, true)
+    }
+
+    pub async fn open_for_attachment(args: &Args) -> Result<Self> {
+        Self::prepare_at(args, Self::state_directory()?, true)?
+            .wait_for_lock(ATTACHMENT_LOCK_WAIT)
+            .await
+    }
+
+    fn state_directory() -> Result<PathBuf> {
+        dirs::state_dir()
             .or_else(dirs::data_local_dir)
-            .context("no local state directory is available")?;
-        Self::open_at(args, state, true)
+            .context("no local state directory is available")
     }
 
     pub(crate) fn open_at(args: &Args, state: PathBuf, use_system_keyring: bool) -> Result<Self> {
+        let auth = Self::prepare_at(args, state, use_system_keyring)?;
+        try_lock(&auth.account_lock)?;
+        Ok(auth)
+    }
+
+    fn prepare_at(args: &Args, state: PathBuf, use_system_keyring: bool) -> Result<Self> {
         if let Some(url) = &args.homeserver {
             validate_homeserver(url)?;
         }
@@ -204,7 +221,7 @@ impl Auth {
             !state_root.starts_with(&output) && !output.starts_with(state_root),
             "archive and exporter authentication state must be outside each other"
         );
-        let lock = lock(&profile_dir.join("account.lock"))?;
+        let account_lock = open_lock(&profile_dir.join("account.lock"))?;
         let credentials = CredentialStore {
             profile,
             fallback: profile_dir.join("session.json"),
@@ -216,12 +233,31 @@ impl Auth {
             profile_dir,
             credentials,
             non_interactive: args.non_interactive,
-            _lock: lock,
+            account_lock,
             #[cfg(test)]
             test_transport: None,
             #[cfg(test)]
             test_password: None,
         })
+    }
+
+    async fn wait_for_lock(self, wait: Duration) -> Result<Self> {
+        let contended = fs2::lock_contended_error().raw_os_error();
+        tokio::time::timeout(wait, async {
+            loop {
+                match fs2::FileExt::try_lock_exclusive(&self.account_lock) {
+                    Ok(()) => return Ok(self),
+                    Err(error) if error.raw_os_error() == contended => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => return Err(error).context("locking the Matrix account profile"),
+                }
+            }
+        })
+        .await
+        .context(
+            "timed out waiting for this Matrix account's current sync or attachment download",
+        )?
     }
 
     #[cfg(test)]
@@ -683,6 +719,44 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn attachment_waits_for_profile_and_times_out_if_it_stays_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("archive");
+        private_dir(&output).unwrap();
+        let args = Args {
+            user: "@alice:example.test".try_into().unwrap(),
+            output,
+            homeserver: Some("https://example.test/".parse().unwrap()),
+            non_interactive: true,
+            recover_keys: false,
+            full: false,
+        };
+        let state = directory.path().join("state");
+        let held = Auth::open_at(&args, state.clone(), false).unwrap();
+        let waiting = || Auth::prepare_at(&args, state.clone(), false).unwrap();
+
+        let error = waiting()
+            .wait_for_lock(Duration::from_millis(20))
+            .await
+            .err()
+            .expect("attachment should time out while the profile stays busy");
+        assert!(error.to_string().contains("timed out waiting"));
+        assert!(Auth::open_at(&args, state.clone(), false).is_err());
+
+        let queued = waiting().wait_for_lock(Duration::from_secs(2));
+        tokio::pin!(queued);
+        tokio::select! {
+            _ = &mut queued => panic!("attachment ran while the profile was still locked"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        drop(held);
+        let acquired = queued.await.unwrap();
+        assert!(Auth::open_at(&args, state.clone(), false).is_err());
+        drop(acquired);
+        assert!(Auth::open_at(&args, state, false).is_ok());
+    }
 
     #[tokio::test]
     async fn missing_session_is_fatal_in_noninteractive_mode_without_network() {

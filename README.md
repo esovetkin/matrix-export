@@ -28,6 +28,8 @@ If you replace the backup recovery key or the export reports missing room keys, 
 
 Sync exports message history and attachment references. Download individual attachments on demand in Emacs or with `matrix-export attachment --room='!room:example.org' --event='$event'`. The command uses a matching, verified copy from the archive when available and uses the saved Matrix session to fetch other attachments. Files go to `matrix-export` under the system Downloads directory, with `~/downloads` as the fallback. Use `--directory` to pick a different location outside the archive. Downloads have a two-minute budget and a 32 MiB size limit. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
+Network attachment requests wait up to three minutes for another download or sync using the same Matrix account profile. Verified local copies are available immediately.
+
 Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history.
 
 ```sh

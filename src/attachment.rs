@@ -77,7 +77,7 @@ pub async fn run(
         recover_keys: false,
         full: false,
     };
-    let auth = Auth::open(&args)?;
+    let auth = Auth::open_for_attachment(&args).await?;
     let client = auth
         .connect(false)
         .await

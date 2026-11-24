@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -104,16 +104,24 @@ pub fn require_staging_file(root: &Path) -> Result<()> {
 }
 
 pub fn lock(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
+    let file = open_lock(path)?;
+    try_lock(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(path)?;
-    fs2::FileExt::try_lock_exclusive(&file)
-        .context("another export is using this directory or account")?;
-    Ok(file)
+        .open(path)
+}
+
+pub(crate) fn try_lock(file: &File) -> Result<()> {
+    fs2::FileExt::try_lock_exclusive(file)
+        .context("another export is using this directory or account")
 }
 
 pub fn atomic_write(
