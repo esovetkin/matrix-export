@@ -23,10 +23,10 @@ PRAGMA user_version = 4;
 
 const VIEWS: &str = "
 CREATE TEMP VIEW staged_rooms AS
-SELECT r.run_id, r.room_id, (p.full_scan = 0 OR r.error IS NOT NULL) AS inherits
+SELECT r.run_id, r.room_id, (p.full_scan = 0 OR r.error IS NOT NULL
+    OR json_extract(r.info, '$.membership') NOT IN ('joined','left')) AS inherits
 FROM rooms r JOIN runs p ON p.id = r.run_id
-WHERE p.published = 0
-    AND json_extract(r.info, '$.membership') IN ('joined','left');
+WHERE p.published = 0;
 
 CREATE TEMP VIEW inherited_rooms AS
 SELECT run_id, room_id FROM staged_rooms WHERE inherits;
@@ -528,7 +528,7 @@ impl Archive {
             "INSERT OR IGNORE INTO redactions
             SELECT 'current', t.room_id, t.target FROM redactions t
             JOIN rooms r USING (run_id, room_id)
-            WHERE t.run_id = ?1 AND json_extract(r.info, '$.membership') IN ('joined','left')",
+            WHERE t.run_id = ?1",
             [run],
         )?;
         tx.execute(

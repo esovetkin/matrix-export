@@ -1003,17 +1003,17 @@ impl Archive {
         Ok(relative)
     }
 
-    pub fn retain_failed_full_room_history(&mut self, run: &Run) -> Result<()> {
+    pub fn retain_unscanned_full_room_history(&mut self, run: &Run) -> Result<()> {
         if !run.full_scan || self.managed {
             return Ok(());
         }
-        let failed: BTreeSet<_> = self
+        let unscanned: BTreeMap<_, _> = self
             .rooms(run)?
             .into_iter()
-            .filter(|room| room.info.membership.accessible() && room.error.is_some())
-            .map(|room| room.info.id)
+            .filter(|room| !room.info.membership.accessible() || room.error.is_some())
+            .map(|room| (room.info.id, room.info.membership))
             .collect();
-        if failed.is_empty() {
+        if unscanned.is_empty() {
             return Ok(());
         }
         let Some(previous) = self.published_snapshot()? else {
@@ -1024,7 +1024,7 @@ impl Archive {
         for room in previous
             .rooms
             .iter()
-            .filter(|room| room.path.is_some() && failed.contains(&room.room.id))
+            .filter(|room| room.path.is_some() && unscanned.contains_key(&room.room.id))
         {
             let room_id = room.room.id.as_str();
             let mut redactions =
@@ -1038,7 +1038,7 @@ impl Archive {
                 store_event(&tx, &run.id, room_id, &event, false)
             })
             .with_context(|| format!("retaining previously published history for {room_id}"))?;
-            if run.include_media {
+            if run.include_media || !unscanned[&room.room.id].accessible() {
                 tx.execute(
                     "INSERT OR IGNORE INTO media
                      SELECT ?1, m.room_id, m.event_id, m.record
@@ -1080,13 +1080,7 @@ impl Archive {
             let info = progress.info;
             let key = params![run.id, info.id.as_str()];
             let old = old_rooms.get(&info.id).copied();
-            let reuse = if let Some(old) = old {
-                old.room.membership.accessible()
-                    && info.membership.accessible()
-                    && !delta::room_changed(&self.db, run, &info.id)?
-            } else {
-                false
-            };
+            let reuse = old.is_some() && !delta::room_changed(&self.db, run, &info.id)?;
             let (events, messages, undecryptable, oldest, newest) = if let Some(old) =
                 old.filter(|_| reuse)
             {
@@ -1097,8 +1091,6 @@ impl Archive {
                     old.oldest_event_ts,
                     old.newest_event_ts,
                 )
-            } else if self.managed && !info.membership.accessible() {
-                (0, 0, 0, None, None)
             } else {
                 self.db.query_row(&format!(
                     "SELECT COUNT(*),
@@ -1130,7 +1122,7 @@ impl Archive {
                 (_, _, 0, _, _) => "empty",
                 _ => "complete",
             };
-            let path = if info.membership.accessible() && (progress.done || events > 0) {
+            let path = if events > 0 || (info.membership.accessible() && progress.done) {
                 let old_path = old.and_then(|room| room.path.as_deref());
                 if let Some(path) = old_path.filter(|_| reuse) {
                     Some(path.to_owned())
@@ -1249,28 +1241,26 @@ fn seed_history(tx: &rusqlite::Transaction<'_>, run: &Run, room: Option<&str>) -
         "INSERT INTO events
          SELECT ?1, e.room_id, e.event_id, e.timestamp, e.rank, e.record
          FROM events e JOIN rooms r ON r.run_id = ?1 AND r.room_id = e.room_id
-         WHERE e.run_id = ?2 AND (?3 IS NULL OR e.room_id = ?3)
-           AND json_extract(r.info, '$.membership') IN ('joined', 'left')",
+         WHERE e.run_id = ?2 AND (?3 IS NULL OR e.room_id = ?3)",
         values,
     )?;
     tx.execute(
         "INSERT INTO redactions
          SELECT ?1, d.room_id, d.target
          FROM redactions d JOIN rooms r ON r.run_id = ?1 AND r.room_id = d.room_id
-         WHERE d.run_id = ?2 AND (?3 IS NULL OR d.room_id = ?3)
-           AND json_extract(r.info, '$.membership') IN ('joined', 'left')",
+         WHERE d.run_id = ?2 AND (?3 IS NULL OR d.room_id = ?3)",
         values,
     )?;
-    if run.include_media {
-        tx.execute(
-            "INSERT INTO media
-             SELECT ?1, m.room_id, m.event_id, m.record
-             FROM media m JOIN events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
-             WHERE m.run_id = ?2 AND (?3 IS NULL OR m.room_id = ?3)
-               AND e.rank = 1 AND json_extract(m.record, '$.path') IS NOT NULL",
-            values,
-        )?;
-    }
+    tx.execute(
+        "INSERT INTO media
+         SELECT ?1, m.room_id, m.event_id, m.record
+         FROM media m JOIN events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
+         JOIN rooms r ON r.run_id = e.run_id AND r.room_id = e.room_id
+         WHERE m.run_id = ?2 AND (?3 IS NULL OR m.room_id = ?3)
+           AND e.rank = 1 AND json_extract(m.record, '$.path') IS NOT NULL
+           AND (?4 OR json_extract(r.info, '$.membership') NOT IN ('joined', 'left'))",
+        params![run.id, base, room, run.include_media],
+    )?;
     Ok(())
 }
 

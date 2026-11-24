@@ -587,6 +587,118 @@ fn cache_attachment(archive: &Archive, run: &Run, event: &Event) -> String {
 }
 
 #[test]
+fn invited_rooms_keep_archived_history_after_cleanup() {
+    use crate::export::select_rooms;
+
+    for managed in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let joined = info("!reinvited:example.test");
+        let mut archive = if managed {
+            Archive::open(&root, ACCOUNT, SERVER).unwrap()
+        } else {
+            Archive::open_legacy(&root, ACCOUNT, SERVER).unwrap()
+        };
+        let run = archive
+            .start(std::slice::from_ref(&joined), true, false, None)
+            .unwrap();
+        let attachment =
+            attachment_event(&joined, "$file", json!({"url": "mxc://example.test/file"}));
+        let events = [message(&joined, "$original", 1), attachment];
+        archive
+            .commit_page(&run, &joined.id, &events, None)
+            .unwrap();
+        let file = cache_attachment(&archive, &run, &events[1]);
+        let before = finish(&mut archive, &run);
+        let original_path = room_path(&before, &joined);
+        let mut invited = joined.clone();
+        invited.membership = Membership::Invited;
+        invited.name = None;
+        let mut new_invite = info("!new:example.test");
+        new_invite.membership = Membership::Invited;
+        let mut previous = before.run_id;
+
+        for (full, include_media, reported) in [
+            (false, false, vec![invited.clone(), new_invite.clone()]),
+            (false, true, vec![]),
+            (true, true, vec![invited.clone(), new_invite.clone()]),
+        ] {
+            let snapshot = archive.published_snapshot().unwrap().unwrap();
+            let selection = select_rooms(
+                snapshot.rooms.into_iter().map(|entry| entry.room),
+                reported,
+                full,
+            )
+            .unwrap();
+            let rooms = selection.rooms.into_values().collect::<Vec<_>>();
+            let changes = BTreeMap::new();
+            let run = archive
+                .start(
+                    &rooms,
+                    include_media,
+                    full,
+                    Some(SyncCheckpoint {
+                        token: "invite-test",
+                        changes: (!full).then_some(&changes),
+                        omitted: &selection.omitted,
+                    }),
+                )
+                .unwrap();
+            assert!(archive.rooms(&run).unwrap().iter().all(|room| {
+                !room.info.membership.accessible() && !room.check_history && room.error.is_none()
+            }));
+            archive.retain_unscanned_full_room_history(&run).unwrap();
+            if include_media {
+                assert!(archive.media_candidates(&run, None).unwrap().is_empty());
+            }
+            let published = finish(&mut archive, &run);
+            let retained = published
+                .rooms
+                .iter()
+                .find(|entry| entry.room.id == joined.id)
+                .unwrap();
+            assert_eq!(retained.room.membership, Membership::Invited);
+            assert_eq!(retained.room.name, joined.name);
+            assert_eq!(retained.status, "skipped");
+            assert_eq!(retained.events, 2);
+            assert!(root.join(retained.path.as_ref().unwrap()).is_file());
+            if managed {
+                assert_eq!(retained.path.as_deref(), Some(original_path));
+            }
+            let unseen = published
+                .rooms
+                .iter()
+                .find(|entry| entry.room.id == new_invite.id)
+                .unwrap();
+            assert_eq!(unseen.status, "skipped");
+            assert_eq!(unseen.events, 0);
+            assert!(unseen.path.is_none());
+            if !full {
+                assert_ne!(published.run_id, previous);
+            }
+            previous = published.run_id;
+            let reader = search::Reader::open(&root, None).unwrap();
+            let mut hits = Vec::new();
+            reader
+                .visit_newest("original", |message| {
+                    hits.push(message.event_id.to_string());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(hits, ["$original"]);
+            assert_eq!(fs::read(root.join(&file)).unwrap(), b"$file");
+        }
+        if managed {
+            assert!(
+                !root
+                    .join(format!("snapshots/{}.json", before.run_id))
+                    .exists()
+            );
+        }
+    }
+}
+
+#[test]
 fn text_only_full_rescan_keeps_cached_attachment_without_republishing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

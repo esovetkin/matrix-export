@@ -243,12 +243,15 @@ async fn export(
         if progress.check_history
             && progress.done
             && progress.error.is_none()
+            && inventory
+                .get(&info.id)
+                .is_some_and(|membership| membership.accessible())
             && let Some(room) = client.get_room(&info.id)
         {
             complete_threads(&mut archive, &run, &room, &info.id).await?;
         }
     }
-    archive.retain_failed_full_room_history(&run)?;
+    archive.retain_unscanned_full_room_history(&run)?;
     if run.include_media {
         download_media(&mut archive, &run, |request| async move {
             matrix::retry(|| async { client.media().get_media_content(&request, false).await })
@@ -346,11 +349,22 @@ pub(crate) fn select_rooms(
     );
     let mut omitted = BTreeSet::new();
     for room in previous {
-        if let std::collections::btree_map::Entry::Vacant(entry) = rooms.entry(room.id.clone()) {
-            if fresh {
-                omitted.insert(room.id.clone());
+        match rooms.entry(room.id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                if fresh {
+                    omitted.insert(room.id.clone());
+                }
+                entry.insert(room);
             }
-            entry.insert(room);
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let reported = entry.get_mut();
+                if !reported.membership.accessible() {
+                    reported.name = reported.name.take().or(room.name);
+                    reported.member_names = room.member_names;
+                    reported.space_children = room.space_children;
+                    reported.via = room.via;
+                }
+            }
         }
     }
     Ok(RoomSelection { rooms, omitted })

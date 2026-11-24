@@ -905,8 +905,8 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     )
     .await
     .unwrap();
-    archive.retain_failed_full_room_history(&rescan).unwrap();
-    archive.retain_failed_full_room_history(&rescan).unwrap();
+    archive.retain_unscanned_full_room_history(&rescan).unwrap();
+    archive.retain_unscanned_full_room_history(&rescan).unwrap();
     let manifest = archive.publish(&rescan, None).unwrap();
     assert!(manifest.partial());
     assert_eq!(manifest.rooms[0].status, "partial");
@@ -1348,7 +1348,9 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         archive
             .commit_page(&fallback, &a.id, &[message(&a, "$a1", 1)], None)
             .unwrap();
-        archive.retain_failed_full_room_history(&fallback).unwrap();
+        archive
+            .retain_unscanned_full_room_history(&fallback)
+            .unwrap();
         assert!(archive.publish(&fallback, None).unwrap().partial());
         let refreshed_snapshot = archive.published_snapshot().unwrap().unwrap();
         search::advance_to(&archive, Some(&original), &refreshed_snapshot, None).unwrap();

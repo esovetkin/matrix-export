@@ -34,7 +34,7 @@ Rerun the same command and options after Ctrl+C to resume. The exporter stores t
 matrix-export --non-interactive
 ```
 
-Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails or a refreshed room inventory omits an archived room, its previously published history stays available in the archive and search index. The manifest reports rooms whose history could not be refreshed. Completed room rescans can replace their history. The manifest records the base run ID for incremental exports.
+Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails or a refreshed room inventory omits an archived room, its previously published history stays available in the archive and search index. Invites skip history fetching and keep previously archived messages searchable. The manifest reports rooms whose history could not be refreshed. Completed room rescans can replace their history. The manifest records the base run ID for incremental exports.
 
 ## Archive storage and maintenance
 
