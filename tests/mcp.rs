@@ -471,6 +471,40 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     assert_eq!(rows[2]["thread_info"]["position"], 2);
     let json = cli(&config, &["search", "--threads", "--query", date_query]);
     assert_eq!(serde_json::from_slice::<Vec<Value>>(&json).unwrap(), rows);
+    let mixed_query =
+        r#"(review or absent) aNd ROOM:!main:example.test AND FrOm:"Alice Chen" and DaTe:@10"#;
+    assert_eq!(ids(&client.search(mixed_query, 50, None)), ids(&found));
+    assert_eq!(
+        cli(
+            &config,
+            &["search", "--stream", "--threads", "--query", mixed_query]
+        ),
+        emacs
+    );
+    for (expression, expected) in [
+        ("review not (reply Or edited)", &["$tie"][..]),
+        ("review xOr edited", &["$tie", "$reply"][..]),
+        ("review nEaR plan", &["$tie", "$reply", "$root"][..]),
+        ("review aDj plan", &["$tie", "$reply", "$root"][..]),
+        (r#""review and plan""#, &[][..]),
+    ] {
+        let query = format!("{expression} ROOM:!main:example.test DaTe:@10");
+        assert_eq!(
+            ids(&client.search(&query, 50, None)),
+            expected
+                .iter()
+                .map(|event| (MAIN, *event))
+                .collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+    for operator in ["or", "NoT", "xOr"] {
+        let query = format!("review {operator} fRoM:alice");
+        failure(
+            client.call("search_messages", json!({"query": query})),
+            "invalid_query",
+        );
+    }
     let indexed_ids: std::collections::BTreeSet<_> = rows
         .iter()
         .map(|row| {
@@ -490,7 +524,7 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     for (filter, expected) in [
         (r#"from:"@alice:example.test""#, &["$alice"][..]),
         ("from:@alice:example.test.org", &["$longer"][..]),
-        (r#"from:"@ALICE:example.test""#, &[][..]),
+        (r#"FrOm:"@ALICE:example.test""#, &[][..]),
         (r#"from:"@ALICE""#, &["$bob", "$longer", "$alice"][..]),
         (
             r#"from:"@alice:example.test" from:"ALICE CHEN""#,

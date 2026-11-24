@@ -54,9 +54,12 @@ impl<'a> SearchQuery<'a> {
             let (word, remaining) = rest.split_at(word_end(rest));
             rest = remaining;
             let head = word.trim_start_matches(['-', '+']);
-            let field = head
-                .split_once(':')
-                .filter(|(prefix, _)| matches!(*prefix, "from" | "date" | "room"));
+            let field = head.split_once(':').and_then(|(prefix, value)| {
+                let name = ["from", "date", "room"]
+                    .into_iter()
+                    .find(|name| prefix.eq_ignore_ascii_case(name))?;
+                Some((name, value))
+            });
             if let Some((prefix, value)) = field {
                 ensure!(
                     depth == 0 && head == word,
@@ -106,10 +109,14 @@ impl<'a> SearchQuery<'a> {
                 let Some(word) = *word else { continue };
                 let joins_filter = i.checked_sub(1).is_some_and(|i| words[i].is_none())
                     || words.get(i + 1) == Some(&None);
-                if joins_filter && word == "AND" {
+                if joins_filter && word.eq_ignore_ascii_case("AND") {
                     continue;
                 }
-                if joins_filter && matches!(word, "OR" | "NOT" | "XOR") {
+                if joins_filter
+                    && ["OR", "NOT", "XOR"]
+                        .iter()
+                        .any(|operator| word.eq_ignore_ascii_case(operator))
+                {
                     bail!("combine from:, date:, and room: filters with AND");
                 }
                 body.push(word);

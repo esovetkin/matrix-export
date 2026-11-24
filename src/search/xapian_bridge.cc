@@ -133,7 +133,7 @@ int mx_query(void* db, mx_slice text, const mx_slice* terms, size_t term_count,
             parser.set_default_op(Xapian::Query::OP_AND);
             query = parser.parse_query(get(text),
                 Xapian::QueryParser::FLAG_PHRASE | Xapian::QueryParser::FLAG_BOOLEAN |
-                Xapian::QueryParser::FLAG_CJK_NGRAM);
+                Xapian::QueryParser::FLAG_BOOLEAN_ANY_CASE | Xapian::QueryParser::FLAG_CJK_NGRAM);
         }
         if (limit == 0) return;
         for (size_t i = 0; i < term_count; ++i) {
