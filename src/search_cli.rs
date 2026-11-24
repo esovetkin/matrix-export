@@ -16,6 +16,7 @@ use crate::search::{
 type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
 type ThreadKey = (OwnedRoomId, OwnedEventId);
 const FIRST_BATCH: usize = 24;
+const THREAD_LOOKUP_RATIO: u64 = 8;
 
 #[derive(Serialize)]
 struct Row {
@@ -236,7 +237,7 @@ fn visit_rows(
         reader.visit_newest(query, |message| {
             matched
                 .entry(thread_key(&message))
-                .or_insert(message.timestamp);
+                .or_insert((message.timestamp, message.thread.is_some()));
             Ok(())
         })?;
         if matched.is_empty() {
@@ -249,7 +250,7 @@ fn visit_rows(
     let rooms: RoomsById<'_> = rooms.iter().map(|room| (&*room.info.id, room)).collect();
     if !threads && !query.is_empty() && matched.len() <= FIRST_BATCH {
         let mut rows = Vec::with_capacity(matched.len());
-        for ((room, root), when) in matched {
+        for ((room, root), (when, _)) in matched {
             let summary = reader
                 .message(&room, &root)?
                 .map(Summary::from)
@@ -265,19 +266,8 @@ fn visit_rows(
         });
         return rows.into_iter().try_for_each(emit);
     }
-    let mut seen = BTreeSet::new();
-    let mut batch = BTreeMap::new();
-    let mut when = None;
-    let mut flush = |when, batch: BTreeMap<ThreadKey, Option<Message>>| -> Result<()> {
-        for ((room, root), lead) in batch.into_iter().rev() {
-            let has_replies = threads
-                && lead
-                    .as_ref()
-                    .is_some_and(|message| message.thread.is_some());
-            let root_message = match lead {
-                Some(message) if message.event_id != root => reader.message(&room, &root)?,
-                root_message => root_message,
-            };
+    let mut emit_thread =
+        |when, (room, root): ThreadKey, root_message: Option<Message>, has_replies| -> Result<()> {
             let total = if has_replies {
                 reader.thread_size(&room, &root)? + u64::from(root_message.is_none())
             } else {
@@ -326,6 +316,44 @@ fn visit_rows(
                     }
                 }
             }
+            Ok(())
+        };
+
+    if threads
+        && !query.is_empty()
+        && matched.len() as u64 <= reader.message_count()? / THREAD_LOOKUP_RATIO
+    {
+        let mut ordered = Vec::with_capacity(matched.len());
+        for ((room, root), (when, threaded)) in matched {
+            let when = if threaded {
+                reader.latest_thread_timestamp(&room, &root)?
+            } else {
+                when
+            };
+            ordered.push((when, (room, root), threaded));
+        }
+        ordered.sort_unstable_by(|left, right| right.cmp(left));
+        for (when, (room, root), threaded) in ordered {
+            let message = reader.message(&room, &root)?;
+            emit_thread(when, (room, root), message, threaded)?;
+        }
+        return Ok(());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut batch = BTreeMap::new();
+    let mut when = None;
+    let mut flush = |when, batch: BTreeMap<ThreadKey, Option<Message>>| -> Result<()> {
+        for ((room, root), lead) in batch.into_iter().rev() {
+            let threaded = threads
+                && lead
+                    .as_ref()
+                    .is_some_and(|message| message.thread.is_some());
+            let root_message = match lead {
+                Some(message) if message.event_id != root => reader.message(&room, &root)?,
+                root_message => root_message,
+            };
+            emit_thread(when, (room, root), root_message, threaded)?;
         }
         Ok(())
     };
@@ -348,7 +376,7 @@ fn visit_rows(
         } else if message.event_id == key.1 {
             seen.insert(key.clone());
             batch.insert(key, Some(message));
-        } else if latest_match.is_none_or(|latest| *latest == message.timestamp)
+        } else if latest_match.is_none_or(|(latest, _)| *latest == message.timestamp)
             && seen.insert(key.clone())
             && reader.message(&key.0, &key.1)?.is_none()
         {
@@ -424,14 +452,20 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        let mut events = (1..=520)
+        let mut events = (1..520)
             .map(|n| event(&format!("$message{n:03}"), n, "Regular note", None))
             .collect::<Vec<_>>();
         events.extend([
+            event("$message520", 522, "Regular note targetword", None),
             event("$root", 0, "Original thread", None),
-            event("$reply1", 521, "needle once", Some("$root")),
+            event("$reply1", 521, "needle once targetword", Some("$root")),
             event("$reply2", 522, "other reply", Some("$root")),
-            event("$orphan", 523, "otherwise unique", Some("$missing")),
+            event(
+                "$orphan",
+                523,
+                "otherwise unique targetword",
+                Some("$missing"),
+            ),
         ]);
         archive.commit_page(&run, &room, &events, None).unwrap();
         archive.publish(&run, None).unwrap();
@@ -502,6 +536,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["$root", "$reply1", "$reply2"]
         );
+        let selective = collect_rows(&reader, "targetword", true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&selective).unwrap(),
+            serde_json::to_value(&expanded[..6]).unwrap()
+        );
+        let broad = collect_rows(&reader, "regular", true).unwrap();
+        assert_eq!(broad.len(), 520);
+        assert_eq!(broad[0].event_id, "$message520");
         assert!(
             collect_rows(&reader, "no-such-word", true)
                 .unwrap()

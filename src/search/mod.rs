@@ -551,6 +551,24 @@ impl Reader {
         Ok(rows.into_iter().next())
     }
 
+    pub fn message_count(&self) -> Result<u64> {
+        self.db.term_count(MESSAGE)
+    }
+
+    pub fn latest_thread_timestamp(&self, room: &RoomId, root: &EventId) -> Result<i64> {
+        let thread = thread_key(room, root);
+        self.query::<Message>(Query {
+            terms: &[MESSAGE, &thread],
+            order: Order::Newest,
+            limit: 1,
+            ..Query::default()
+        })?
+        .into_iter()
+        .next()
+        .map(|message| message.timestamp)
+        .context("matched thread is unavailable in the local index")
+    }
+
     pub fn visit_newest(
         &self,
         text: &str,
