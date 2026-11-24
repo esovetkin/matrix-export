@@ -5,13 +5,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, UserId};
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::search::{Message, Page, Reader, Room, sanitize};
 
 type RoomLabels = BTreeMap<OwnedRoomId, String>;
+type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
 type ThreadKey = (OwnedRoomId, OwnedEventId);
 const FIRST_BATCH: usize = 24;
 
@@ -21,6 +22,8 @@ struct Row {
     event_id: OwnedEventId,
     when: i64,
     from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     room: String,
     thread: String,
     reply: bool,
@@ -30,6 +33,8 @@ struct Row {
 struct Detail {
     when: Option<i64>,
     from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     room: String,
     url: String,
     body: String,
@@ -82,27 +87,41 @@ fn ensure_current_reader(root: &Path, account: Option<&str>, reader: &Reader) ->
 
 pub fn message(root: &Path, account: Option<&str>, room: &RoomId, event: &EventId) -> Result<()> {
     write_json(&with_reader(root, account, |reader| {
-        let rooms = reader.rooms()?;
-        let info = rooms
-            .iter()
-            .find(|entry| entry.info.id == room)
-            .context("room is unavailable in the local index")?;
-        let labels = room_labels(&rooms);
-        let message = reader.message(room, event)?;
-        Ok(Detail {
-            when: message.as_ref().map(|message| message.timestamp),
-            from: message.as_ref().map(|message| single_line(&message.sender)),
-            room: labels
-                .get(room)
-                .cloned()
-                .unwrap_or_else(|| room.to_string()),
-            url: info.permalink(event),
-            body: message.as_ref().map_or_else(
-                || "The message is unavailable in the local archive.".into(),
-                |message| message.description().to_owned(),
-            ),
-        })
+        message_detail(reader, room, event)
     })?)
+}
+
+fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Detail> {
+    let rooms = reader.rooms()?;
+    let info = rooms
+        .iter()
+        .find(|entry| entry.info.id == room)
+        .context("room is unavailable in the local index")?;
+    let labels = room_labels(&rooms);
+    let message = reader.message(room, event)?;
+    let display_name = message
+        .as_ref()
+        .and_then(|message| sender_display_name(info, &message.sender));
+    Ok(Detail {
+        when: message.as_ref().map(|message| message.timestamp),
+        from: message.as_ref().map(|message| single_line(&message.sender)),
+        display_name,
+        room: labels
+            .get(room)
+            .cloned()
+            .unwrap_or_else(|| room.to_string()),
+        url: info.permalink(event),
+        body: message.as_ref().map_or_else(
+            || "The message is unavailable in the local archive.".into(),
+            |message| message.description().to_owned(),
+        ),
+    })
+}
+
+fn sender_display_name(room: &Room, sender: &str) -> Option<String> {
+    let sender = <&UserId>::try_from(sender).ok()?;
+    let name = single_line(room.info.member_names.get(sender)?);
+    (!name.is_empty()).then_some(name)
 }
 
 fn write_json(data: &impl Serialize) -> Result<()> {
@@ -153,6 +172,7 @@ impl Summary {
     fn row(
         self,
         labels: &RoomLabels,
+        rooms: &RoomsById<'_>,
         room_id: OwnedRoomId,
         event_id: OwnedEventId,
         reply: bool,
@@ -162,10 +182,13 @@ impl Summary {
                 .get(&room_id)
                 .cloned()
                 .unwrap_or_else(|| room_id.to_string()),
+            display_name: rooms
+                .get(&*room_id)
+                .and_then(|room| sender_display_name(room, &self.from)),
             room_id,
             event_id,
             when: self.when,
-            from: self.from,
+            from: single_line(&self.from),
             thread: self.preview,
             reply,
         }
@@ -182,7 +205,7 @@ impl From<Message> for Summary {
         }
         Self {
             when: message.timestamp,
-            from: single_line(&message.sender),
+            from: message.sender,
             preview: short,
         }
     }
@@ -228,7 +251,9 @@ fn visit_rows(
         }
     }
 
-    let labels = room_labels(&reader.rooms()?);
+    let rooms = reader.rooms()?;
+    let labels = room_labels(&rooms);
+    let rooms: RoomsById<'_> = rooms.iter().map(|room| (&*room.info.id, room)).collect();
     if !threads && !query.is_empty() && matched.len() <= FIRST_BATCH {
         let mut rows = Vec::with_capacity(matched.len());
         for ((room, root), when) in matched {
@@ -236,7 +261,7 @@ fn visit_rows(
                 .message(&room, &root)?
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
-            rows.push(summary.row(&labels, room, root, false));
+            rows.push(summary.row(&labels, &rooms, room, root, false));
         }
         rows.sort_unstable_by(|left, right| {
             (right.when, &right.event_id, &right.room_id).cmp(&(
@@ -263,7 +288,7 @@ fn visit_rows(
             let summary = root_message
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
-            emit(summary.row(&labels, room.clone(), root.clone(), false))?;
+            emit(summary.row(&labels, &rooms, room.clone(), root.clone(), false))?;
             if has_replies {
                 let mut page = reader.timeline(&room, Some(&root), Page::First)?;
                 loop {
@@ -278,7 +303,7 @@ fn visit_rows(
                     };
                     for reply in page.0 {
                         let event = reply.event_id.clone();
-                        emit(Summary::from(reply).row(&labels, room.clone(), event, true))?;
+                        emit(Summary::from(reply).row(&labels, &rooms, room.clone(), event, true))?;
                     }
                     match next {
                         Some(next) => page = next,
@@ -367,17 +392,22 @@ fn room_labels(rooms: &[Room]) -> RoomLabels {
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk::{
+        MemoryStore,
+        ruma::{event_id, serde::Raw},
+        store::{StateChanges, StateStore},
+    };
     use serde_json::json;
 
     use super::*;
     use crate::{
         archive::Archive,
-        matrix::{Event, Membership, RoomInfo},
-        search::ensure_current,
+        matrix::{Event, Membership, RoomInfo, update_member_names},
+        search::{advance_to, ensure_current},
     };
 
-    #[test]
-    fn search_orders_collapsed_roots_and_expanded_threads() {
+    #[tokio::test]
+    async fn search_orders_collapsed_roots_and_expanded_threads() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("archive");
         let account = "@alice:example.test";
@@ -392,6 +422,7 @@ mod tests {
                         membership: Membership::Joined,
                         via: Vec::new(),
                         space_children: vec![room.clone()],
+                        member_names: BTreeMap::new(),
                     },
                     RoomInfo {
                         id: room.clone(),
@@ -399,6 +430,7 @@ mod tests {
                         membership: Membership::Joined,
                         via: Vec::new(),
                         space_children: Vec::new(),
+                        member_names: BTreeMap::new(),
                     },
                 ],
                 false,
@@ -482,5 +514,65 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let event = event_id!("$root");
+        let detail = message_detail(&reader, &room, event).unwrap();
+        assert_eq!(detail.from.as_deref(), Some(account));
+        assert_eq!(detail.display_name, None);
+        drop(reader);
+
+        let store = MemoryStore::new();
+        for (display_name, expected) in [
+            (Some(" Alice\nExample "), Some("Alice Example")),
+            (None, None),
+        ] {
+            let raw = Raw::from_json_string(
+                json!({
+                    "type": "m.room.member", "state_key": account, "sender": account,
+                    "event_id": "$member", "origin_server_ts": 524,
+                    "content": {"membership": "join", "displayname": display_name}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut state = StateChanges::default();
+            state.add_state_event(&room, raw.deserialize().unwrap(), raw);
+            store.save_changes(&state).await.unwrap();
+
+            let previous = archive.published_snapshot().unwrap().unwrap();
+            let (_, rooms) = archive.published_inventory().unwrap();
+            let run = archive.start(&rooms, false, false, None).unwrap();
+            let mut info = rooms.into_iter().find(|info| info.id == room).unwrap();
+            update_member_names(&store, &room, &mut info.member_names).await;
+            archive.update_room_info(&run, &info).unwrap();
+            archive.commit_page(&run, &room, &[], None).unwrap();
+            archive.publish(&run, None).unwrap();
+            let current = archive.published_snapshot().unwrap().unwrap();
+            assert!(
+                archive
+                    .index_changes(&previous, &current)
+                    .unwrap()
+                    .is_empty()
+            );
+            advance_to(&archive, Some(&previous), &current, None).unwrap();
+
+            let reader = Reader::open(&root, None).unwrap();
+            let detail = message_detail(&reader, &room, event).unwrap();
+            assert_eq!(detail.from.as_deref(), Some(account));
+            assert_eq!(detail.display_name.as_deref(), expected);
+            for (query, threaded) in [("", false), ("needle", false), ("needle", true)] {
+                let rows = collect_rows(&reader, query, threaded).unwrap();
+                assert!(!rows.is_empty());
+                for row in rows {
+                    if row.event_id == "$missing" {
+                        assert!(row.from.is_empty());
+                        assert_eq!(row.display_name, None);
+                    } else {
+                        assert_eq!(row.from, account);
+                        assert_eq!(row.display_name.as_deref(), expected);
+                    }
+                }
+            }
+        }
     }
 }

@@ -35,6 +35,7 @@ fn room(id: &str, membership: Membership) -> RoomInfo {
         membership,
         via: Vec::new(),
         space_children: Vec::new(),
+        member_names: Default::default(),
     }
 }
 
@@ -237,6 +238,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
         membership: Membership::Joined,
         via: Vec::new(),
         space_children: Vec::new(),
+        member_names: Default::default(),
     }];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
     let initial = archive.start(&rooms, false, false, None).unwrap();

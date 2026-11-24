@@ -65,6 +65,8 @@ The list opens in threaded view with all messages. The room column shows a space
 
 Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. A search in this view shows the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
 
+The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
+
 Press **s** to search, **Enter** to open the preview, and **g** to sync in the background and reload the current search. Sync failures and incomplete results show a short message in the minibuffer. Press **C-c l** to open the latest sync log and **q** to return. The current row is highlighted. **Up** and **Down** update the open preview while focus stays in the list. Use **C-x o** to focus the preview. **q** closes the preview from either pane. With the preview closed, **q** returns filtered results to All Messages and leaves All Messages open.
 
 ## Read the archive

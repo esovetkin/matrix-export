@@ -2,14 +2,14 @@ use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
-    Client, Error as SdkError, HttpError, RoomState,
+    Client, DynStateStore, Error as SdkError, HttpError, RoomState, StateStoreExt,
     config::{SyncSettings, SyncToken},
     deserialized_responses::{SyncOrStrippedState, TimelineEvent},
     room::{Messages, MessagesOptions, Room},
     ruma::{
-        OwnedEventId, OwnedRoomId, OwnedServerName,
+        OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
         api::client::{error::ErrorKind, filter::FilterDefinition},
-        events::space::child::SpaceChildEventContent,
+        events::{room::member::RoomMemberEventContent, space::child::SpaceChildEventContent},
         presence::PresenceState,
         uint,
     },
@@ -51,6 +51,8 @@ pub struct RoomInfo {
     pub via: Vec<OwnedServerName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_children: Vec<OwnedRoomId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_names: BTreeMap<OwnedUserId, String>,
 }
 
 pub struct Inventory {
@@ -106,6 +108,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 membership,
                 via: Vec::new(),
                 space_children: Vec::new(),
+                member_names: BTreeMap::new(),
             });
         }
     } else {
@@ -117,6 +120,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 membership,
                 via: Vec::new(),
                 space_children: Vec::new(),
+                member_names: BTreeMap::new(),
             });
         };
         for (id, update) in updates.joined {
@@ -182,6 +186,32 @@ pub async fn update_space_children(client: &Client, rooms: &mut BTreeMap<OwnedRo
             children.sort_unstable();
             children.dedup();
             info.space_children = children;
+        }
+    }
+}
+
+pub async fn update_member_names(
+    store: &DynStateStore,
+    room: &RoomId,
+    names: &mut BTreeMap<OwnedUserId, String>,
+) {
+    if let Ok(events) = store
+        .get_state_events_static::<RoomMemberEventContent>(room)
+        .await
+    {
+        for raw in events {
+            let Ok(SyncOrStrippedState::Sync(event)) = raw.deserialize() else {
+                continue;
+            };
+            let name = event
+                .as_original()
+                .and_then(|event| event.content.displayname.as_ref())
+                .filter(|name| !name.trim().is_empty());
+            if let Some(name) = name {
+                names.insert(event.state_key().to_owned(), name.clone());
+            } else {
+                names.remove(event.state_key());
+            }
         }
     }
 }

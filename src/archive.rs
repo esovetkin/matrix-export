@@ -556,6 +556,14 @@ impl Archive {
         Ok(())
     }
 
+    pub fn update_room_info(&self, run: &Run, info: &RoomInfo) -> Result<()> {
+        self.db.execute(
+            "UPDATE rooms SET info = ?3 WHERE run_id = ?1 AND room_id = ?2",
+            params![run.id, info.id.as_str(), serde_json::to_string(info)?],
+        )?;
+        Ok(())
+    }
+
     pub fn previous_boundary(&self, run: &Run, room: &RoomInfo) -> Result<Option<String>> {
         let Some(base) = &run.base_run_id else {
             return Ok(None);

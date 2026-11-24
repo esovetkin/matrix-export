@@ -1234,6 +1234,7 @@ mod tests {
                         membership: Membership::Left,
                         via: vec![],
                         space_children: Vec::new(),
+                        member_names: Default::default(),
                     },
                     status: "partial".into(),
                     incomplete: true,

@@ -22,6 +22,7 @@ fn room(id: &RoomId, name: &str, membership: Membership) -> RoomInfo {
         membership,
         via: vec![],
         space_children: Vec::new(),
+        member_names: Default::default(),
     }
 }
 

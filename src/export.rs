@@ -228,14 +228,32 @@ async fn export(
         .await?;
     }
 
+    let previous_names: BTreeMap<_, _> = previous
+        .iter()
+        .flat_map(|snapshot| &snapshot.rooms)
+        .map(|room| (&room.room.id, &room.room.member_names))
+        .collect();
     for progress in archive.rooms(&run)? {
+        let mut info = progress.info;
+        if !info.membership.accessible() {
+            continue;
+        }
+        let mut names = previous_names
+            .get(&info.id)
+            .copied()
+            .unwrap_or(&info.member_names)
+            .clone();
+        matrix::update_member_names(client.state_store(), &info.id, &mut names).await;
+        if info.member_names != names {
+            info.member_names = names;
+            archive.update_room_info(&run, &info)?;
+        }
         if progress.check_history
             && progress.done
             && progress.error.is_none()
-            && progress.info.membership.accessible()
-            && let Some(room) = client.get_room(&progress.info.id)
+            && let Some(room) = client.get_room(&info.id)
         {
-            complete_threads(&mut archive, &run, &room, &progress.info.id).await?;
+            complete_threads(&mut archive, &run, &room, &info.id).await?;
         }
     }
     if run.include_media {
