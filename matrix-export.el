@@ -1,0 +1,468 @@
+;;; matrix-export.el --- Search a local Matrix archive -*- lexical-binding: t; -*-
+
+(require 'browse-url)
+(require 'hl-line)
+(require 'json)
+(require 'subr-x)
+(require 'tabulated-list)
+
+(defgroup matrix-export nil
+  "Browse a local Matrix archive."
+  :group 'applications)
+
+(defcustom matrix-export-program "matrix-export"
+  "Path or executable name of the matrix-export CLI."
+  :type 'file)
+
+(defcustom matrix-export-config-file nil
+  "Optional path to the Matrix export TOML configuration."
+  :type '(choice (const :tag "Use CLI default" nil) file))
+
+(defcustom matrix-export-output-directory nil
+  "Optional archive directory that overrides the CLI configuration."
+  :type '(choice (const :tag "Use CLI configuration" nil) directory))
+
+(defvar matrix-export-search-history nil)
+(defvar-local matrix-export--preview nil)
+(defvar-local matrix-export--preview-window nil)
+(defvar-local matrix-export--preview-id nil)
+(defvar-local matrix-export--process nil)
+(defvar-local matrix-export--sync-process nil)
+(defvar-local matrix-export--sync-log nil)
+(defvar-local matrix-export--sync-log-owner nil)
+(defvar-local matrix-export--query "")
+(defvar-local matrix-export--threaded nil)
+(defvar-local matrix-export--command nil)
+(defvar-local matrix-export--status "")
+
+(defun matrix-export--cli ()
+  (let* ((candidate (expand-file-name matrix-export-program))
+         (program (or (and (file-executable-p candidate)
+                           (not (file-directory-p candidate))
+                           candidate)
+                      (executable-find matrix-export-program))))
+    (unless program
+      (user-error "Cannot find matrix-export. Set matrix-export-program"))
+    (append (list program)
+            (when matrix-export-config-file
+              (list "--config" (expand-file-name matrix-export-config-file)))
+            (when matrix-export-output-directory
+              (list "--output" (expand-file-name matrix-export-output-directory))))))
+
+(defun matrix-export--cancel ()
+  (when (processp matrix-export--process)
+    (let ((process matrix-export--process))
+      (setq matrix-export--process nil)
+      (when (process-live-p process)
+        (delete-process process)))))
+
+(defun matrix-export--request (arguments callback &optional on-batch on-error)
+  (matrix-export--cancel)
+  (let* ((target (current-buffer))
+         (output (generate-new-buffer " *matrix-export output*"))
+         (errors (generate-new-buffer " *matrix-export errors*"))
+         (command (append matrix-export--command arguments))
+         (remainder "")
+         stream-error)
+    (condition-case problem
+        (setq matrix-export--process
+              (make-process
+               :name "matrix-export"
+               :command command
+               :buffer output
+               :stderr errors
+               :coding 'utf-8-unix
+               :connection-type 'pipe
+               :noquery t
+               :filter
+               (when on-batch
+                 (lambda (process chunk)
+                   (when (and (buffer-live-p target) (not stream-error))
+                     (with-current-buffer target
+                       (when (eq matrix-export--process process)
+                         (condition-case problem
+                             (save-match-data
+                               (let ((text (concat remainder chunk))
+                                     (start 0))
+                                 (while (string-match "\n" text start)
+                                   (let ((end (match-end 0)))
+                                     (funcall on-batch
+                                              (json-parse-string (substring text start (1- end))
+                                                                 :object-type 'alist :array-type 'list
+                                                                 :null-object nil))
+                                     (setq start end)))
+                                 (setq remainder (substring text start))))
+                           (error (setq stream-error problem))))))))
+               :sentinel
+               (lambda (process _event)
+                 (when (memq (process-status process) '(exit signal failed))
+                   (unwind-protect
+                       (when (buffer-live-p target)
+                         (with-current-buffer target
+                           (when (eq matrix-export--process process)
+                             (setq matrix-export--process nil)
+                             (condition-case problem
+                                 (cond
+                                  (stream-error (signal (car stream-error) (cdr stream-error)))
+                                  ((not (zerop (process-exit-status process)))
+                                   (let ((reason (with-current-buffer errors
+                                                   (string-trim (buffer-string)))))
+                                     (error "%s" (if (string-empty-p reason)
+                                                      "matrix-export request failed"
+                                                    reason))))
+                                  (on-batch
+                                   (unless (string-empty-p remainder)
+                                     (error "Incomplete Matrix search results"))
+                                   (funcall callback nil))
+                                  (t
+                                   (funcall callback
+                                            (with-current-buffer output
+                                              (goto-char (point-min))
+                                              (json-parse-buffer :object-type 'alist
+                                                                 :array-type 'list
+                                                                 :null-object nil)))))
+                               (error
+                                (when on-error (funcall on-error))
+                                (setq matrix-export--status " Request failed")
+                                (message "%s" (error-message-string problem))))
+                             (force-mode-line-update))))
+                     (when (buffer-live-p output) (kill-buffer output))
+                     (when (buffer-live-p errors) (kill-buffer errors)))))))
+      (error
+       (kill-buffer output)
+       (kill-buffer errors)
+       (signal (car problem) (cdr problem))))))
+
+(defun matrix-export--date (milliseconds)
+  (if milliseconds
+      (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time (/ milliseconds 1000.0)))
+    ""))
+
+(defun matrix-export--tabulated-row (row)
+  (list (cons (alist-get 'room_id row) (alist-get 'event_id row))
+        (vector (propertize (matrix-export--date (alist-get 'when row)) 'face 'shadow)
+                (propertize (alist-get 'from row) 'face 'font-lock-variable-name-face)
+                (propertize (alist-get 'room row) 'face 'font-lock-type-face)
+                (concat (when (eq (alist-get 'reply row) t) "  -> ")
+                        (alist-get 'thread row)))))
+
+(defun matrix-export--refresh-selection ()
+  (hl-line-highlight)
+  (matrix-export--follow-selection))
+
+(defun matrix-export--result-status (count loading)
+  (setq matrix-export--status
+        (format " %s%d %s%s" (if matrix-export--threaded "Threaded · " "")
+                count (if (= count 1) "result" "results")
+                (if loading " · Loading…" "")))
+  (force-mode-line-update))
+
+(defun matrix-export-refresh ()
+  "Reload the current Matrix search."
+  (interactive)
+  (setq matrix-export--status " Searching…")
+  (force-mode-line-update)
+  (let ((first t)
+        (count 0)
+        tail)
+    (matrix-export--request
+     (append (list "search" "--stream" (concat "--query=" matrix-export--query))
+             (when matrix-export--threaded (list "--threads")))
+     (lambda (_)
+       (when first
+         (setq tabulated-list-entries nil)
+         (tabulated-list-print)
+         (matrix-export--refresh-selection))
+       (matrix-export--result-status count nil))
+     (lambda (rows)
+       (let ((entries (mapcar #'matrix-export--tabulated-row rows))
+             (first-batch first))
+         (if first
+             (progn
+               (setq first nil
+                     tabulated-list-entries entries)
+               (tabulated-list-print t))
+           (save-excursion
+             (goto-char (point-max))
+             (dolist (entry entries)
+               (apply tabulated-list-printer entry))
+             (set-buffer-modified-p nil))
+           (setcdr tail entries))
+         (setq tail (last entries)
+               count (+ count (length entries)))
+         (matrix-export--refresh-selection)
+         (matrix-export--result-status count t)
+         (when (and first-batch (get-buffer-window (current-buffer)))
+           (redisplay))))
+     (lambda ()
+       (unless first
+         (setq tabulated-list-entries nil)
+         (tabulated-list-print)
+         (matrix-export--refresh-selection))))))
+
+(defun matrix-export-toggle-threads ()
+  "Toggle grouping by thread and sorting by latest activity."
+  (interactive)
+  (setq matrix-export--threaded (not matrix-export--threaded))
+  (matrix-export-refresh))
+
+(defun matrix-export-search ()
+  "Read a Matrix search query. An empty query shows all messages."
+  (interactive)
+  (setq matrix-export--query
+        (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history)))
+  (matrix-export-refresh))
+
+(defun matrix-export--quit-search ()
+  "Close the preview or return to all messages from a filtered search."
+  (interactive)
+  (cond
+   ((and (buffer-live-p matrix-export--preview)
+         (with-current-buffer matrix-export--preview
+           (matrix-export--message-pane)))
+    (matrix-export--kill-preview))
+   ((not (string-empty-p matrix-export--query))
+    (setq matrix-export--query "")
+    (matrix-export-refresh))))
+
+(defun matrix-export--quit ()
+  (interactive)
+  (when (kill-buffer (current-buffer))
+    (set-buffer (window-buffer (selected-window)))))
+
+(defun matrix-export--message-pane ()
+  (when (and (window-live-p matrix-export--preview-window)
+             (eq (window-buffer matrix-export--preview-window) (current-buffer)))
+    matrix-export--preview-window))
+
+(defun matrix-export--delete-message-pane ()
+  (when-let* ((pane (matrix-export--message-pane)))
+    (when (eq (window-deletable-p pane) t)
+      (delete-window pane))))
+
+(defun matrix-export--kill-preview ()
+  (when (buffer-live-p matrix-export--preview)
+    (kill-buffer matrix-export--preview)))
+
+(defun matrix-export--show-message (detail)
+  (let ((inhibit-read-only t)
+        (url (alist-get 'url detail)))
+    (erase-buffer)
+    (insert (propertize "Room: " 'face 'bold) (alist-get 'room detail) "\n")
+    (when-let* ((sender (alist-get 'from detail)))
+      (insert (propertize "From: " 'face 'bold) sender "\n"))
+    (when-let* ((date (alist-get 'when detail)))
+      (insert (propertize "When: " 'face 'bold) (matrix-export--date date) "\n"))
+    (insert (propertize "URL:  " 'face 'bold))
+    (insert-text-button url 'follow-link t
+                        'action (lambda (_) (browse-url url)))
+    (insert "\n\n" (alist-get 'body detail))
+    (goto-char (point-min))
+    (when-let* ((pane (matrix-export--message-pane)))
+      (set-window-point pane (point-min))
+      (set-window-start pane (point-min)))
+    (setq matrix-export--status "")))
+
+(defun matrix-export--load-preview (id)
+  (setq matrix-export--preview-id id
+        matrix-export--status (if id " Loading…" ""))
+  (let ((inhibit-read-only t))
+    (erase-buffer))
+  (if id
+      (matrix-export--request
+       (list "message" (concat "--room=" (car id)) (concat "--event=" (cdr id)))
+       #'matrix-export--show-message)
+    (matrix-export--cancel))
+  (force-mode-line-update))
+
+(defun matrix-export--follow-selection ()
+  (when (buffer-live-p matrix-export--preview)
+    (let ((id (tabulated-list-get-id)))
+      (with-current-buffer matrix-export--preview
+        (when (and (matrix-export--message-pane)
+                   (not (equal id matrix-export--preview-id)))
+          (matrix-export--load-preview id))))))
+
+(defun matrix-export--row-range ()
+  (when (tabulated-list-get-id)
+    (cons (line-beginning-position) (line-beginning-position 2))))
+
+(defun matrix-export--track-selection ()
+  (setq-local hl-line-sticky-flag t
+              hl-line-range-function #'matrix-export--row-range
+              mode-line-process '(:eval (concat matrix-export--status
+                                                (when matrix-export--sync-process " · Syncing…"))))
+  (hl-line-mode 1)
+  (when (buffer-live-p matrix-export--preview)
+    (let ((owner (current-buffer)))
+      (with-current-buffer matrix-export--preview
+        (setq matrix-export--sync-log-owner owner))))
+  (add-hook 'post-command-hook #'matrix-export--follow-selection nil t))
+
+(defun matrix-export-open-message ()
+  "Preview the selected message or thread root below the list."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (owner (current-buffer))
+         (directory default-directory)
+         (command matrix-export--command)
+         (pane (when (buffer-live-p matrix-export--preview)
+                 (with-current-buffer matrix-export--preview
+                   (matrix-export--message-pane)))))
+    (unless id (user-error "No message on this line"))
+    (unless (and pane (eq (window-frame pane) (selected-frame)))
+      (let ((new-pane (split-window (selected-window) nil 'below)))
+        (when pane
+          (with-current-buffer matrix-export--preview
+            (matrix-export--delete-message-pane)))
+        (setq pane new-pane)))
+    (unless (buffer-live-p matrix-export--preview)
+      (setq matrix-export--preview (generate-new-buffer "*Matrix message*"))
+      (with-current-buffer matrix-export--preview
+        (matrix-export-message-mode)))
+    (set-window-buffer pane matrix-export--preview)
+    (with-current-buffer matrix-export--preview
+      (setq default-directory directory
+            matrix-export--preview-window pane
+            matrix-export--sync-log-owner owner
+            matrix-export--command command)
+      (matrix-export--load-preview id))))
+
+(defun matrix-export--write-sync-log (title details)
+  (unless (buffer-live-p matrix-export--sync-log)
+    (setq matrix-export--sync-log (generate-new-buffer "*Matrix sync log*"))
+    (with-current-buffer matrix-export--sync-log
+      (special-mode)))
+  (with-current-buffer matrix-export--sync-log
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (propertize title 'face 'bold) "\n\n" details)
+      (goto-char (point-min))
+      (set-buffer-modified-p nil))))
+
+(defun matrix-export--sync-notice (title)
+  (message "%s (press Ctrl-C + l to view the log)" title))
+
+(defun matrix-export-view-sync-log ()
+  "Show the latest Matrix sync log."
+  (interactive)
+  (let* ((owner (or matrix-export--sync-log-owner (current-buffer)))
+         (log (when (buffer-live-p owner)
+                (buffer-local-value 'matrix-export--sync-log owner))))
+    (unless (buffer-live-p log)
+      (user-error "No Matrix sync log yet"))
+    (pop-to-buffer-same-window log)))
+
+(defun matrix-export-sync ()
+  "Sync the archive in the background, then refresh the search."
+  (interactive)
+  (unless (derived-mode-p 'matrix-export-search-mode)
+    (user-error "Open Matrix Export before syncing"))
+  (unless (and matrix-export--sync-process (process-live-p matrix-export--sync-process))
+    (let ((results (current-buffer))
+          (output (generate-new-buffer " *matrix-export sync output*")))
+      (condition-case problem
+          (setq matrix-export--sync-process
+                (make-process
+                 :name "matrix-export sync"
+                 :command (append matrix-export--command '("sync" "--non-interactive"))
+                 :buffer output
+                 :connection-type 'pipe
+                 :coding 'utf-8-unix
+                 :noquery t
+                 :sentinel
+                 (lambda (process _event)
+                   (when (memq (process-status process) '(exit signal failed))
+                     (unwind-protect
+                         (when (buffer-live-p results)
+                           (with-current-buffer results
+                             (when (eq matrix-export--sync-process process)
+                               (setq matrix-export--sync-process nil)
+                               (matrix-export--finish-sync process output))))
+                       (kill-buffer output))))))
+        (error
+         (kill-buffer output)
+         (let ((title "Matrix sync could not start"))
+           (matrix-export--write-sync-log title (error-message-string problem))
+           (matrix-export--sync-notice title)))))
+    (force-mode-line-update)))
+
+(defun matrix-export--finish-sync (process output)
+  (let* ((status (process-exit-status process))
+         (exited (eq (process-status process) 'exit))
+         (success (and exited (= status 0)))
+         (partial (and exited (= status 2)))
+         (title (cond (success "Matrix sync finished")
+                      (partial "Matrix sync finished with incomplete results")
+                      (exited (format "Matrix sync failed (status %d)" status))
+                      (t (format "Matrix sync was interrupted (signal %d)" status)))))
+    (matrix-export--write-sync-log title (with-current-buffer output (buffer-string)))
+    (unless success
+      (matrix-export--sync-notice title))
+    (when (or success partial)
+      (when (buffer-live-p matrix-export--preview)
+        (with-current-buffer matrix-export--preview
+          (setq matrix-export--preview-id t)))
+      (condition-case problem
+          (matrix-export-refresh)
+        (error (message "Matrix refresh failed: %s" (error-message-string problem)))))
+    (force-mode-line-update)))
+
+(defvar matrix-export-search-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map tabulated-list-mode-map)
+    (define-key map (kbd "s") #'matrix-export-search)
+    (define-key map (kbd "RET") #'matrix-export-open-message)
+    (define-key map (kbd "<return>") #'matrix-export-open-message)
+    map))
+
+(define-key matrix-export-search-mode-map (kbd "q") #'matrix-export--quit-search)
+(define-key matrix-export-search-mode-map (kbd "t") #'matrix-export-toggle-threads)
+(define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
+(define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
+
+(define-derived-mode matrix-export-search-mode tabulated-list-mode "Matrix Search"
+  "Browse and search Matrix messages and thread roots."
+  (setq tabulated-list-format
+        [("When" 17 nil) ("From" 27 nil) ("Space/Room" 30 nil) ("Thread" 0 nil)]
+        tabulated-list-padding 2
+        matrix-export--threaded t)
+  (add-hook 'kill-buffer-hook #'matrix-export--cancel nil t)
+  (add-hook 'kill-buffer-hook #'matrix-export--kill-preview nil t)
+  (matrix-export--track-selection)
+  (tabulated-list-init-header))
+
+(defvar matrix-export-message-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "q") #'matrix-export--quit)
+    map))
+
+(define-key matrix-export-message-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
+
+(define-derived-mode matrix-export-message-mode special-mode "Matrix Message"
+  "Read an archived Matrix message."
+  (visual-line-mode 1)
+  (setq mode-line-process '(:eval matrix-export--status))
+  (add-hook 'kill-buffer-hook #'matrix-export--cancel nil t)
+  (add-hook 'kill-buffer-hook #'matrix-export--delete-message-pane nil t))
+
+;;;###autoload
+(defun matrix-export ()
+  "Open the local Matrix archive, newest messages first."
+  (interactive)
+  (let ((directory default-directory)
+        (command (matrix-export--cli)))
+    (switch-to-buffer (generate-new-buffer "*Matrix Search*"))
+    (matrix-export-search-mode)
+    (setq default-directory directory
+          matrix-export--command command)
+    (matrix-export-refresh)))
+
+(dolist (buffer (buffer-list))
+  (with-current-buffer buffer
+    (when (derived-mode-p 'matrix-export-search-mode)
+      (matrix-export--track-selection))))
+
+(provide 'matrix-export)
+;;; matrix-export.el ends here

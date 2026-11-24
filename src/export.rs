@@ -130,6 +130,7 @@ async fn export(
         anyhow::bail!("Matrix returned an empty room inventory for an existing archive");
     }
     rooms.extend(sync.rooms.into_iter().map(|room| (room.id.clone(), room)));
+    matrix::update_space_children(client, &mut rooms).await;
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
         &rooms,

@@ -538,6 +538,40 @@ impl Reader {
         Ok((rows, more))
     }
 
+    pub fn visit_newest(
+        &self,
+        text: &str,
+        mut visit: impl FnMut(Message) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            text.len() <= 4096,
+            "search query is too long (limit 4096 bytes)"
+        );
+        const BATCH: u32 = 512;
+        let mut upper = Vec::new();
+        loop {
+            let batch = self.query::<Message>(Query {
+                text,
+                terms: &[MESSAGE],
+                upper: &upper,
+                order: Order::Newest,
+                limit: BATCH,
+                ..Query::default()
+            })?;
+            let last = batch.len() < BATCH as usize;
+            for message in batch {
+                let key = message.sort_key();
+                if key != upper {
+                    upper = key;
+                    visit(message)?;
+                }
+            }
+            if last {
+                return Ok(());
+            }
+        }
+    }
+
     pub fn timeline(
         &self,
         room: &RoomId,

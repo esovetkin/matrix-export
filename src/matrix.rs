@@ -4,11 +4,12 @@ use anyhow::{Context, Result};
 use matrix_sdk::{
     Client, Error as SdkError, HttpError, RoomState,
     config::{SyncSettings, SyncToken},
-    deserialized_responses::TimelineEvent,
+    deserialized_responses::{SyncOrStrippedState, TimelineEvent},
     room::{Messages, MessagesOptions, Room},
     ruma::{
         OwnedEventId, OwnedRoomId, OwnedServerName,
         api::client::{error::ErrorKind, filter::FilterDefinition},
+        events::space::child::SpaceChildEventContent,
         presence::PresenceState,
         uint,
     },
@@ -48,6 +49,8 @@ pub struct RoomInfo {
     pub membership: Membership,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<OwnedServerName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_children: Vec<OwnedRoomId>,
 }
 
 pub struct Inventory {
@@ -102,6 +105,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 name: room_name(&room),
                 membership,
                 via: Vec::new(),
+                space_children: Vec::new(),
             });
         }
     } else {
@@ -112,6 +116,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 name,
                 membership,
                 via: Vec::new(),
+                space_children: Vec::new(),
             });
         };
         for (id, update) in updates.joined {
@@ -150,6 +155,35 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
         next_batch: sync.next_batch,
         changes,
     })
+}
+
+pub async fn update_space_children(client: &Client, rooms: &mut BTreeMap<OwnedRoomId, RoomInfo>) {
+    for space in client.rooms().into_iter().filter(|room| room.is_space()) {
+        let Some(info) = rooms.get_mut(space.room_id()) else {
+            continue;
+        };
+        if !info.membership.accessible() {
+            continue;
+        }
+        if let Ok(events) = space
+            .get_state_events_static::<SpaceChildEventContent>()
+            .await
+        {
+            let mut children = events
+                .into_iter()
+                .filter_map(|raw| {
+                    let SyncOrStrippedState::Sync(event) = raw.deserialize().ok()? else {
+                        return None;
+                    };
+                    let event = event.as_original()?;
+                    (!event.content.via.is_empty()).then(|| event.state_key.clone())
+                })
+                .collect::<Vec<_>>();
+            children.sort_unstable();
+            children.dedup();
+            info.space_children = children;
+        }
+    }
 }
 
 pub async fn messages(room: &Room, cursor: Option<&str>, limit: u32) -> Result<Messages, SdkError> {

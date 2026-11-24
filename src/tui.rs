@@ -1233,6 +1233,7 @@ mod tests {
                         name: Some("\x1bRoom name".into()),
                         membership: Membership::Left,
                         via: vec![],
+                        space_children: Vec::new(),
                     },
                     status: "partial".into(),
                     incomplete: true,

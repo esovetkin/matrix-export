@@ -3,6 +3,7 @@ mod auth;
 mod export;
 mod matrix;
 mod search;
+mod search_cli;
 mod tui;
 
 use std::{
@@ -18,7 +19,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use matrix_sdk::ruma::OwnedUserId;
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId};
 use serde::Deserialize;
 
 const DEFAULT_CONFIG: &str = "matrix-export.toml";
@@ -76,6 +77,22 @@ enum Command {
     Sync,
     /// Search and browse the local archive
     Tui,
+    /// List messages and thread roots as JSON
+    Search {
+        #[arg(long, default_value = "")]
+        query: String,
+        #[arg(long, help = "Expand threads and sort by their latest message")]
+        threads: bool,
+        #[arg(long, help = "Stream batches as newline-delimited JSON arrays")]
+        stream: bool,
+    },
+    /// Read a single archived message as JSON
+    Message {
+        #[arg(long)]
+        room: OwnedRoomId,
+        #[arg(long)]
+        event: OwnedEventId,
+    },
     /// Maintain the local search index
     Index {
         #[command(subcommand)]
@@ -172,7 +189,7 @@ fn main() -> ExitCode {
             };
         }
     };
-    if matches!(cli.command, Some(Command::Tui | Command::Index { .. })) {
+    if !matches!(cli.command, None | Some(Command::Sync)) {
         return match run_local(&cli) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -221,7 +238,15 @@ fn run_local(cli: &Cli) -> Result<()> {
     );
     let local = cli.resolve_local(Path::new(DEFAULT_CONFIG))?;
     let account = local.user.as_deref().map(|user| user.as_str());
-    match cli.command {
+    match &cli.command {
+        Some(Command::Search {
+            query,
+            threads,
+            stream,
+        }) => search_cli::search(&local.output, account, query, *threads, *stream),
+        Some(Command::Message { room, event }) => {
+            search_cli::message(&local.output, account, room, event)
+        }
         Some(Command::Tui) => tui::run(&local.output, account),
         Some(Command::Index {
             action: IndexAction::Rebuild,

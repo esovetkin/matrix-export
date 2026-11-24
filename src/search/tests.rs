@@ -21,6 +21,7 @@ fn room(id: &RoomId, name: &str, membership: Membership) -> RoomInfo {
         name: Some(name.into()),
         membership,
         via: vec![],
+        space_children: Vec::new(),
     }
 }
 

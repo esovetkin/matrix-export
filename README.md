@@ -51,6 +51,22 @@ Press **r** to see the message in its room timeline and **t** to open its thread
 
 The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, the TUI detects the stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
+## Browse in Emacs
+
+Load `matrix-export.el` in Emacs 27 or later and run `M-x matrix-export`. If the binary or TOML config is outside the current directory, set their paths in your Emacs init file.
+
+```elisp
+(load-file "/path/to/matrix_export/matrix-export.el")
+(setq matrix-export-program "/path/to/matrix_export/matrix-export"
+      matrix-export-config-file "/path/to/matrix_export/matrix-export.toml")
+```
+
+The list opens in threaded view with all messages. The room column shows a space path when the archived room metadata includes one. The mode uses the same local index as the TUI and works offline. Results appear as they arrive, so you can browse the newest rows while older rows are still loading.
+
+Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. A search in this view shows the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
+
+Press **s** to search, **Enter** to open the preview, and **g** to sync in the background and reload the current search. Sync failures and incomplete results show a short message in the minibuffer. Press **C-c l** to open the latest sync log and **q** to return. The current row is highlighted. **Up** and **Down** update the open preview while focus stays in the list. Use **C-x o** to focus the preview. **q** closes the preview from either pane. With the preview closed, **q** returns filtered results to All Messages and leaves All Messages open.
+
 ## Read the archive
 
 Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. With media enabled, the manifest links to a media index that maps room and event IDs to local files or download errors.
