@@ -309,7 +309,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
       (tabulated-list-get-id))))
 
 (defun matrix-export-mark-read ()
-  "Mark the current message or selected messages as read locally."
+  "Mark the current message, folded thread, or selected messages as read locally."
   (interactive)
   (if (use-region-p)
       (let ((start (region-beginning))
@@ -328,8 +328,19 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
               (forward-line 1))))
         (matrix-export--mark-read (nreverse ids))
         (deactivate-mark))
-    (when-let* ((id (matrix-export--message-row-id)))
-      (matrix-export--mark-read (list id)))))
+    (when-let* ((id (tabulated-list-get-id))
+                (entry (tabulated-list-get-entry)))
+      (let ((ids (when (matrix-export--message-row-id) (list id))))
+        (when (and (equal id (matrix-export--thread-key entry))
+                   (not (matrix-export--context-group entry))
+                   (gethash id matrix-export--folded-threads)
+                   (gethash id matrix-export--unread-replies))
+          (maphash (lambda (reply thread)
+                     (when (equal thread id)
+                       (push reply ids)))
+                   matrix-export--unread-reply-threads))
+        (when ids
+          (matrix-export--mark-read (nreverse ids)))))))
 
 (defun matrix-export--tabulated-row (row)
   (let* ((room (alist-get 'room_id row))
