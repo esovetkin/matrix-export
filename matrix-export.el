@@ -453,6 +453,12 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
         (seen (make-hash-table :test 'equal))
         (inhibit-read-only t)
         start added)
+    (when (gethash group matrix-export--folded-threads)
+      (let ((replies (cdr (seq-drop-while (lambda (row) (not (equal group (car row))))
+                                           tabulated-list-entries))))
+        (while (equal group (matrix-export--thread-key (cadar replies)))
+          (puthash (caar replies) t seen)
+          (setq replies (cdr replies)))))
     (unwind-protect
         (progn
           (beginning-of-line)
@@ -503,7 +509,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
                 (cons (or (alist-get 'event_id older) older-from)
                       (or (alist-get 'event_id newer) newer-from)))
           (unless (matrix-export--insert-room-context group older newer)
-            (message (if (or older newer) "Adjacent room messages are already shown"
+            (message (if (or older newer) "Adjacent room messages are already in this group"
                        "No more messages in this room"))))))))
 
 (defun matrix-export--remove-replaced-context (entries)
