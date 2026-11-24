@@ -250,7 +250,11 @@ async fn export(
     }
     archive.retain_failed_full_room_history(&run)?;
     if run.include_media {
-        download_media(&mut archive, &run, client).await?;
+        download_media(&mut archive, &run, |request| async move {
+            matrix::retry(|| async { client.media().get_media_content(&request, false).await })
+                .await
+        })
+        .await?;
     }
     let manifest = archive.publish(&run, recovery_error)?;
     let current = archive
@@ -487,7 +491,15 @@ async fn complete_threads(
     Ok(())
 }
 
-async fn download_media(archive: &mut Archive, run: &Run, client: &Client) -> Result<()> {
+pub(crate) async fn download_media<F, Fut>(
+    archive: &mut Archive,
+    run: &Run,
+    mut fetch: F,
+) -> Result<()>
+where
+    F: FnMut(MediaRequestParameters) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, SdkError>>,
+{
     archive.retain_rescanned_media(run)?;
     let mut after = None;
     loop {
@@ -502,12 +514,7 @@ async fn download_media(archive: &mut Archive, run: &Run, client: &Client) -> Re
         }
         for event in events {
             after = Some((event.room_id.to_string(), event.event_id.to_string()));
-            if let Some(attachment) = fetch_attachment(&event, archive, run, |request| async move {
-                matrix::retry(|| async { client.media().get_media_content(&request, false).await })
-                    .await
-            })
-            .await?
-            {
+            if let Some(attachment) = fetch_attachment(&event, archive, run, &mut fetch).await? {
                 archive.save_attachment(run, &attachment)?;
             }
             tokio::task::yield_now().await;

@@ -164,7 +164,7 @@ pub(super) fn live_files(
 ) -> Result<maintenance::LiveFiles> {
     let state = checkpoint(db)?;
     let mut live = maintenance::LiveFiles::default();
-    live.manifest(root, active, true)?;
+    live.manifest(root, active, false)?;
     if let Some(previous) = state.previous {
         if state.legacy_previous {
             live.legacy_directory(root, &previous)?;
@@ -184,7 +184,7 @@ pub(super) fn live_files(
             target.account == active.account && target.homeserver == active.homeserver,
             "prepared snapshot belongs to a different archive"
         );
-        live.manifest(root, &target, true)?;
+        live.manifest(root, &target, false)?;
         if let Some(base) = prepared.base {
             retained_snapshot(&mut live, root, &base, &active.account, &active.homeserver)?;
         }
@@ -193,7 +193,7 @@ pub(super) fn live_files(
         db.prepare("SELECT record FROM media WHERE json_extract(record, '$.path') IS NOT NULL")?;
     for record in media.query_map([], |row| row.get::<_, String>(0))? {
         if let Some(path) = serde_json::from_str::<Attachment>(&record?)?.path {
-            live.add(root, Path::new(&path))?;
+            live.add_attachment(root, Path::new(&path), false)?;
         }
     }
     Ok(live)
@@ -402,7 +402,7 @@ impl Archive {
                 "prepared publication belongs to a different archive"
             );
             let mut live = maintenance::LiveFiles::default();
-            live.manifest(&self.root, &manifest, true)?;
+            live.manifest(&self.root, &manifest, false)?;
             if let Some(base) = &prepared.base {
                 retained_snapshot(&mut live, &self.root, base, &self.account, &self.homeserver)?;
             }

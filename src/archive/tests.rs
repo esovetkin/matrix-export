@@ -358,20 +358,31 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
     }
 }
 
-#[test]
-fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
-    for installed in [false, true] {
+#[tokio::test]
+async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
+    use std::future::ready;
+
+    for (installed, with_media) in [(false, false), (true, false), (false, true), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let room = info("!main:example.test");
         let rooms = [room.clone()];
         let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-        let run = archive.start(&rooms, false, false, None).unwrap();
-        let original = message(&room, "$original", 1);
+        let run = archive.start(&rooms, with_media, false, None).unwrap();
+        let original = if with_media {
+            attachment_event(
+                &room,
+                "$original",
+                json!({"url": "mxc://example.test/asset"}),
+            )
+        } else {
+            message(&room, "$original", 1)
+        };
         archive
-            .commit_page(&run, &room.id, &[original], None)
+            .commit_page(&run, &room.id, std::slice::from_ref(&original), None)
             .unwrap();
+        let attachment = with_media.then(|| root.join(cache_attachment(&archive, &run, &original)));
         let first = finish(&mut archive, &run);
         let previous_bytes = fs::read(root.join("manifest.json")).unwrap();
         private_dir(&root.join("snapshots")).unwrap();
@@ -384,7 +395,7 @@ fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
         let run = archive
             .start(
                 &rooms,
-                false,
+                with_media,
                 false,
                 Some(SyncCheckpoint {
                     token: "prepared-token",
@@ -431,10 +442,13 @@ fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
             );
         }
         drop(archive);
-        if installed {
+        if let Some(path) = &attachment {
+            fs::remove_file(path).unwrap();
+        }
+        if installed || with_media {
             search::rebuild_local(root, None).unwrap();
         }
-        let archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
+        let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
         assert_eq!(count(&archive.db, "prepared"), 0);
         assert_eq!(count(&archive.db, "events"), 2);
         assert_eq!(
@@ -447,7 +461,29 @@ fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
         archive.collect_after_index(&recovered).unwrap();
         let reader = search::Reader::open(root, None).unwrap();
         assert_eq!(reader.timeline(&room.id, None, None).unwrap().0.len(), 2);
+        assert!(
+            reader
+                .message(&room.id, matrix_sdk::ruma::event_id!("$prepared"))
+                .unwrap()
+                .is_some()
+        );
         assert!(root.join(room_path(&first, &room)).exists());
+        if let Some(path) = attachment {
+            assert!(!path.exists());
+            drop(reader);
+            let run = archive.start(&rooms, true, false, None).unwrap();
+            archive.commit_page(&run, &room.id, &[], None).unwrap();
+            let mut requests = 0;
+            crate::export::download_media(&mut archive, &run, |_| {
+                requests += 1;
+                ready(Ok(original.event_id.as_bytes().to_vec()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(requests, 1);
+            assert!(recovered.same_source(&finish(&mut archive, &run)));
+            assert_eq!(fs::read(path).unwrap(), original.event_id.as_bytes());
+        }
     }
 }
 
@@ -691,4 +727,76 @@ fn text_only_full_rescan_drops_unusable_cached_attachments() {
         .filter_map(|event| Attachment::from_event(&event).map(|record| record.event_id))
         .collect::<Vec<_>>();
     assert_eq!(candidates, ["$changed", "$encrypted", "$missing"]);
+}
+
+#[tokio::test]
+async fn unchanged_sync_redownloads_missing_attachments_past_cached_results() {
+    use std::future::ready;
+
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let rooms = [info("!media:example.test")];
+    let room = &rooms[0];
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let original = archive.start(&rooms, true, false, None).unwrap();
+    let cached = (0..128)
+        .map(|i| {
+            attachment_event(
+                room,
+                &format!("$cached{i:03}"),
+                json!({"url": "mxc://example.test/cached"}),
+            )
+        })
+        .collect::<Vec<_>>();
+    let missing = attachment_event(
+        room,
+        "$missing",
+        json!({"url": "mxc://example.test/missing"}),
+    );
+    archive
+        .commit_page(&original, &room.id, &cached, Some("more"))
+        .unwrap();
+    archive
+        .commit_page(&original, &room.id, std::slice::from_ref(&missing), None)
+        .unwrap();
+    let shared = archive.write_attachment(&original, b"cached").unwrap();
+    for event in &cached {
+        let mut attachment = Attachment::from_event(event).unwrap();
+        attachment.path = Some(shared.clone());
+        archive.save_attachment(&original, &attachment).unwrap();
+    }
+    let missing_path = root.join(cache_attachment(&archive, &original, &missing));
+    let baseline = finish(&mut archive, &original);
+    let revision = search::Reader::open(&root, None).unwrap().revision;
+    drop(archive);
+
+    for staged in [false, true] {
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let run = archive.start(&rooms, true, false, None).unwrap();
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+        if staged {
+            cache_attachment(&archive, &run, &missing);
+            drop(archive);
+            archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        }
+        fs::remove_file(&missing_path).unwrap();
+        let mut requests = 0;
+        crate::export::download_media(&mut archive, &run, |request| {
+            assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/missing"));
+            requests += 1;
+            ready(Ok(missing.event_id.as_bytes().to_vec()))
+        }).await.unwrap();
+        assert_eq!(requests, 1);
+        assert_eq!(
+            fs::read(&missing_path).unwrap(),
+            missing.event_id.as_bytes()
+        );
+        assert!(baseline.same_source(&finish(&mut archive, &run)));
+        assert_eq!(
+            search::Reader::open(&root, None).unwrap().revision,
+            revision
+        );
+    }
 }

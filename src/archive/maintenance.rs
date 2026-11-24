@@ -146,6 +146,20 @@ impl LiveFiles {
         Ok(())
     }
 
+    pub(super) fn add_attachment(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+        required: bool,
+    ) -> Result<()> {
+        if attachment_exists(root, relative)? {
+            self.paths.insert(relative.to_owned());
+        } else {
+            ensure!(!required, "missing attachment {}", relative.display());
+        }
+        Ok(())
+    }
+
     fn media_index(
         &mut self,
         root: &Path,
@@ -156,16 +170,7 @@ impl LiveFiles {
         for line in BufReader::new(File::open(root.join(relative))?).lines() {
             let record: Attachment = serde_json::from_str(&line?)?;
             if let Some(path) = record.path {
-                let path = PathBuf::from(path);
-                let exists = attachment_exists(root, &path)?;
-                ensure!(
-                    exists || !require_attachments,
-                    "missing attachment {}",
-                    path.display()
-                );
-                if exists {
-                    self.paths.insert(path);
-                }
+                self.add_attachment(root, Path::new(&path), require_attachments)?;
             }
         }
         Ok(())

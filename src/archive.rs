@@ -906,20 +906,38 @@ impl Archive {
 
     pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
         let (room, event) = after.unwrap_or(("", ""));
+        let mut cursor = (room.to_owned(), event.to_owned());
         let events = self.event_table();
         let media = self.media_table();
         let mut query = self.db.prepare(&format!(
-            "SELECT e.record FROM {events} e LEFT JOIN {media} m USING (run_id, room_id, event_id)
-             WHERE e.run_id = ?1 AND e.rank = 1 AND m.event_id IS NULL
+            "SELECT e.room_id, e.event_id, e.record, json_extract(m.record, '$.path')
+             FROM {events} e LEFT JOIN {media} m USING (run_id, room_id, event_id)
+             WHERE e.run_id = ?1 AND e.rank = 1
+             AND (m.event_id IS NULL OR json_extract(m.record, '$.path') IS NOT NULL)
              AND (e.room_id, e.event_id) > (?2, ?3)
              ORDER BY e.room_id, e.event_id LIMIT 128",
         ))?;
-        let mut rows = query.query(params![run.id, room, event])?;
-        let mut events = Vec::new();
-        while let Some(row) = rows.next()? {
-            events.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        loop {
+            let mut rows = query.query(params![run.id, cursor.0, cursor.1])?;
+            let mut candidates = Vec::new();
+            let mut last = None;
+            while let Some(row) = rows.next()? {
+                last = Some((row.get(0)?, row.get(1)?));
+                if let Some(path) = row.get::<_, Option<String>>(3)?
+                    && maintenance::attachment_exists(&self.root, Path::new(&path))?
+                {
+                    continue;
+                }
+                candidates.push(serde_json::from_str(row.get_ref(2)?.as_str()?)?);
+            }
+            let Some(last) = last else {
+                return Ok(candidates);
+            };
+            if !candidates.is_empty() {
+                return Ok(candidates);
+            }
+            cursor = last;
         }
-        Ok(events)
     }
 
     pub fn save_attachment(&self, run: &Run, attachment: &Attachment) -> Result<()> {
