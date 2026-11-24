@@ -194,9 +194,11 @@
           (with-file-modes #o600
             (write-region (mapconcat (lambda (record) (concat (json-serialize record) "\n"))
                                      records "")
-                          nil file 'append 'silent)))
+                          nil file 'append 'silent))
+          t)
       (file-error (message "Matrix %s state could not be saved (%s)"
-                           kind (error-message-string problem))))))
+                           kind (error-message-string problem))
+                  nil))))
 
 (defun matrix-export--load-read-state ()
   (setq matrix-export--read-state
@@ -270,12 +272,13 @@
         (changed (make-hash-table :test 'equal))
         records)
     (dolist (id ids)
-      (unless (gethash id messages)
-        (puthash id t messages)
+      (unless (or (gethash id messages) (gethash id changed))
         (puthash id t changed)
         (push (vector (car id) (cdr id)) records)))
-    (when records
-      (matrix-export--append-local-state (car matrix-export--read-state) (nreverse records) "read")
+    (when (and records
+               (matrix-export--append-local-state
+                (car matrix-export--read-state) (nreverse records) "read"))
+      (maphash (lambda (id _) (puthash id t messages)) changed)
       (dolist (buffer (buffer-list))
         (with-current-buffer buffer
           (when (derived-mode-p 'matrix-export-search-mode)
