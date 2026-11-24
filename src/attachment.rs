@@ -19,12 +19,10 @@ use url::Url;
 
 use crate::{
     Args, LocalArgs,
-    archive::{Attachment, PublishedArchive, PublishedRoom, verify_private_dir},
+    archive::{Attachment, MAX_MEDIA_BYTES, PublishedArchive, PublishedRoom, verify_private_dir},
     auth::Auth,
     matrix::{self, Event, EventStatus},
 };
-
-const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn run(
     local: LocalArgs,
@@ -59,6 +57,14 @@ pub async fn run(
         !directory.starts_with(&root),
         "download directory must be outside the archive"
     );
+    if let Some(bytes) = snapshot.retained_attachment(&root, &attachment) {
+        return save(
+            &root,
+            &directory,
+            attachment.display_name.as_deref(),
+            &bytes,
+        );
+    }
     let account = snapshot
         .account
         .parse()

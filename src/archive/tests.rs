@@ -586,6 +586,50 @@ fn cache_attachment(archive: &Archive, run: &Run, event: &Event) -> String {
     path
 }
 
+#[test]
+fn retained_attachment_survives_text_only_publications() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!media:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let event = attachment_event(
+        &room,
+        "$file",
+        json!({"url": "mxc://example.test/original"}),
+    );
+    let wanted = Attachment::from_event(&event).unwrap();
+    let original = archive.start(rooms, true, false, None).unwrap();
+    archive
+        .commit_page(&original, &room.id, std::slice::from_ref(&event), None)
+        .unwrap();
+    let path = cache_attachment(&archive, &original, &event);
+    finish(&mut archive, &original);
+
+    let text = archive.start(rooms, false, false, None).unwrap();
+    archive.commit_page(&text, &room.id, &[], None).unwrap();
+    let current = finish(&mut archive, &text);
+    assert!(current.media_index.is_none());
+    assert_eq!(
+        current.retained_attachment(&root, &wanted).as_deref(),
+        Some(&b"$file"[..])
+    );
+    archive
+        .db
+        .execute("DELETE FROM media WHERE run_id = 'current'", [])
+        .unwrap();
+    assert_eq!(
+        current.retained_attachment(&root, &wanted).as_deref(),
+        Some(&b"$file"[..])
+    );
+    let mut mismatched = wanted;
+    mismatched.source = "mxc://example.test/replacement".into();
+    assert!(current.retained_attachment(&root, &mismatched).is_none());
+    mismatched.source = "mxc://example.test/original".into();
+    fs::write(root.join(path), b"wrong").unwrap();
+    assert!(current.retained_attachment(&root, &mismatched).is_none());
+}
+
 #[tokio::test]
 async fn media_sync_backfills_replacement_attachments_in_existing_archives() {
     use std::future::ready;

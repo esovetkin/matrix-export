@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use fs2::available_space;
 use rusqlite::OpenFlags;
 
@@ -135,10 +137,7 @@ fn attachment_present(root: &Path, relative: &Path) -> Result<bool> {
 }
 
 pub(super) fn attachment_valid(root: &Path, relative: &Path) -> Result<bool> {
-    let digest = relative
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| digest_name(name))
+    let digest = attachment_digest(relative)
         .with_context(|| format!("invalid attachment digest in {}", relative.display()))?;
     if !attachment_present(root, relative)? {
         return Ok(false);
@@ -148,6 +147,125 @@ pub(super) fn attachment_valid(root: &Path, relative: &Path) -> Result<bool> {
         file_hash(&path).with_context(|| format!("hashing attachment {}", path.display()))?
             == digest,
     )
+}
+
+fn attachment_digest(relative: &Path) -> Option<&str> {
+    relative
+        .file_name()?
+        .to_str()
+        .filter(|name| digest_name(name))
+}
+
+fn media_records(file: File) -> impl Iterator<Item = Result<Attachment>> {
+    BufReader::new(file)
+        .lines()
+        .map(|line| Ok(serde_json::from_str(&line?)?))
+}
+
+fn cached_bytes(root: &Path, wanted: &Attachment, record: Attachment) -> Option<Vec<u8>> {
+    if record.room_id != wanted.room_id
+        || record.event_id != wanted.event_id
+        || record.source != wanted.source
+        || record.error.is_some()
+    {
+        return None;
+    }
+    let path = Path::new(record.path.as_deref()?);
+    let digest = attachment_digest(path)?;
+    let metadata = regular_path(root, path).ok()?;
+    if metadata.len() > MAX_MEDIA_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(root.join(path))
+        .ok()?
+        .take(MAX_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_MEDIA_BYTES && hash(&bytes) == digest).then_some(bytes)
+}
+
+fn cached_from_index(root: &Path, path: &Path, wanted: &Attachment) -> Option<Vec<u8>> {
+    regular_path(root, path).ok()?;
+    let file = File::open(root.join(path)).ok()?;
+    media_records(file)
+        .filter_map(Result::ok)
+        .find_map(|record| cached_bytes(root, wanted, record))
+}
+
+pub(super) fn retained_attachment(
+    root: &Path,
+    snapshot: &PublishedArchive,
+    wanted: &Attachment,
+) -> Option<Vec<u8>> {
+    if wanted.source.is_empty() {
+        return None;
+    }
+    if let Some(bytes) = snapshot
+        .media_index
+        .as_deref()
+        .and_then(|path| cached_from_index(root, path, wanted))
+    {
+        return Some(bytes);
+    }
+    regular_path(root, Path::new(STAGING_DB)).ok()?;
+    let db = readonly(&root.join(STAGING_DB)).ok()?;
+    cached_from_staging(&db, root, snapshot, wanted)
+        .ok()
+        .flatten()
+}
+
+fn cached_from_staging(
+    db: &Connection,
+    root: &Path,
+    snapshot: &PublishedArchive,
+    wanted: &Attachment,
+) -> Result<Option<Vec<u8>>> {
+    let mut statement = db.prepare(
+        "SELECT m.record FROM runs r CROSS JOIN media m
+         WHERE r.account = ?1 AND r.homeserver = ?2 AND r.published = 1
+             AND m.run_id = r.id AND m.room_id = ?3 AND m.event_id = ?4
+         ORDER BY r.started DESC",
+    )?;
+    let records = statement.query_map(
+        params![
+            snapshot.account,
+            snapshot.homeserver,
+            wanted.room_id.as_str(),
+            wanted.event_id
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
+    for record in records.filter_map(Result::ok) {
+        if let Ok(record) = serde_json::from_str(&record)
+            && let Some(bytes) = cached_bytes(root, wanted, record)
+        {
+            return Ok(Some(bytes));
+        }
+    }
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 4 {
+        return Ok(None);
+    }
+    let state = super::delta::checkpoint(db)?;
+    let revision = snapshot.run_id.to_string();
+    let Some(previous) = state.previous.filter(|previous| uuid_name(previous)) else {
+        return Ok(None);
+    };
+    if state.revision.as_deref() != Some(&revision) {
+        return Ok(None);
+    }
+    if state.legacy_previous {
+        let path = Path::new("runs").join(previous).join("media.jsonl");
+        return Ok(cached_from_index(root, &path, wanted));
+    }
+    let path = super::delta::historical_path(&previous)?;
+    regular_path(root, &path)?;
+    let manifest = PublishedArchive::load_path(root, &path, Some(&snapshot.account))?;
+    Ok(manifest
+        .filter(|old| old.homeserver == snapshot.homeserver && old.run_id.to_string() == previous)
+        .and_then(|old| old.media_index)
+        .and_then(|path| cached_from_index(root, &path, wanted)))
 }
 
 #[derive(Default)]
@@ -196,9 +314,8 @@ impl LiveFiles {
         require_attachments: bool,
     ) -> Result<()> {
         self.add(root, relative)?;
-        for line in BufReader::new(File::open(root.join(relative))?).lines() {
-            let record: Attachment = serde_json::from_str(&line?)?;
-            if let Some(path) = record.path {
+        for record in media_records(File::open(root.join(relative))?) {
+            if let Some(path) = record?.path {
                 self.add_attachment(root, Path::new(&path), require_attachments)?;
             }
         }

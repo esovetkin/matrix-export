@@ -21,6 +21,7 @@ pub mod maintenance;
 mod tests;
 
 const STAGING_DB: &str = ".export/staging.sqlite3";
+pub(crate) const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
 const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory";
 
@@ -352,6 +353,10 @@ impl PublishedArchive {
         self.run_id == other.run_id
             && self.account == other.account
             && self.homeserver == other.homeserver
+    }
+
+    pub fn retained_attachment(&self, root: &Path, attachment: &Attachment) -> Option<Vec<u8>> {
+        maintenance::retained_attachment(root, self, attachment)
     }
 }
 

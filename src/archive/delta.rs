@@ -136,7 +136,7 @@ impl Prepared {
     }
 }
 
-fn historical_path(revision: &str) -> Result<PathBuf> {
+pub(super) fn historical_path(revision: &str) -> Result<PathBuf> {
     let id = uuid::Uuid::parse_str(revision).context("invalid snapshot revision")?;
     Ok(Path::new("snapshots").join(format!("{id}.json")))
 }
