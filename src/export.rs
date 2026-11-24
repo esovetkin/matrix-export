@@ -1,35 +1,28 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::AtomicBool,
-    time::Duration,
 };
 
 use anyhow::{Context, Result};
+#[cfg(test)]
+use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::{
     Client, Error as SdkError,
     deserialized_responses::TimelineEvent,
-    media::{MediaFormat, MediaRequestParameters},
     room::{IncludeRelations, Messages, RelationsOptions, Room},
-    ruma::{
-        OwnedRoomId,
-        api::MatrixVersion,
-        events::{relation::RelationType, room::MediaSource},
-        uint,
-    },
+    ruma::{OwnedRoomId, api::MatrixVersion, events::relation::RelationType, uint},
 };
-use serde_json::Value;
+
+#[cfg(test)]
+use crate::archive::Attachment;
 
 use crate::{
     Args,
-    archive::{
-        Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir, require_staging_file,
-    },
+    archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_staging_file},
     auth::Auth,
     matrix::{self, Event, Inventory, RoomInfo},
     search,
 };
-
-const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
@@ -122,7 +115,7 @@ async fn export(
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
         &rooms,
-        args.include_media,
+        false,
         args.full,
         Some(SyncCheckpoint {
             token: &sync.next_batch,
@@ -252,13 +245,6 @@ async fn export(
         }
     }
     archive.retain_unscanned_full_room_history(&run)?;
-    if run.include_media {
-        download_media(&mut archive, &run, |request| async move {
-            matrix::retry(|| async { client.media().get_media_content(&request, false).await })
-                .await
-        })
-        .await?;
-    }
     let manifest = archive.publish(&run, recovery_error)?;
     let current = archive
         .published_snapshot()?
@@ -505,6 +491,7 @@ async fn complete_threads(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn download_media<F, Fut>(
     archive: &mut Archive,
     run: &Run,
@@ -536,6 +523,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_attachment<F, Fut>(
     event: &Event,
     archive: &Archive,
@@ -549,30 +537,10 @@ where
     let Some(mut attachment) = Attachment::from_event(event) else {
         return Ok(None);
     };
-    let content = Attachment::content(event);
-    const TOO_LARGE: &str = "attachment exceeds the 32 MiB limit";
-    if content
-        .pointer("/info/size")
-        .and_then(Value::as_u64)
-        .is_some_and(|size| size > MAX_MEDIA_BYTES as u64)
-    {
-        attachment.error = Some(TOO_LARGE.into());
-    } else if let Ok(source) = serde_json::from_value::<MediaSource>(content.clone()) {
-        let request = MediaRequestParameters {
-            source,
-            format: MediaFormat::File,
-        };
-        match tokio::time::timeout(Duration::from_secs(120), fetch(request)).await {
-            Ok(Ok(bytes)) if bytes.len() <= MAX_MEDIA_BYTES => {
-                attachment.path = Some(archive.write_attachment(run, &bytes)?);
-            }
-            Ok(Ok(_)) => attachment.error = Some(TOO_LARGE.into()),
-            Ok(Err(error)) if matrix::unknown_token(&error) => return Err(error.into()),
-            Ok(Err(error)) => attachment.error = Some(matrix::safe_error(&error)),
-            Err(_) => attachment.error = Some("attachment download timed out".into()),
-        }
-    } else {
-        attachment.error = Some("invalid Matrix media descriptor".into());
+    match crate::attachment::download(event, fetch).await {
+        Ok(bytes) => attachment.path = Some(archive.write_attachment(run, &bytes)?),
+        Err(error) if error.downcast_ref::<SdkError>().is_some() => return Err(error),
+        Err(error) => attachment.error = Some(error.to_string()),
     }
     Ok(Some(attachment))
 }

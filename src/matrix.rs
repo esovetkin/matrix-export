@@ -323,6 +323,27 @@ pub struct Event {
 }
 
 impl Event {
+    pub(crate) fn replacement(&self) -> Option<(OwnedEventId, &Value)> {
+        if self.status != EventStatus::Readable
+            || self
+                .raw
+                .pointer("/content/m.relates_to/rel_type")?
+                .as_str()?
+                != "m.replace"
+        {
+            return None;
+        }
+        let target = OwnedEventId::try_from(
+            self.raw
+                .pointer("/content/m.relates_to/event_id")?
+                .as_str()?,
+        )
+        .ok()?;
+        let content = &self.raw["content"]["m.new_content"];
+        (target != self.event_id && content["msgtype"].is_string() && content["body"].is_string())
+            .then_some((target, content))
+    }
+
     pub fn from_timeline(room_id: &OwnedRoomId, event: &TimelineEvent) -> Result<Option<Self>> {
         Self::from_raw(room_id, serde_json::from_str(event.raw().json().get())?)
     }

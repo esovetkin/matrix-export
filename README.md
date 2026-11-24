@@ -26,7 +26,7 @@ Ordinary exports use the SDK's saved room keys and download available keys from 
 
 If you replace the backup recovery key or the export reports missing room keys, run `matrix-export --recover-keys --full`. Choose `b` to unlock the current backup or `i` to import a passphrase-protected room-key export from Element or another device. The SDK stores the recovered keys in its encrypted local store. `--full` retries old history after recovery. Use `--non-interactive` for unattended runs with a saved session.
 
-Use `--include-media` to download attachments through Matrix. A media-enabled sync checks cached attachments against their SHA-256 filenames and re-downloads missing or corrupted files. It reports any download failures. `index rebuild` can finish an interrupted publication and index its messages while attachment files are missing. Downloads run one at a time with a two-minute budget per attachment. The CLI skips attachments whose declared size exceeds 32 MiB and rejects oversized responses before saving them. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
+Sync exports message history and attachment references. Download individual attachments on demand in Emacs or with `matrix-export attachment --room='!room:example.org' --event='$event'`. This uses the saved Matrix session and writes to `matrix-export` under the system Downloads directory, with `~/downloads` as the fallback. Use `--directory` to pick a different location outside the archive. Downloads have a two-minute budget and a 32 MiB size limit. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
 Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history.
 
@@ -107,6 +107,8 @@ Threaded view orders groups by their latest message, displays each root above it
 
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 
+Press **v** on a message in the results or preview to choose a viewer, download its attachment in the background, and open the file. Press Enter at the viewer prompt to use the suggested system opener. Set `matrix-export-download-directory` to change where the files are saved. If you signed in using `--homeserver`, set `matrix-export-homeserver` to the same URL.
+
 Unread messages appear in bold. Preview a message or press **r** to mark it as read. With a region selected, **r** marks the selected rows. Use **C-x h** then **r** to mark all loaded results, including folded replies. The local read state persists across sessions in `matrix-export-read.jsonl` under `user-emacs-directory`. Set `matrix-export-read-state-file` to use another path.
 
 Press **s** to search, **Enter** to open the preview, and **g** to sync in the background and reload the current search. Sync failures and incomplete results show a short message in the minibuffer. Press **C-c l** to open the latest sync log and **q** to return. The current row is highlighted. **Up** and **Down** update the open preview while focus stays in the list. Use **C-x o** to focus the preview. **q** closes the preview from either pane. With the preview closed, **q** returns filtered results to All Messages and leaves All Messages open.
@@ -136,13 +138,13 @@ When the clocks go back, an ambiguous local time uses the earlier occurrence for
 
 ## Read the archive
 
-Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. With media enabled, the manifest links to a media index that maps room and event IDs to local files or download errors.
+Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. Older snapshots may also have a media index linking to previously saved attachments.
 
 History depends on what your account can access and what the homeserver retains. Pending invites and knocks are reported as skipped. The session and crypto store are outside the archive under the user's application state directory. The exporter uses the system keyring when `secret-tool` is available and falls back to a private session file.
 
 | Exit status | Meaning |
 |---|---|
-| 0 | All attempted rooms and requested downloads completed. |
+| 0 | All attempted rooms were exported. |
 | 1 | Fatal error or invalid arguments. |
 | 2 | The archive was published with inaccessible rooms, missing keys, or other incomplete results. |
 | 130 | Interrupted. Run the same command to resume. |

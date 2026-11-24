@@ -238,22 +238,13 @@ impl RoomRelations {
                 .is_none(),
             "duplicate message event in published room"
         );
-        if let Some(Relation {
-            kind: "m.replace",
-            target,
-        }) = relation
-            && target != event.event_id
-            && let Some(replacement) = content
-                .get("m.new_content")
-                .filter(|value| value.is_object())
-            && replacement["msgtype"].is_string()
-            && replacement["body"].is_string()
-        {
+        if let Some((target, replacement)) = event.replacement() {
             if self.spool.is_none() {
                 self.spool = Some(tempfile::tempfile_in(scratch)?);
             }
             let spool = self.spool.as_mut().unwrap();
             let text = sanitize(body(replacement));
+            let attachment = is_attachment(&event.event_type, replacement);
             let offset = spool.stream_position()?;
             spool.write_all(text.as_bytes())?;
             self.replacements
@@ -263,7 +254,7 @@ impl RoomRelations {
                     id: event.event_id,
                     time: event.origin_server_ts,
                     sender: event.sender,
-                    attachment: is_attachment(&event.event_type, replacement),
+                    attachment,
                     kind: event.event_type,
                     offset,
                     size: text.len(),

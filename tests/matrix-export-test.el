@@ -135,3 +135,60 @@
             (insert-file-contents matrix-export-read-state-file)
             (should (equal (buffer-string) "[\"!room:example.test\",\"$new\"]\n"))))
       (delete-directory directory t))))
+
+(ert-deftest matrix-export-view-attachment-launches-chosen-viewer ()
+  (let* ((directory (make-temp-file "matrix-download-" t))
+         (matrix-export-download-directory directory)
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (matrix-export-viewer-history nil)
+         (path (expand-file-name "a file.pdf" directory))
+         (viewer (expand-file-name "test viewer" directory))
+         (capture (expand-file-name "viewer-arguments" directory))
+         (id '("!room:example.test" . "$file"))
+         (process-environment (copy-sequence process-environment)))
+    (unwind-protect
+        (progn
+          (write-region "downloaded" nil path nil 'silent)
+          (write-region
+           "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MATRIX_TEST_CAPTURE.tmp\"\nmv \"$MATRIX_TEST_CAPTURE.tmp\" \"$MATRIX_TEST_CAPTURE\"\n"
+           nil viewer nil 'silent)
+          (set-file-modes viewer #o700)
+          (setenv "MATRIX_TEST_CAPTURE" capture)
+          (dolist (mode '(matrix-export-search-mode matrix-export-message-mode))
+            (with-temp-buffer
+              (funcall mode)
+              (if (eq mode 'matrix-export-message-mode)
+                  (setq matrix-export--preview-id id)
+                (matrix-export--print-row id ["" "Alice" "Room" "Attachment"])
+                (goto-char (point-min)))
+              (setq matrix-export--command
+                    (list "/bin/sh" "-c"
+                          "test \"$2\" = attachment &&
+                           test \"$3\" = '--room=!room:example.test' &&
+                           test \"$4\" = '--event=$file' &&
+                           test \"$5\" = --directory &&
+                           test \"$6\" = \"$(dirname \"$MATRIX_TEST_CAPTURE\")\" &&
+                           printf '%s\\n' \"$1\""
+                          "matrix-export-test" (json-serialize path)))
+              (let ((lookup (symbol-function 'executable-find)))
+                (cl-letf (((symbol-function 'executable-find)
+                           (lambda (name &rest args)
+                             (if (equal name "xdg-open") viewer (apply lookup name args))))
+                          ((symbol-function 'read-shell-command)
+                           (lambda (&rest _)
+                             (if (eq mode 'matrix-export-message-mode) ""
+                               (concat (shell-quote-argument viewer) " --example")))))
+                  (call-interactively (key-binding (kbd "v")))))
+              (let ((deadline (+ (float-time) 5)))
+                (while (and (not (file-exists-p capture)) (< (float-time) deadline))
+                  (accept-process-output nil 0.1)))
+              (with-temp-buffer
+                (insert-file-contents capture)
+                (should (equal (buffer-string)
+                               (concat (when (eq mode 'matrix-export-search-mode) "--example\n")
+                                       path "\n"))))
+              (delete-file capture))))
+      (delete-directory directory t))))

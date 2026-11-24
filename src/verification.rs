@@ -314,7 +314,6 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         user: "@alice:example.test".try_into().unwrap(),
         output: root.clone(),
         homeserver: Some("http://localhost/".parse().unwrap()),
-        include_media: false,
         non_interactive: true,
         recover_keys: false,
         full: false,

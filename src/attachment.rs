@@ -1,0 +1,318 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use matrix_sdk::{
+    Error as SdkError,
+    media::{MediaFormat, MediaRequestParameters},
+    ruma::{EventId, RoomId, events::room::MediaSource},
+};
+use serde::Deserialize;
+use tempfile::NamedTempFile;
+use url::Url;
+
+use crate::{
+    Args, LocalArgs,
+    archive::{Attachment, PublishedArchive, PublishedRoom, verify_private_dir},
+    auth::Auth,
+    matrix::{self, Event, EventStatus},
+};
+
+const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+
+pub async fn run(
+    local: LocalArgs,
+    homeserver: Option<Url>,
+    room: &RoomId,
+    event: &EventId,
+    directory: Option<&Path>,
+) -> Result<PathBuf> {
+    let root = local
+        .output
+        .canonicalize()
+        .context("opening archive directory")?;
+    verify_private_dir(&root)?;
+    let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
+        .context("no published Matrix archive")?;
+    let room = snapshot
+        .rooms
+        .iter()
+        .find(|entry| entry.room.id == room)
+        .context("room is unavailable in the local archive")?;
+    let event = attachment_event(&root, room, event)?;
+    let attachment = Attachment::from_event(&event).context("no attachment on this message")?;
+    let directory = match directory {
+        Some(directory) => std::path::absolute(directory)?,
+        None => dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("downloads")))
+            .context("no Downloads directory is available; specify --directory")?
+            .join("matrix-export"),
+    };
+    let directory = resolve_directory(&directory)?;
+    ensure!(
+        !directory.starts_with(&root),
+        "download directory must be outside the archive"
+    );
+    let account = snapshot
+        .account
+        .parse()
+        .context("invalid archive account")?;
+    let args = Args {
+        user: account,
+        output: root.clone(),
+        homeserver,
+        non_interactive: true,
+        recover_keys: false,
+        full: false,
+    };
+    let auth = Auth::open(&args)?;
+    let client = auth
+        .connect(false)
+        .await
+        .context("opening the Matrix session saved by sync")?;
+    ensure!(
+        client.homeserver().as_str() == snapshot.homeserver,
+        "saved Matrix session uses a different homeserver"
+    );
+    let client = &client;
+    let bytes = download(&event, |request| async move {
+        matrix::retry(|| async { client.media().get_media_content(&request, false).await }).await
+    })
+    .await
+    .map_err(|error| match error.downcast_ref::<SdkError>() {
+        Some(error) => anyhow::anyhow!(
+            "downloading Matrix attachment: {}",
+            matrix::safe_error(error)
+        ),
+        None => error,
+    })?;
+    save(
+        &root,
+        &directory,
+        attachment.display_name.as_deref(),
+        &bytes,
+    )
+}
+
+fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<Event> {
+    let mut original = None;
+    let mut edits = BTreeMap::<_, Event>::new();
+    room.visit_events(root, |event| {
+        if event.event_id == id {
+            original = Some(event);
+        } else if event.replacement().is_some_and(|(target, _)| target == id) {
+            let key = (event.sender.clone(), event.event_type.clone());
+            if edits.get(&key).is_none_or(|latest| {
+                (latest.origin_server_ts, &latest.event_id)
+                    < (event.origin_server_ts, &event.event_id)
+            }) {
+                edits.insert(key, event);
+            }
+        }
+        Ok(())
+    })?;
+    let original = original.context("message is unavailable in the local archive")?;
+    ensure!(
+        original.status == EventStatus::Readable,
+        "message has no readable attachment"
+    );
+    if original
+        .raw
+        .pointer("/content/m.relates_to/rel_type")
+        .and_then(serde_json::Value::as_str)
+        != Some("m.replace")
+        && let Some(edit) = edits.remove(&(original.sender.clone(), original.event_type.clone()))
+    {
+        return Ok(edit);
+    }
+    Ok(original)
+}
+
+pub(crate) async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(MediaRequestParameters) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, SdkError>>,
+{
+    let content = Attachment::content(event);
+    const TOO_LARGE: &str = "attachment exceeds the 32 MiB limit";
+    ensure!(
+        content
+            .pointer("/info/size")
+            .and_then(serde_json::Value::as_u64)
+            .is_none_or(|size| size <= MAX_MEDIA_BYTES as u64),
+        "{TOO_LARGE}"
+    );
+    let source = MediaSource::deserialize(content)
+        .map_err(|_| anyhow::anyhow!("invalid Matrix media descriptor"))?;
+    let request = MediaRequestParameters {
+        source,
+        format: MediaFormat::File,
+    };
+    match tokio::time::timeout(Duration::from_secs(120), fetch(request)).await {
+        Ok(Ok(bytes)) if bytes.len() <= MAX_MEDIA_BYTES => Ok(bytes),
+        Ok(Ok(_)) => bail!("{TOO_LARGE}"),
+        Ok(Err(error)) if matrix::unknown_token(&error) => Err(error.into()),
+        Ok(Err(error)) => bail!("{}", matrix::safe_error(&error)),
+        Err(_) => bail!("attachment download timed out"),
+    }
+}
+
+fn resolve_directory(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(error).with_context(|| format!("resolving {}", path.display()));
+            }
+            let name = path.file_name().context("invalid download directory")?;
+            let parent = path.parent().context("invalid download directory")?;
+            Ok(resolve_directory(parent)?.join(name))
+        }
+        Err(error) => Err(error).with_context(|| format!("resolving {}", path.display())),
+    }
+}
+
+fn save(root: &Path, directory: &Path, name: Option<&str>, bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(
+        !directory.starts_with(root),
+        "download directory must be outside the archive"
+    );
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let directory = directory.canonicalize()?;
+    ensure!(
+        !directory.starts_with(root),
+        "download directory must be outside the archive"
+    );
+    let name = name
+        .and_then(|name| name.rsplit(['/', '\\']).next())
+        .map(crate::search::presentation::single_line)
+        .filter(|name| !matches!(name.as_str(), "" | "." | ".."))
+        .unwrap_or_else(|| "attachment".into());
+    let name = Path::new(&name);
+    let stem = name
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    let stem = &stem[..stem.floor_char_boundary(160)];
+    let extension = name
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| ext.len() <= 40 && !ext.is_empty())
+        .map_or_else(String::new, |ext| format!(".{ext}"));
+    let mut temp = NamedTempFile::new_in(&directory)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    for suffix in 0.. {
+        let name = if suffix == 0 {
+            format!("{stem}{extension}")
+        } else {
+            format!("{stem} ({suffix}){extension}")
+        };
+        let path = directory.join(name);
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => temp = error.file,
+            Err(error) => {
+                return Err(error.error).with_context(|| format!("saving {}", path.display()));
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::ready, os::unix::fs::symlink};
+
+    use matrix_sdk::ruma::event_id;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        archive::Archive,
+        matrix::{Membership, RoomInfo},
+    };
+
+    #[tokio::test]
+    async fn downloads_latest_same_sender_attachment_outside_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let account = "@alice:example.test";
+        let room: RoomInfo = serde_json::from_value(json!({
+            "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
+        }))
+        .unwrap();
+        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
+        let run = archive
+            .start(std::slice::from_ref(&room), false, false, None)
+            .unwrap();
+        let plain = json!({"msgtype": "m.file", "body": "original.pdf", "url": "mxc://example.test/original"});
+        let edit = |target: &str, url: &str| {
+            json!({
+                "msgtype": "m.text", "body": "* edited",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+                "m.new_content": {"msgtype":"m.file", "body":"../../report.pdf", "url": url},
+            })
+        };
+        let events = [
+            ("$original", 0, account, plain),
+            (
+                "$replacement",
+                1,
+                account,
+                edit("$original", "mxc://example.test/replacement"),
+            ),
+            (
+                "$other",
+                2,
+                "@bob:example.test",
+                edit("$original", "mxc://example.test/other"),
+            ),
+        ]
+        .map(|(id, timestamp, sender, content)| {
+            Event::from_raw(
+                &room.id,
+                json!({
+                    "event_id": id, "sender": sender, "origin_server_ts": timestamp,
+                    "type": "m.room.message", "content": content,
+                }),
+            )
+            .unwrap()
+            .unwrap()
+        });
+        archive.commit_page(&run, &room.id, &events, None).unwrap();
+        archive.publish(&run, None).unwrap();
+        let snapshot = archive.published_snapshot().unwrap().unwrap();
+        let event = attachment_event(&root, &snapshot.rooms[0], event_id!("$original")).unwrap();
+        assert_eq!(event.event_id, "$replacement");
+        let attachment = Attachment::from_event(&event).unwrap();
+        let bytes = download(&event, |request| {
+            assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/replacement"));
+            ready(Ok(b"downloaded".to_vec()))
+        }).await.unwrap();
+        let directory = temp.path().join("Downloads/matrix-export");
+        let name = attachment.display_name.as_deref();
+        let saved = save(&root, &directory, name, &bytes).unwrap();
+        assert_eq!(saved, directory.join("report.pdf"));
+        assert_eq!(fs::read(saved).unwrap(), bytes);
+        assert_eq!(
+            save(&root, &directory, name, &bytes).unwrap(),
+            directory.join("report (1).pdf")
+        );
+        let alias = temp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        let inside = resolve_directory(&alias.join("uncreated")).unwrap();
+        assert!(save(&root, &inside, name, &bytes).is_err());
+        assert!(!inside.exists());
+        assert!(!root.join("objects/media").exists());
+    }
+}

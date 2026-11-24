@@ -23,6 +23,15 @@
   "Optional archive directory that overrides the CLI configuration."
   :type '(choice (const :tag "Use CLI configuration" nil) directory))
 
+(defcustom matrix-export-download-directory nil
+  "Directory for attachments opened with `matrix-export-view-attachment'.
+Nil uses the system Downloads directory with a matrix-export subdirectory."
+  :type '(choice (const :tag "Use system Downloads" nil) directory))
+
+(defcustom matrix-export-homeserver nil
+  "Optional homeserver override used for sync and attachment downloads."
+  :type '(choice (const :tag "Use saved session" nil) string))
+
 (defcustom matrix-export-element-url "https://app.element.io"
   "Base URL of the Element Web instance used to open messages."
   :type 'string)
@@ -41,6 +50,7 @@
   "Face for unread messages and folded threads with unread messages.")
 
 (defvar matrix-export-search-history nil)
+(defvar matrix-export-viewer-history nil)
 (defvar matrix-export--read-state nil)
 (defvar matrix-export--fold-state nil)
 (defvar-local matrix-export--preview nil)
@@ -613,18 +623,85 @@ An empty query shows all messages."
             matrix-export--command command)
       (matrix-export--load-preview id))))
 
+(defun matrix-export--selected-message ()
+  (if (derived-mode-p 'matrix-export-message-mode)
+      matrix-export--preview-id
+    (tabulated-list-get-id)))
+
 (defun matrix-export-open-in-element ()
   "Open the selected or previewed message in Element Web."
   (interactive)
-  (let ((id (if (derived-mode-p 'matrix-export-message-mode)
-                matrix-export--preview-id
-              (tabulated-list-get-id))))
+  (let ((id (matrix-export--selected-message)))
     (unless (consp id)
       (user-error "No message selected"))
     (browse-url
      (concat (string-trim-right matrix-export-element-url "/+")
              "/#/room/" (url-hexify-string (car id))
              "/" (url-hexify-string (cdr id))))))
+
+(defun matrix-export-view-attachment ()
+  "Download the selected or previewed message's attachment and open it."
+  (interactive)
+  (let ((id (matrix-export--selected-message)))
+    (unless (consp id)
+      (user-error "No message selected"))
+    (let* ((default (or (executable-find "xdg-open")
+                        (and (eq system-type 'darwin) (executable-find "open"))
+                        (executable-find "emacs")))
+           (prompt (if default
+                       (format "Open attachment with (default %s): " (file-name-nondirectory default))
+                     "Open attachment with: "))
+           (input (read-shell-command prompt nil 'matrix-export-viewer-history
+                                      (and default (shell-quote-argument default))))
+           (viewer (if (string-empty-p (string-trim input))
+                       (when default (list default))
+                     (split-string-shell-command input)))
+           (program (and (car viewer) (executable-find (car viewer)))))
+      (unless program
+        (user-error "Viewer executable not found"))
+      (let ((arguments (append matrix-export--command
+                               (list "attachment" (concat "--room=" (car id))
+                                     (concat "--event=" (cdr id)))
+                               (when matrix-export-download-directory
+                                 (list "--directory"
+                                       (expand-file-name matrix-export-download-directory)))
+                               (when matrix-export-homeserver
+                                 (list "--homeserver" matrix-export-homeserver))))
+            (output (generate-new-buffer " *matrix-export attachment*")))
+        (condition-case problem
+            (make-process
+             :name "matrix-export attachment" :command arguments :buffer output
+             :coding 'utf-8-unix :connection-type 'pipe :noquery t
+             :sentinel
+             (lambda (process _event)
+               (when (memq (process-status process) '(exit signal failed))
+                 (unwind-protect
+                     (condition-case problem
+                         (with-current-buffer output
+                           (unless (and (eq (process-status process) 'exit)
+                                        (zerop (process-exit-status process)))
+                             (error "%s" (string-trim (buffer-string))))
+                           (goto-char (point-min))
+                           (let ((path (json-parse-buffer)))
+                             (unless (and (stringp path) (file-name-absolute-p path)
+                                          (file-regular-p path))
+                               (error "Invalid attachment download path"))
+                             (make-process
+                              :name "matrix-export viewer" :noquery t
+                              :command (cons program (append (cdr viewer) (list path)))
+                              :sentinel
+                              (lambda (viewer-process _event)
+                                (when (or (memq (process-status viewer-process) '(signal failed))
+                                          (and (eq (process-status viewer-process) 'exit)
+                                               (not (zerop (process-exit-status viewer-process)))))
+                                  (message "Could not open attachment with %s" program))))
+                             (message "Saved attachment to %s" path)))
+                       (error (message "Matrix attachment: %s" (error-message-string problem))))
+                   (kill-buffer output)))))
+          (error
+           (kill-buffer output)
+           (signal (car problem) (cdr problem))))
+        (message "Downloading Matrix attachment…")))))
 
 (defun matrix-export--write-sync-log (title details)
   (unless (buffer-live-p matrix-export--sync-log)
@@ -663,7 +740,9 @@ An empty query shows all messages."
           (setq matrix-export--sync-process
                 (make-process
                  :name "matrix-export sync"
-                 :command (append matrix-export--command '("sync" "--non-interactive"))
+                 :command (append matrix-export--command '("sync" "--non-interactive")
+                                  (when matrix-export-homeserver
+                                    (list "--homeserver" matrix-export-homeserver)))
                  :buffer output
                  :connection-type 'pipe
                  :coding 'utf-8-unix
@@ -720,6 +799,7 @@ An empty query shows all messages."
 (define-key matrix-export-search-mode-map (kbd "<tab>") #'matrix-export-toggle-thread)
 (define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
 (define-key matrix-export-search-mode-map (kbd "r") #'matrix-export-mark-read)
+(define-key matrix-export-search-mode-map (kbd "v") #'matrix-export-view-attachment)
 (define-key matrix-export-search-mode-map (kbd "o") #'matrix-export-open-in-element)
 (define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
 
@@ -742,6 +822,7 @@ An empty query shows all messages."
 
 (define-key matrix-export-message-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
 (define-key matrix-export-message-mode-map (kbd "o") #'matrix-export-open-in-element)
+(define-key matrix-export-message-mode-map (kbd "v") #'matrix-export-view-attachment)
 
 (define-derived-mode matrix-export-message-mode special-mode "Matrix Message"
   "Read an archived Matrix message."

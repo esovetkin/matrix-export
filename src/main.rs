@@ -1,4 +1,5 @@
 mod archive;
+mod attachment;
 mod auth;
 mod export;
 mod matrix;
@@ -51,8 +52,6 @@ struct Cli {
     #[arg(long, global = true)]
     homeserver: Option<url::Url>,
     #[arg(long, global = true)]
-    include_media: bool,
-    #[arg(long, global = true)]
     non_interactive: bool,
     #[arg(
         long,
@@ -97,6 +96,18 @@ enum Command {
         #[arg(long)]
         event: OwnedEventId,
     },
+    /// Download one archived message's attachment outside the archive
+    Attachment {
+        #[arg(long)]
+        room: OwnedRoomId,
+        #[arg(long)]
+        event: OwnedEventId,
+        #[arg(
+            long,
+            help = "Download directory (default: system Downloads/matrix-export)"
+        )]
+        directory: Option<PathBuf>,
+    },
     /// Maintain the local search index
     Index {
         #[command(subcommand)]
@@ -139,7 +150,6 @@ struct Args {
     user: OwnedUserId,
     output: PathBuf,
     homeserver: Option<url::Url>,
-    include_media: bool,
     non_interactive: bool,
     recover_keys: bool,
     full: bool,
@@ -192,7 +202,6 @@ impl Cli {
                 .context("specify --user or set user in the config file")?,
             output: local.output,
             homeserver: self.homeserver,
-            include_media: self.include_media,
             non_interactive: self.non_interactive,
             recover_keys: self.recover_keys,
             full: self.full,
@@ -253,8 +262,7 @@ fn main() -> ExitCode {
 
 fn run_local(cli: &Cli) -> Result<()> {
     anyhow::ensure!(
-        cli.homeserver.is_none()
-            && !cli.include_media
+        (cli.homeserver.is_none() || matches!(cli.command, Some(Command::Attachment { .. })))
             && !cli.non_interactive
             && !cli.recover_keys
             && !cli.full,
@@ -281,6 +289,24 @@ fn run_local(cli: &Cli) -> Result<()> {
         }) => search_cli::search(&local.output, account, query, *threads, *stream),
         Some(Command::Message { room, event }) => {
             search_cli::message(&local.output, account, room, event)
+        }
+        Some(Command::Attachment {
+            room,
+            event,
+            directory,
+        }) => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let path = runtime.block_on(attachment::run(
+                local,
+                cli.homeserver.clone(),
+                room,
+                event,
+                directory.as_deref(),
+            ))?;
+            println!("{}", serde_json::to_string(&path)?);
+            Ok(())
         }
         Some(Command::Archive {
             action: ArchiveAction::Compact { apply, .. },
@@ -340,8 +366,8 @@ mod tests {
             "archive",
         ])
         .unwrap();
-        assert!(!args.include_media);
         assert!(!args.recover_keys);
+        assert!(Cli::try_parse_from(["matrix-export", "sync", "--include-media"]).is_err());
         assert!(
             Cli::try_parse_from(["matrix-export", "--user", "alice", "--output", "archive"])
                 .is_err()

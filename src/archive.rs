@@ -24,6 +24,7 @@ const STAGING_DB: &str = ".export/staging.sqlite3";
 const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
 const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory";
 
+#[cfg(test)]
 const ATTACHMENT_EVENT: &str = "rank = 1 AND (
     json_extract(record, '$.type') = 'm.sticker'
     OR (json_extract(record, '$.type') = 'm.room.message'
@@ -33,6 +34,7 @@ const ATTACHMENT_EVENT: &str = "rank = 1 AND (
         END IN ('m.image', 'm.video', 'm.audio', 'm.file'))
 )";
 
+#[cfg(test)]
 fn attachment_page_sql() -> String {
     format!(
         "SELECT room_id, event_id FROM events INDEXED BY event_attachments_v2
@@ -496,11 +498,16 @@ impl Archive {
         } else {
             None
         };
+        #[cfg(test)]
         db.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS event_attachments_v2 ON events(run_id, room_id, event_id)
              WHERE {ATTACHMENT_EVENT};
              DROP INDEX IF EXISTS event_attachments"
         ))?;
+        #[cfg(not(test))]
+        db.execute_batch(
+            "DROP INDEX IF EXISTS event_attachments; DROP INDEX IF EXISTS event_attachments_v2",
+        )?;
         let mut archive = Self {
             root: root.to_owned(),
             account: account.into(),
@@ -680,9 +687,9 @@ impl Archive {
             "SELECT id, include_media, started, base_run_id, full_scan, sync_token FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
             [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)?, base_run_id: row.get(3)?, full_scan: row.get(4)?, sync_token: row.get(5)? }),
         ).optional()?;
-        if let Some(run) = pending {
+        if let Some(mut run) = pending {
             ensure!(
-                run.include_media == include_media,
+                run.include_media || !include_media,
                 "rerun with the original --include-media setting to resume"
             );
             ensure!(
@@ -693,6 +700,11 @@ impl Archive {
                 !self.managed || run.full_scan || run.base_run_id == self.published_run_id,
                 "pending sync belongs to a different archive revision"
             );
+            if run.include_media && !include_media {
+                self.db
+                    .execute("UPDATE runs SET include_media = 0 WHERE id = ?1", [&run.id])?;
+                run.include_media = false;
+            }
             if let Some(sync) = sync {
                 self.retain_rooms_on_resume(&run, sync.omitted)?;
             }
@@ -952,6 +964,7 @@ impl Archive {
         }
     }
 
+    #[cfg(test)]
     pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
         let (room, event) = after.unwrap_or(("", ""));
         let mut cursor = (room.to_owned(), event.to_owned());
@@ -1020,6 +1033,7 @@ impl Archive {
         }
     }
 
+    #[cfg(test)]
     pub fn save_attachment(&self, run: &Run, attachment: &Attachment) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO media VALUES (?1, ?2, ?3, ?4)",
@@ -1033,6 +1047,7 @@ impl Archive {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn write_attachment(&self, run: &Run, bytes: &[u8]) -> Result<String> {
         if self.managed {
             return delta::object(&self.root, "media", None, |file| Ok(file.write_all(bytes)?));
