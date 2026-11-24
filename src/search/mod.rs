@@ -30,7 +30,7 @@ use xapian::{Order, Query, Transaction};
 
 const VERSION: u32 = 1;
 const METADATA: &str = "matrix_export";
-pub const PAGE_SIZE: u32 = 50;
+const PAGE_SIZE: u32 = 50;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Catalog {
@@ -133,7 +133,6 @@ fn upsert_room(tx: &Transaction<'_>, room: &Room) -> Result<()> {
 fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Result<()> {
     let unique = message_key(&message.room_id, &message.event_id);
     let room = room_key(&message.room_id);
-    let sender = key("S", &[&message.sender]);
     let status = match message.status {
         EventStatus::Readable => "Zreadable",
         EventStatus::Redacted => "Zredacted",
@@ -143,7 +142,7 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
         .thread
         .as_ref()
         .map(|root| thread_key(&message.room_id, root));
-    let mut terms = vec![&*unique, MESSAGE, &*room, &*sender, status];
+    let mut terms = vec![&*unique, MESSAGE, &*room, status];
     if let Some(thread) = &thread {
         terms.push(thread);
         if message.thread.as_ref() != Some(&message.event_id) {
@@ -512,62 +511,6 @@ impl Reader {
         Ok(rows.into_iter().next())
     }
 
-    pub fn search(
-        &self,
-        text: &str,
-        room: Option<&RoomId>,
-        sender: Option<&str>,
-        offset: u32,
-    ) -> Result<(Vec<Message>, bool)> {
-        let query = SearchQuery::parse(text)?;
-        let rooms = self.sender_rooms(&query)?;
-        let room = room.map(room_key);
-        let sender = sender.map(|sender| key("S", &[sender]));
-        let mut terms = vec![MESSAGE];
-        terms.extend(room.as_deref());
-        terms.extend(sender.as_deref());
-        let (mut index, mut skip, limit) = if query.has_sender_filter() {
-            (0, offset, 512)
-        } else {
-            (offset, 0, PAGE_SIZE + 1)
-        };
-        let mut rows = Vec::new();
-        'pages: loop {
-            let candidates = self.query::<Message>(Query {
-                text: &query.text,
-                terms: &terms,
-                lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
-                upper: query.upper.as_ref().map_or(&[], |key| &key[..]),
-                offset: index,
-                limit,
-                order: Order::Relevance,
-            })?;
-            let count = candidates.len() as u32;
-            for message in candidates
-                .into_iter()
-                .filter(|message| query.matches_sender(message, &rooms))
-            {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    rows.push(message);
-                    if rows.len() > PAGE_SIZE as usize {
-                        break 'pages;
-                    }
-                }
-            }
-            if count < limit {
-                break;
-            }
-            index = index
-                .checked_add(count)
-                .context("search offset is too large")?;
-        }
-        let more = rows.len() > PAGE_SIZE as usize;
-        rows.truncate(PAGE_SIZE as usize);
-        Ok((rows, more))
-    }
-
     pub fn visit_newest(
         &self,
         text: &str,
@@ -622,7 +565,7 @@ impl Reader {
         &self,
         room: &RoomId,
         thread: Option<&EventId>,
-        page: Page<'_>,
+        after: Option<&Message>,
     ) -> Result<(Vec<Message>, bool)> {
         let room_term = room_key(room);
         let thread_term = thread.map(|thread| thread_key(room, thread));
@@ -630,46 +573,21 @@ impl Reader {
         if let Some(thread) = &thread_term {
             terms.extend([REPLY, thread]);
         }
-        let mut key = match page {
-            Page::Before(anchor) | Page::After(anchor) => anchor.sort_key(),
-            _ => Vec::new(),
-        };
-        let after = matches!(page, Page::After(_) | Page::First);
-        if matches!(page, Page::After(_)) {
+        let lower = after.map_or_else(Vec::new, |message| {
+            let mut key = message.sort_key();
             key.push(0);
-        }
-        let (lower, upper) = if after {
-            (&key[..], &[][..])
-        } else {
-            (&[][..], &key[..])
-        };
-        let boundary = matches!(page, Page::Before(_));
+            key
+        });
         let mut rows: Vec<Message> = self.query(Query {
             terms: &terms,
-            lower,
-            upper,
-            limit: PAGE_SIZE + 1 + u32::from(boundary),
-            order: if after { Order::Oldest } else { Order::Newest },
+            lower: &lower,
+            limit: PAGE_SIZE + 1,
             ..Query::default()
         })?;
-        if let Page::Before(anchor) = page {
-            rows.retain(|message| message.event_id != anchor.event_id);
-        }
         let more = rows.len() > PAGE_SIZE as usize;
         rows.truncate(PAGE_SIZE as usize);
-        if !after {
-            rows.reverse();
-        }
         Ok((rows, more))
     }
-}
-
-#[derive(Clone, Copy)]
-pub enum Page<'a> {
-    First,
-    Last,
-    Before(&'a Message),
-    After(&'a Message),
 }
 
 #[cfg(test)]

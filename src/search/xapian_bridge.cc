@@ -149,9 +149,7 @@ int mx_query(void* db, mx_slice text, const mx_slice* terms, size_t term_count,
         }
         Xapian::Enquire search(reader);
         search.set_query(query);
-        if (order == 0) search.set_sort_by_value(0, false);
-        if (order == 1) search.set_sort_by_value(0, true);
-        if (order == 2) search.set_sort_by_relevance_then_value(0, false);
+        search.set_sort_by_value(0, order == 1);
         const auto matches = search.get_mset(offset, limit);
         for (auto doc = matches.begin(); doc != matches.end(); ++doc) {
             emit(output, result, doc.get_document().get_data());

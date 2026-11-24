@@ -9,7 +9,7 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::Serialize;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::search::{Message, Page, Reader, Room, member_name, sanitize};
+use crate::search::{Message, Reader, Room, member_name, sanitize};
 
 type RoomLabels = BTreeMap<OwnedRoomId, String>;
 type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
@@ -318,14 +318,10 @@ fn visit_rows(
             ))?;
             if total > 1 {
                 let mut number = 2;
-                let mut page = reader.timeline(&room, Some(&root), Page::First)?;
+                let mut page = reader.timeline(&room, Some(&root), None)?;
                 loop {
                     let next = if page.1 {
-                        Some(reader.timeline(
-                            &room,
-                            Some(&root),
-                            Page::After(page.0.last().unwrap()),
-                        )?)
+                        Some(reader.timeline(&room, Some(&root), page.0.last())?)
                     } else {
                         None
                     };

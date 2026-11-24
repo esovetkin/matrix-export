@@ -40,16 +40,13 @@ Run `matrix-export sync` for the same incremental export and search-index update
 
 ```sh
 matrix-export index rebuild   # Backfill or repair from the published archive
-matrix-export tui
+matrix-export search --query 'date:"yesterday"'
+matrix-export message --room='!room:example.org' --event='$event'
 ```
 
-Both commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt.
+These commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt.
 
-The TUI starts with a room picker. Press **Enter** to open a room or show details for a selected message. Use **↑/↓** or **j/k** to scroll and **Page Up/Page Down** to load more. Use **F** in the room picker to filter by name or room ID. Use **/** for global search, **s** for the current room, and **f** to filter by an exact Matrix sender ID. Search supports quoted phrases and uppercase `AND`, `OR`, and `NOT`.
-
-Press **r** to see the message in its room timeline and **t** to open its thread. The details show the room, the thread where applicable, and the selected message's own Matrix permalink. Press **y** to copy the permalink in terminals that support OSC 52, or select the URL in the details. **Tab** switches between the list and details, **Esc** goes back, **g** opens the room picker, **F5** refreshes, and **q** or **Ctrl+C** exits.
-
-The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, the TUI detects the stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
+The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
 ## Browse in Emacs
 
@@ -61,7 +58,7 @@ Load `matrix-export.el` in Emacs 27 or later and run `M-x matrix-export`. If the
       matrix-export-config-file "/path/to/matrix_export/matrix-export.toml")
 ```
 
-The list opens in threaded view with all messages. The room column shows a space path when the archived room metadata includes one. The mode uses the same local index as the TUI and works offline. Results appear as they arrive, so you can browse the newest rows while older rows are still loading.
+The list opens in threaded view with all messages. The room column shows a space path when the archived room metadata includes one. Emacs uses the local index and works offline. Results appear as they arrive, so you can browse the newest rows while older rows are still loading.
 
 Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. Thread messages show their position and the total, such as `[1/15]`. Press **Tab** on a thread to fold or unfold its replies. Threads stay folded when results refresh. A search in this view includes the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
 
@@ -73,7 +70,7 @@ Press **s** to search, **Enter** to open the preview, and **g** to sync in the b
 
 ## Search queries
 
-Use these queries in Emacs with **s**, in the TUI search prompt, or with `./matrix-export search --query '…'`.
+Use these queries in Emacs with **s** or with `./matrix-export search --query '…'`.
 
 | Query | Matches |
 |---|---|

@@ -189,7 +189,6 @@ pub enum Order {
     #[default]
     Oldest = 0,
     Newest = 1,
-    Relevance = 2,
 }
 
 #[derive(Default)]

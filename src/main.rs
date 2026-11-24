@@ -4,7 +4,6 @@ mod export;
 mod matrix;
 mod search;
 mod search_cli;
-mod tui;
 
 use std::{
     fs, io,
@@ -75,8 +74,6 @@ struct Cli {
 enum Command {
     /// Sync Matrix history and update the local search index
     Sync,
-    /// Search and browse the local archive
-    Tui,
     /// List messages and thread roots as JSON
     Search {
         #[arg(
@@ -251,7 +248,6 @@ fn run_local(cli: &Cli) -> Result<()> {
         Some(Command::Message { room, event }) => {
             search_cli::message(&local.output, account, room, event)
         }
-        Some(Command::Tui) => tui::run(&local.output, account),
         Some(Command::Index {
             action: IndexAction::Rebuild,
         }) => {
@@ -408,8 +404,8 @@ mod tests {
         let config = dir.path().join(DEFAULT_CONFIG);
         fs::write(&config, "output = \"archive\"\n").unwrap();
         for flags in [
-            vec!["--output", "local", "tui"],
-            vec!["tui", "--output", "local"],
+            vec!["--output", "local", "search"],
+            vec!["search", "--output", "local"],
             vec!["index", "--output", "local", "rebuild"],
             vec!["index", "rebuild", "--output", "local"],
         ] {

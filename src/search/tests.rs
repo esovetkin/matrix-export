@@ -74,7 +74,7 @@ fn redaction(id: &str, target: &str) -> Event {
 
 fn ids(reader: &Reader, room: &RoomId) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
-    let mut rows = reader.timeline(room, None, Page::First).unwrap();
+    let mut rows = reader.timeline(room, None, None).unwrap();
     loop {
         assert!(
             rows.0
@@ -87,9 +87,7 @@ fn ids(reader: &Reader, room: &RoomId) -> BTreeSet<String> {
         if !rows.1 {
             return result;
         }
-        rows = reader
-            .timeline(room, None, Page::After(rows.0.last().unwrap()))
-            .unwrap();
+        rows = reader.timeline(room, None, rows.0.last()).unwrap();
     }
 }
 
@@ -98,11 +96,20 @@ fn expected(values: &[&str]) -> BTreeSet<String> {
 }
 
 fn search_count(reader: &Reader, text: &str) -> usize {
-    reader.search(text, None, None, 0).unwrap().0.len()
+    search_rows(reader, text).unwrap().len()
+}
+
+fn search_rows(reader: &Reader, text: &str) -> Result<Vec<Message>> {
+    let mut rows = Vec::new();
+    reader.visit_newest(text, |message| {
+        rows.push(message);
+        Ok(())
+    })?;
+    Ok(rows)
 }
 
 #[test]
-fn search_filters_by_room_display_name_id_and_date_before_paging() {
+fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
     let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
@@ -132,15 +139,9 @@ fn search_filters_by_room_display_name_id_and_date_before_paging() {
     .unwrap();
     let reader = Reader::open(&root, None).unwrap();
     let term = r#"from:"ÁLÏ" AND "review plan""#;
-    let (first, more) = reader.search(term, None, None, 0).unwrap();
-    let (last, done) = reader.search(term, None, None, PAGE_SIZE).unwrap();
-    assert!(more && !done);
-    let results: BTreeSet<_> = first
-        .into_iter()
-        .chain(last)
-        .map(|message| message.event_id)
-        .collect();
+    let results = search_rows(&reader, term).unwrap();
     assert_eq!(results.len(), 60);
+    assert!(results.iter().all(|message| message.room_id == *ROOM_ID));
 
     let mut candidates = Vec::new();
     reader
@@ -158,15 +159,11 @@ fn search_filters_by_room_display_name_id_and_date_before_paging() {
     );
     assert_eq!(
         search_count(&reader, r#"from:"@alice:example.test" date:"@20..""#),
-        PAGE_SIZE as usize
+        530
     );
     assert_eq!(search_count(&reader, r#"from:"ÁLÏ" date:"@20..""#), 0);
-    assert!(reader.search(r#"date:"incorrect""#, None, None, 0).is_err());
-    assert!(
-        reader
-            .search(r#"from:"unterminated"#, None, None, 0)
-            .is_err()
-    );
+    assert!(search_rows(&reader, r#"date:"incorrect""#).is_err());
+    assert!(search_rows(&reader, r#"from:"unterminated"#).is_err());
 }
 
 #[test]
@@ -263,23 +260,10 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
         0
     );
     assert_eq!(search_count(&reader, "東京 AND café"), 1);
-    assert_eq!(
-        reader
-            .search("retained", Some(&ROOM_ID), None, 0)
-            .unwrap()
-            .0
-            .len(),
-        0
-    );
-    assert_eq!(
-        reader
-            .search("retained", Some(&LEFT), Some(ACCOUNT), 0)
-            .unwrap()
-            .0
-            .len(),
-        1
-    );
-    assert!(reader.search("Tokyo AND", None, None, 0).is_err());
+    let retained = search_rows(&reader, "retained from:@alice:example.test").unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].room_id, *LEFT);
+    assert!(search_rows(&reader, "Tokyo AND").is_err());
     let root = reader
         .message(&ROOM_ID, "$fixed/+id".try_into().unwrap())
         .unwrap()
@@ -287,7 +271,7 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     assert!(root.edited);
     assert_eq!(root.thread.as_deref(), Some(&*root.event_id));
     let (replies, _) = reader
-        .timeline(&ROOM_ID, root.thread.as_deref(), Page::First)
+        .timeline(&ROOM_ID, root.thread.as_deref(), None)
         .unwrap();
     assert_eq!(replies.len(), 1);
     let rooms = reader.rooms().unwrap();
@@ -420,7 +404,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     assert_eq!(ids(&reader, &LEFT), expected(&["$left"]));
     let complete = ids(&reader, &ROOM_ID);
     let rooms_after_delta = reader.rooms().unwrap();
-    let messages_after_delta = reader.timeline(&ROOM_ID, None, Page::First).unwrap();
+    let messages_after_delta = reader.timeline(&ROOM_ID, None, None).unwrap();
     let previous_gen = pointer(&index_root(&root)).unwrap().unwrap();
     drop(archive);
     rebuild_local(&root, None).unwrap();
@@ -431,7 +415,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     assert_eq!(rooms_after_delta, fresh.rooms().unwrap());
     assert_eq!(
         messages_after_delta,
-        fresh.timeline(&ROOM_ID, None, Page::First).unwrap()
+        fresh.timeline(&ROOM_ID, None, None).unwrap()
     );
     drop(reader);
     drop(previous_reader);
@@ -495,18 +479,13 @@ fn chronological_paging_and_long_ids_round_trip() {
             .map(|event| event.event_id.to_string())
             .collect()
     );
-    let (ranked, more) = reader.search("token", None, Some(ACCOUNT), 0).unwrap();
-    let (following, _) = reader
-        .search("token", None, Some(ACCOUNT), PAGE_SIZE)
-        .unwrap();
-    assert!(more);
-    assert!(ranked.last().unwrap().sort_key() < following.first().unwrap().sort_key());
-    let latest = reader.timeline(&long, None, Page::Last).unwrap().0;
-    let preceding = reader
-        .timeline(&long, None, Page::Before(latest.first().unwrap()))
-        .unwrap()
-        .0;
-    assert!(preceding.last().unwrap().sort_key() < latest.first().unwrap().sort_key());
+    let matches = search_rows(&reader, "token from:@alice:example.test").unwrap();
+    assert_eq!(matches.len(), events.len());
+    assert!(
+        matches
+            .windows(2)
+            .all(|pair| pair[0].sort_key() > pair[1].sort_key())
+    );
 }
 
 #[test]
