@@ -136,6 +136,12 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn file_hash(path: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 fn now() -> Result<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -949,6 +955,7 @@ impl Archive {
     pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
         let (room, event) = after.unwrap_or(("", ""));
         let mut cursor = (room.to_owned(), event.to_owned());
+        let mut checked_paths = BTreeMap::new();
         let events = self.event_table();
         let media = self.media_table();
         let baseline = self.managed.then_some(delta::CURRENT);
@@ -984,7 +991,17 @@ impl Archive {
                         None => true,
                         Some(None) => false,
                         Some(Some(path)) => {
-                            !maintenance::attachment_exists(&self.root, Path::new(&path))?
+                            let valid = match checked_paths.entry(path) {
+                                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    let valid = maintenance::attachment_valid(
+                                        &self.root,
+                                        Path::new(entry.key()),
+                                    )?;
+                                    *entry.insert(valid)
+                                }
+                            };
+                            !valid
                         }
                     };
                     if needs_download {
@@ -1023,7 +1040,7 @@ impl Archive {
         let relative = format!("runs/{}/media/{}", run.id, hash(bytes));
         let path = self.root.join(&relative);
         private_dir(path.parent().context("media directory missing")?)?;
-        if !path.exists() {
+        if !maintenance::attachment_valid(&self.root, Path::new(&relative))? {
             atomic_write(&path, |file| Ok(file.write_all(bytes)?))?;
         }
         Ok(relative)

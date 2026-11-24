@@ -271,12 +271,6 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
-fn file_hash(path: &Path) -> Result<String> {
-    let mut digest = Sha256::new();
-    std::io::copy(&mut File::open(path)?, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
-}
-
 fn durable_dir(root: &Path, relative: &Path) -> Result<()> {
     let mut path = root.to_owned();
     for component in relative {
@@ -319,17 +313,25 @@ pub(super) fn object(
     }
     let relative = directory.join(&digest);
     let path = root.join(&relative);
-    if path.try_exists()? {
+    let exists = path.try_exists()?;
+    if exists {
         maintenance::regular_path(root, &relative)?;
+        if file_hash(&path)? == digest {
+            return Ok(relative.to_str().context("invalid object path")?.to_owned());
+        }
         ensure!(
-            file_hash(&path)? == digest,
-            "archive object digest mismatch"
+            kind == "media",
+            "archive object digest mismatch at {}",
+            path.display()
         );
-    } else {
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(path)?;
-        File::open(root.join(directory))?.sync_all()?;
     }
+    temp.as_file().sync_all()?;
+    if exists {
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
+    File::open(root.join(directory))?.sync_all()?;
     Ok(relative.to_str().context("invalid object path")?.to_owned())
 }
 
@@ -369,7 +371,7 @@ impl Archive {
                 let Some(path) = saved.path else { continue };
                 if saved.source == attachment.source
                     && media_source(&old).as_ref() == Some(&source)
-                    && maintenance::attachment_exists(&self.root, Path::new(&path))?
+                    && maintenance::attachment_valid(&self.root, Path::new(&path))?
                 {
                     attachment.path = Some(path);
                     retained.push(attachment);

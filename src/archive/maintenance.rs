@@ -120,7 +120,7 @@ pub(super) fn regular_path(root: &Path, relative: &Path) -> Result<fs::Metadata>
     unreachable!()
 }
 
-pub(super) fn attachment_exists(root: &Path, relative: &Path) -> Result<bool> {
+fn attachment_present(root: &Path, relative: &Path) -> Result<bool> {
     match regular_path(root, relative) {
         Ok(_) => Ok(true),
         Err(error)
@@ -134,9 +134,26 @@ pub(super) fn attachment_exists(root: &Path, relative: &Path) -> Result<bool> {
     }
 }
 
+pub(super) fn attachment_valid(root: &Path, relative: &Path) -> Result<bool> {
+    let digest = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| digest_name(name))
+        .with_context(|| format!("invalid attachment digest in {}", relative.display()))?;
+    if !attachment_present(root, relative)? {
+        return Ok(false);
+    }
+    let path = root.join(relative);
+    Ok(
+        file_hash(&path).with_context(|| format!("hashing attachment {}", path.display()))?
+            == digest,
+    )
+}
+
 #[derive(Default)]
 pub(super) struct LiveFiles {
     paths: BTreeSet<PathBuf>,
+    attachments: BTreeSet<PathBuf>,
 }
 
 impl LiveFiles {
@@ -152,10 +169,22 @@ impl LiveFiles {
         relative: &Path,
         required: bool,
     ) -> Result<()> {
-        if attachment_exists(root, relative)? {
+        if attachment_present(root, relative)? {
             self.paths.insert(relative.to_owned());
+            self.attachments.insert(relative.to_owned());
         } else {
             ensure!(!required, "missing attachment {}", relative.display());
+        }
+        Ok(())
+    }
+
+    fn verify_attachments(&self, root: &Path) -> Result<()> {
+        for path in &self.attachments {
+            ensure!(
+                attachment_valid(root, path)?,
+                "attachment digest mismatch at {}",
+                path.display()
+            );
         }
         Ok(())
     }
@@ -365,7 +394,7 @@ impl LegacyRetention {
             let mut media = db.prepare("SELECT record FROM media WHERE run_id = ?1")?;
             for record in media.query_map([id], |row| row.get::<_, String>(0))? {
                 if let Some(path) = serde_json::from_str::<Attachment>(&record?)?.path {
-                    live.add(root, Path::new(&path))?;
+                    live.add_attachment(root, Path::new(&path), true)?;
                 }
             }
         }
@@ -569,6 +598,7 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
         return compact_delta(root, snapshot, db, staging_size, apply);
     }
     let plan = LegacyRetention::inspect(&db, root, &snapshot, version)?;
+    plan.live.verify_attachments(root)?;
     let migrate = plan.pending.is_empty();
     let runs = db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, u64>(0))?;
     let retained = if migrate { 1 } else { plan.runs.len() as u64 };
@@ -645,6 +675,7 @@ fn compact_delta(
 ) -> Result<()> {
     let state = super::delta::checkpoint(&db)?;
     let live = super::delta::live_files(&db, root, &snapshot)?;
+    live.verify_attachments(root)?;
     let active = snapshot.run_id.to_string();
     let pending = db.query_row("SELECT COUNT(*) FROM runs WHERE published = 0", [], |r| {
         r.get::<_, usize>(0)

@@ -955,7 +955,7 @@ fn text_only_full_rescan_drops_unusable_cached_attachments() {
 }
 
 #[tokio::test]
-async fn unchanged_sync_redownloads_missing_attachments_past_cached_results() {
+async fn unchanged_sync_repairs_damaged_attachments_past_cached_results() {
     use std::future::ready;
 
     use matrix_sdk::ruma::events::room::MediaSource;
@@ -997,7 +997,7 @@ async fn unchanged_sync_redownloads_missing_attachments_past_cached_results() {
     let revision = search::Reader::open(&root, None).unwrap().revision;
     drop(archive);
 
-    for staged in [false, true] {
+    for (staged, corrupt) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
         let run = archive.start(&rooms, true, false, None).unwrap();
         archive.commit_page(&run, &room.id, &[], None).unwrap();
@@ -1006,7 +1006,19 @@ async fn unchanged_sync_redownloads_missing_attachments_past_cached_results() {
             drop(archive);
             archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
         }
-        fs::remove_file(&missing_path).unwrap();
+        if corrupt {
+            fs::write(&missing_path, b"damaged!").unwrap();
+            assert_eq!(
+                fs::metadata(&missing_path).unwrap().len(),
+                missing.event_id.as_bytes().len() as u64
+            );
+            drop(archive);
+            let error = maintenance::compact(&root, Some(ACCOUNT), false).unwrap_err();
+            assert!(error.to_string().contains("attachment digest mismatch"));
+            archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        } else {
+            fs::remove_file(&missing_path).unwrap();
+        }
         let mut requests = 0;
         crate::export::download_media(&mut archive, &run, |request| {
             assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/missing"));
