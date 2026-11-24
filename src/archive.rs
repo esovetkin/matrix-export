@@ -711,6 +711,56 @@ impl Archive {
         Ok(relative)
     }
 
+    pub fn retain_failed_full_room_history(&mut self, run: &Run) -> Result<()> {
+        if !run.full_scan {
+            return Ok(());
+        }
+        let failed: BTreeSet<_> = self
+            .rooms(run)?
+            .into_iter()
+            .filter(|room| room.info.membership.accessible() && room.error.is_some())
+            .map(|room| room.info.id)
+            .collect();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let Some(previous) = self.published_snapshot()? else {
+            return Ok(());
+        };
+        let previous_id = previous.run_id.to_string();
+        let tx = self.db.transaction()?;
+        for room in previous
+            .rooms
+            .iter()
+            .filter(|room| room.path.is_some() && failed.contains(&room.room.id))
+        {
+            let room_id = room.room.id.as_str();
+            let mut redactions =
+                tx.prepare("SELECT target FROM redactions WHERE run_id = ?1 AND room_id = ?2")?;
+            for target in redactions
+                .query_map(params![previous_id, room_id], |row| row.get::<_, String>(0))?
+            {
+                record_redaction(&tx, &run.id, room_id, &target?)?;
+            }
+            room.visit_events(&self.root, |event| {
+                store_event(&tx, &run.id, room_id, &event, false)
+            })
+            .with_context(|| format!("retaining previously published history for {room_id}"))?;
+            if run.include_media {
+                tx.execute(
+                    "INSERT OR IGNORE INTO media
+                     SELECT ?1, m.room_id, m.event_id, m.record
+                     FROM media m JOIN events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
+                     WHERE m.run_id = ?2 AND m.room_id = ?3
+                       AND e.rank = 1 AND json_extract(m.record, '$.path') IS NOT NULL",
+                    params![run.id, previous_id, room_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
         let run_dir = self.root.join("runs").join(&run.id);
         private_dir(&run_dir.join("rooms"))?;
@@ -862,36 +912,58 @@ fn store_events(
     events: &[Event],
 ) -> Result<()> {
     for event in events {
-        let key = params![run, room, event.event_id.as_str()];
-        tx.execute(
-            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT DO UPDATE SET rank = excluded.rank, record = excluded.record
-                 WHERE excluded.rank >= events.rank",
-            params![
-                run,
-                room,
-                event.event_id.as_str(),
-                event.origin_server_ts,
-                event.status as i32,
-                serde_json::to_string(event)?
-            ],
-        )?;
-        if let Some(target) = event.redacts() {
-            tx.execute(
-                "INSERT OR IGNORE INTO redactions VALUES (?1, ?2, ?3)",
-                params![run, room, target],
-            )?;
-            redact(tx, run, room, target)?;
-        }
-        let redacted = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM redactions WHERE run_id = ?1 AND room_id = ?2 AND target = ?3)", key,
-                |row| row.get::<_, bool>(0),
-            )?;
-        if redacted {
-            redact(tx, run, room, event.event_id.as_str())?;
-        }
+        store_event(tx, run, room, event, true)?;
     }
     Ok(())
+}
+
+fn store_event(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    room: &str,
+    event: &Event,
+    prefer_incoming: bool,
+) -> Result<()> {
+    let id = event.event_id.as_str();
+    tx.execute(
+        "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT DO UPDATE SET rank = excluded.rank, record = excluded.record
+         WHERE excluded.rank > events.rank OR (?7 AND excluded.rank = events.rank)",
+        params![
+            run,
+            room,
+            id,
+            event.origin_server_ts,
+            event.status as i32,
+            serde_json::to_string(event)?,
+            prefer_incoming,
+        ],
+    )?;
+    if let Some(target) = event.redacts() {
+        record_redaction(tx, run, room, target)?;
+    }
+    let redacted = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM redactions WHERE run_id = ?1 AND room_id = ?2 AND target = ?3)",
+        params![run, room, id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if redacted {
+        redact(tx, run, room, id)?;
+    }
+    Ok(())
+}
+
+fn record_redaction(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    room: &str,
+    target: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO redactions VALUES (?1, ?2, ?3)",
+        params![run, room, target],
+    )?;
+    redact(tx, run, room, target)
 }
 
 fn redact(tx: &rusqlite::Transaction<'_>, run: &str, room: &str, target: &str) -> Result<()> {

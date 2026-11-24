@@ -34,7 +34,7 @@ Rerun the same command and options after Ctrl+C to resume. With an existing arch
 matrix-export --non-interactive
 ```
 
-Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. The manifest records the base run ID for incremental exports.
+Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails, its previously published history stays available in the archive and search index, and the manifest reports the failure. Completed room rescans can replace their history. The manifest records the base run ID for incremental exports.
 
 ## Search and browse locally
 

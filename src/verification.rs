@@ -290,6 +290,11 @@ async fn exported_key_decrypts_the_same_event_after_import() {
 #[tokio::test]
 #[ignore = "requires permission to bind a Unix-domain socket"]
 async fn unix_http_fixture_exports_rooms_and_reuses_session() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("matrix.sock");
     let listener = UnixListener::bind(&socket)
@@ -301,7 +306,8 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         encrypt_room_key_export(&[room_key], "fixture-passphrase", 10).unwrap(),
     )
     .unwrap();
-    let server = tokio::spawn(serve_fixture(listener, encrypted));
+    let forbid_plain = Arc::new(AtomicBool::new(false));
+    let server = tokio::spawn(serve_fixture(listener, encrypted, forbid_plain.clone()));
     let root = dir.path().join("archive");
     private_dir(&root).unwrap();
     let mut args = Args {
@@ -373,6 +379,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         .unwrap();
     drop(restore);
     args.full = true;
+    forbid_plain.store(true, Ordering::Relaxed);
     assert!(
         run_with_auth(&args, &auth, &std::sync::atomic::AtomicBool::new(false))
             .await
@@ -380,6 +387,20 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     );
     let current = read_json(&root.join("manifest.json"));
     assert_ne!(manifest["run_id"], current["run_id"]);
+    let plain = summary(&current, "!plain:example.test");
+    assert_eq!(plain["status"], "partial");
+    assert_eq!(plain["error"], "Matrix HTTP 403 (M_FORBIDDEN)");
+    assert_eq!(plain["messages"], 2);
+    let index = crate::search::Reader::open(&root, None).unwrap();
+    assert!(
+        index
+            .message(
+                room_id!("!plain:example.test"),
+                matrix_sdk::ruma::event_id!("$first")
+            )
+            .unwrap()
+            .is_some()
+    );
     let recovered = summary(&current, "!encrypted:example.test");
     assert_eq!(recovered["undecryptable"], 0);
     assert_eq!(
@@ -389,10 +410,15 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     server.abort();
 }
 
-async fn serve_fixture(listener: UnixListener, encrypted: Value) {
+async fn serve_fixture(
+    listener: UnixListener,
+    encrypted: Value,
+    forbid_plain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     loop {
         let (mut socket, _) = listener.accept().await.unwrap();
         let event = encrypted.clone();
+        let forbid_plain = forbid_plain.clone();
         tokio::spawn(async move {
             let mut request = Vec::new();
             let mut buffer = [0; 4096];
@@ -413,7 +439,12 @@ async fn serve_fixture(listener: UnixListener, encrypted: Value) {
             let mut fields = line.split_whitespace();
             let method = fields.next().unwrap();
             let path = fields.next().unwrap();
-            let (status, data) = fixture_response(method, path, event);
+            let (status, data) = fixture_response(
+                method,
+                path,
+                event,
+                forbid_plain.load(std::sync::atomic::Ordering::Relaxed),
+            );
             let body = data.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -424,7 +455,12 @@ async fn serve_fixture(listener: UnixListener, encrypted: Value) {
     }
 }
 
-fn fixture_response(method: &str, path: &str, encrypted: Value) -> (u16, Value) {
+fn fixture_response(
+    method: &str,
+    path: &str,
+    encrypted: Value,
+    forbid_plain: bool,
+) -> (u16, Value) {
     let endpoint = path.split('?').next().unwrap();
     let room = json!({"timeline": {"events": [], "limited": false, "prev_batch": "initial"}});
     let not_found = json!({"errcode": "M_NOT_FOUND", "error": "fixture resource not found"});
@@ -451,7 +487,7 @@ fn fixture_response(method: &str, path: &str, encrypted: Value) -> (u16, Value) 
             }
         })
     } else if endpoint.ends_with("/messages") {
-        if endpoint.contains("forbidden") {
+        if endpoint.contains("forbidden") || (forbid_plain && endpoint.contains("plain")) {
             return (
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "unauthorized room"}),
@@ -751,6 +787,133 @@ async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
         Some("Matrix HTTP 403 (M_FORBIDDEN)")
     );
     assert_eq!(manifest.rooms[1].status, "empty");
+}
+
+#[tokio::test]
+async fn full_rescan_retains_history_only_for_failed_rooms() {
+    use std::future::ready;
+
+    use matrix_sdk::{deserialized_responses::TimelineEvent, room::Messages, ruma::event_id};
+
+    const USER: &str = "@alice:example.test";
+    let temp = tempfile::tempdir().unwrap();
+    let rooms = [
+        room("!blocked:example.test", Membership::Joined),
+        room("!partial:example.test", Membership::Joined),
+        room("!success:example.test", Membership::Joined),
+    ];
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, USER, "https://example.test/").unwrap();
+    let original = archive.start(&rooms, false, false, None).unwrap();
+    for info in &rooms {
+        let event = Event::from_raw(&info.id, raw_message("$original", 10, USER))
+            .unwrap()
+            .unwrap();
+        archive
+            .commit_page(&original, &info.id, &[event], None)
+            .unwrap();
+    }
+    archive.publish(&original, None).unwrap();
+    let previous = archive.published_snapshot().unwrap().unwrap();
+    crate::search::advance_to(&archive, None, &previous, None).unwrap();
+
+    let rescan = archive.start(&rooms, false, true, None).unwrap();
+    let mut progress = archive.rooms(&rescan).unwrap().into_iter();
+    let forbidden = || {
+        let kind = serde_json::from_value(json!({"errcode": "M_FORBIDDEN"})).unwrap();
+        sdk_error(403, kind)
+    };
+    crate::export::scan_room(
+        &mut archive,
+        &rescan,
+        &mut progress.next().unwrap(),
+        None,
+        |_, _| ready(Err(forbidden())),
+    )
+    .await
+    .unwrap();
+    let timeline = |event: Value| {
+        TimelineEvent::from_plaintext(Raw::from_json_string(event.to_string()).unwrap())
+    };
+    let redaction = json!({
+        "event_id": "$redaction", "origin_server_ts": 30, "sender": USER,
+        "type": "m.room.redaction", "content": {"redacts": "$original"},
+    });
+    crate::export::scan_room(
+        &mut archive,
+        &rescan,
+        &mut progress.next().unwrap(),
+        None,
+        |cursor, _| {
+            ready(if cursor.is_none() {
+                Ok(Messages {
+                    end: Some("next".into()),
+                    chunk: vec![
+                        timeline(raw_message("$new", 20, USER)),
+                        timeline(redaction.clone()),
+                    ],
+                    ..Default::default()
+                })
+            } else {
+                Err(forbidden())
+            })
+        },
+    )
+    .await
+    .unwrap();
+    crate::export::scan_room(
+        &mut archive,
+        &rescan,
+        &mut progress.next().unwrap(),
+        None,
+        |_, _| {
+            ready(Ok(Messages {
+                chunk: vec![timeline(raw_message("$replacement", 40, USER))],
+                ..Default::default()
+            }))
+        },
+    )
+    .await
+    .unwrap();
+    archive.retain_failed_full_room_history(&rescan).unwrap();
+    archive.retain_failed_full_room_history(&rescan).unwrap();
+    let manifest = archive.publish(&rescan, None).unwrap();
+    assert!(manifest.partial());
+    assert_eq!(manifest.rooms[0].status, "partial");
+    assert_eq!(manifest.rooms[0].messages, 1);
+    assert_eq!(
+        manifest.rooms[0].error.as_deref(),
+        Some("Matrix HTTP 403 (M_FORBIDDEN)")
+    );
+    assert_eq!(manifest.rooms[1].status, "partial");
+    assert_eq!(manifest.rooms[1].messages, 2);
+    assert_eq!(manifest.rooms[2].status, "complete");
+    assert_eq!(manifest.rooms[2].messages, 1);
+
+    let current = archive.published_snapshot().unwrap().unwrap();
+    crate::search::advance_to(&archive, Some(&previous), &current, None).unwrap();
+    let index = crate::search::Reader::open(&root, Some(USER)).unwrap();
+    let original = event_id!("$original");
+    assert_eq!(
+        index.message(&rooms[0].id, original).unwrap().unwrap().body,
+        "$original"
+    );
+    let redacted = index.message(&rooms[1].id, original).unwrap().unwrap();
+    assert_eq!(redacted.status, EventStatus::Redacted);
+    assert!(redacted.body.is_empty());
+    assert!(
+        index
+            .message(&rooms[1].id, event_id!("$new"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(index.message(&rooms[2].id, original).unwrap().is_none());
+    assert!(
+        index
+            .message(&rooms[2].id, event_id!("$replacement"))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

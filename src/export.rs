@@ -256,6 +256,7 @@ async fn export(
             complete_threads(&mut archive, &run, &room, &info.id).await?;
         }
     }
+    archive.retain_failed_full_room_history(&run)?;
     if run.include_media {
         download_media(&archive, &run, client).await?;
     }
