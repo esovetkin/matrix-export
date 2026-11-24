@@ -473,13 +473,20 @@
   (setq matrix-export--threaded (not matrix-export--threaded))
   (matrix-export-refresh))
 
+(defun matrix-export--search-query (query)
+  (unless (equal query matrix-export--query)
+    (matrix-export--cancel)
+    (setq matrix-export--query query)
+    (matrix-export--clear-results)
+    (deactivate-mark))
+  (matrix-export-refresh))
+
 (defun matrix-export-search ()
   "Search message text with optional from:, date:, and room: filters.
 An empty query shows all messages."
   (interactive)
-  (setq matrix-export--query
-        (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history)))
-  (matrix-export-refresh))
+  (matrix-export--search-query
+   (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history))))
 
 (defun matrix-export--quit-search ()
   "Close the preview or return to all messages from a filtered search."
@@ -490,8 +497,7 @@ An empty query shows all messages."
            (matrix-export--message-pane)))
     (matrix-export--kill-preview))
    ((not (string-empty-p matrix-export--query))
-    (setq matrix-export--query "")
-    (matrix-export-refresh))))
+    (matrix-export--search-query ""))))
 
 (defun matrix-export--quit ()
   (interactive)
