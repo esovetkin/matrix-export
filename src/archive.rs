@@ -1,0 +1,553 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use matrix_sdk::ruma::OwnedRoomId;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::matrix::{Event, EventStatus, RoomInfo};
+
+const SCHEMA: &str = "
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
+    include_media INTEGER NOT NULL, started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE rooms (
+    run_id TEXT NOT NULL, room_id TEXT NOT NULL, info TEXT NOT NULL,
+    cursor TEXT, done INTEGER NOT NULL DEFAULT 0, restarted INTEGER NOT NULL DEFAULT 0,
+    error TEXT, PRIMARY KEY(run_id, room_id)
+);
+CREATE TABLE seen_cursors (
+    run_id TEXT NOT NULL, room_id TEXT NOT NULL, token TEXT NOT NULL,
+    PRIMARY KEY(run_id, room_id, token)
+);
+CREATE TABLE events (
+    run_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    timestamp INTEGER NOT NULL, rank INTEGER NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(run_id, room_id, event_id)
+);
+CREATE INDEX event_order ON events(run_id, room_id, timestamp, event_id);
+CREATE TABLE redactions (
+    run_id TEXT NOT NULL, room_id TEXT NOT NULL, target TEXT NOT NULL,
+    PRIMARY KEY(run_id, room_id, target)
+);
+CREATE TABLE media (
+    run_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(run_id, room_id, event_id)
+);
+PRAGMA user_version = 1;
+";
+
+pub fn private_dir(path: &Path) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "{} must be a private directory (chmod 700)",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .context("another export is using this directory or account")?;
+    Ok(file)
+}
+
+pub fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
+) -> Result<()> {
+    let parent = path.parent().context("output file has no parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut buffer = BufWriter::new(temporary.as_file_mut());
+        write(&mut buffer)?;
+        buffer.flush()?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("publishing {}", path.display()))?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn now() -> Result<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()
+        .context("invalid system time")
+}
+
+#[derive(Debug)]
+pub struct Run {
+    pub id: String,
+    pub include_media: bool,
+    started: i64,
+}
+
+pub struct RoomProgress {
+    pub info: RoomInfo,
+    pub cursor: Option<String>,
+    pub done: bool,
+    pub restarted: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Attachment {
+    pub room_id: OwnedRoomId,
+    pub event_id: String,
+    pub source: String,
+    pub display_name: Option<String>,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Manifest {
+    format_version: u32,
+    pub run_id: String,
+    account: String,
+    homeserver: String,
+    started_at_ms: i64,
+    finished_at_ms: i64,
+    include_media: bool,
+    pub recovery_error: Option<String>,
+    pub rooms: Vec<RoomSummary>,
+    pub media_index: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RoomSummary {
+    pub room: RoomInfo,
+    pub status: &'static str,
+    pub events: u64,
+    pub messages: u64,
+    oldest_event_ts: Option<i64>,
+    newest_event_ts: Option<i64>,
+    pub undecryptable: u64,
+    pub media_failures: u64,
+    path: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Manifest {
+    pub fn partial(&self) -> bool {
+        self.recovery_error.is_some()
+            || self.rooms.iter().any(|room| {
+                room.error.is_some() || room.undecryptable > 0 || room.media_failures > 0
+            })
+    }
+}
+
+pub struct Archive {
+    root: PathBuf,
+    account: String,
+    homeserver: String,
+    db: Connection,
+    _lock: File,
+}
+
+impl Archive {
+    pub fn open(root: &Path, account: &str, homeserver: &str) -> Result<Self> {
+        private_dir(root).context("opening archive directory")?;
+        let stage = root.join(".export");
+        private_dir(&stage)?;
+        let lock = lock(&stage.join("writer.lock"))?;
+        let mut db = Connection::open(stage.join("staging.sqlite3"))?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => {
+                let transaction = db.transaction()?;
+                transaction.execute_batch(SCHEMA)?;
+                transaction.commit()?;
+            }
+            1 => {}
+            _ => bail!("unsupported staging database version {version}"),
+        }
+        let previous: Option<(String, String)> = db
+            .query_row("SELECT account, homeserver FROM runs LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let published = match File::open(root.join("manifest.json")) {
+            Ok(file) => Some(serde_json::from_reader::<_, serde_json::Value>(file)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(previous) = previous {
+            ensure!(
+                previous.0 == account && previous.1 == homeserver,
+                "archive belongs to a different account or homeserver"
+            );
+        }
+        if let Some(published) = published {
+            ensure!(
+                published["account"] == account && published["homeserver"] == homeserver,
+                "manifest belongs to a different account or homeserver"
+            );
+            let id = published["run_id"]
+                .as_str()
+                .context("manifest is missing its run ID")?;
+            db.execute("UPDATE runs SET published = 1 WHERE id = ?1", [id])?;
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            account: account.into(),
+            homeserver: homeserver.into(),
+            db,
+            _lock: lock,
+        })
+    }
+
+    pub fn start(&mut self, inventory: &[RoomInfo], include_media: bool) -> Result<Run> {
+        let pending = self.db.query_row(
+            "SELECT id, include_media, started FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
+            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)? }),
+        ).optional()?;
+        if let Some(run) = pending {
+            ensure!(
+                run.include_media == include_media,
+                "rerun with the original --include-media setting to resume"
+            );
+            return Ok(run);
+        }
+        let run = Run {
+            id: uuid::Uuid::new_v4().to_string(),
+            include_media,
+            started: now()?,
+        };
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO runs (id, account, homeserver, include_media, started) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![run.id, self.account, self.homeserver, run.include_media, run.started],
+        )?;
+        for room in inventory {
+            tx.execute(
+                "INSERT INTO rooms (run_id, room_id, info) VALUES (?1, ?2, ?3)",
+                params![run.id, room.id.as_str(), serde_json::to_string(room)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(run)
+    }
+
+    pub fn rooms(&self, run: &Run) -> Result<Vec<RoomProgress>> {
+        let mut query = self.db.prepare("SELECT info, cursor, done, restarted, error FROM rooms WHERE run_id = ?1 ORDER BY room_id")?;
+        let mut rows = query.query([&run.id])?;
+        let mut rooms = Vec::new();
+        while let Some(row) = rows.next()? {
+            rooms.push(RoomProgress {
+                info: serde_json::from_str(&row.get::<_, String>(0)?)?,
+                cursor: row.get(1)?,
+                done: row.get(2)?,
+                restarted: row.get(3)?,
+                error: row.get(4)?,
+            });
+        }
+        Ok(rooms)
+    }
+
+    pub fn room_error(&self, run: &Run, id: &OwnedRoomId, error: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE rooms SET error = ?3 WHERE run_id = ?1 AND room_id = ?2",
+            params![run.id, id.as_str(), error],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_room(&mut self, run: &Run, id: &OwnedRoomId) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let values = params![run.id, id.as_str()];
+        tx.execute(
+            "DELETE FROM events WHERE run_id = ?1 AND room_id = ?2",
+            values,
+        )?;
+        tx.execute(
+            "DELETE FROM redactions WHERE run_id = ?1 AND room_id = ?2",
+            values,
+        )?;
+        tx.execute(
+            "DELETE FROM seen_cursors WHERE run_id = ?1 AND room_id = ?2",
+            values,
+        )?;
+        tx.execute("UPDATE rooms SET cursor = NULL, done = 0, restarted = 1 WHERE run_id = ?1 AND room_id = ?2", values)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn commit_page(
+        &mut self,
+        run: &Run,
+        id: &OwnedRoomId,
+        events: &[Event],
+        end: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        if let Some(token) = end {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO seen_cursors VALUES (?1, ?2, ?3)",
+                params![run.id, id.as_str(), token],
+            )?;
+            if inserted == 0 {
+                return Ok(false);
+            }
+        }
+        store_events(&tx, &run.id, id.as_str(), events)?;
+        tx.execute(
+            "UPDATE rooms SET cursor = ?3, done = ?4 WHERE run_id = ?1 AND room_id = ?2",
+            params![run.id, id.as_str(), end, end.is_none()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn missing_threads(
+        &self,
+        run: &Run,
+        id: &OwnedRoomId,
+    ) -> Result<Vec<matrix_sdk::ruma::OwnedEventId>> {
+        let mut query = self.db.prepare(
+            r#"WITH replies AS (
+                SELECT json_extract(record, '$.raw.content."m.relates_to".event_id') AS root, COUNT(*) AS total
+                FROM events WHERE run_id = ?1 AND room_id = ?2
+                AND json_extract(record, '$.raw.content."m.relates_to".rel_type') = 'm.thread'
+                GROUP BY root
+             )
+             SELECT e.event_id FROM events e LEFT JOIN replies r ON e.event_id = r.root
+             WHERE e.run_id = ?1 AND e.room_id = ?2
+             AND json_extract(e.record, '$.raw.unsigned."m.relations"."m.thread".count') > COALESCE(r.total, 0)
+             ORDER BY e.event_id"#,
+        )?;
+        let mut rows = query.query(params![run.id, id.as_str()])?;
+        let mut roots = Vec::new();
+        while let Some(row) = rows.next()? {
+            roots.push(row.get::<_, String>(0)?.try_into()?);
+        }
+        Ok(roots)
+    }
+
+    pub fn commit_thread(&mut self, run: &Run, id: &OwnedRoomId, events: &[Event]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        store_events(&tx, &run.id, id.as_str(), events)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
+        let (room, event) = after.unwrap_or(("", ""));
+        let mut query = self.db.prepare(
+            "SELECT e.record FROM events e LEFT JOIN media m USING (run_id, room_id, event_id)
+             WHERE e.run_id = ?1 AND e.rank = 1 AND m.event_id IS NULL
+             AND (e.room_id, e.event_id) > (?2, ?3)
+             ORDER BY e.room_id, e.event_id LIMIT 128",
+        )?;
+        let mut rows = query.query(params![run.id, room, event])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            events.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(events)
+    }
+
+    pub fn save_attachment(&self, run: &Run, attachment: &Attachment) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO media VALUES (?1, ?2, ?3, ?4)",
+            params![
+                run.id,
+                attachment.room_id.as_str(),
+                attachment.event_id,
+                serde_json::to_string(attachment)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn write_attachment(&self, run: &Run, bytes: &[u8]) -> Result<String> {
+        let relative = format!("runs/{}/media/{}", run.id, hash(bytes));
+        let path = self.root.join(&relative);
+        private_dir(path.parent().context("media directory missing")?)?;
+        if !path.exists() {
+            atomic_write(&path, |file| Ok(file.write_all(bytes)?))?;
+        }
+        Ok(relative)
+    }
+
+    pub fn publish(&self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
+        let run_dir = self.root.join("runs").join(&run.id);
+        private_dir(&run_dir.join("rooms"))?;
+        let mut summaries = Vec::new();
+        for progress in self.rooms(run)? {
+            let info = progress.info;
+            let key = params![run.id, info.id.as_str()];
+            let (events, messages, undecryptable, oldest, newest) = self.db.query_row(
+                "SELECT COUNT(*),
+                 COUNT(CASE WHEN json_extract(record, '$.type') IN ('m.room.message','m.sticker') THEN 1 END),
+                 COUNT(CASE WHEN rank = 0 THEN 1 END), MIN(timestamp), MAX(timestamp)
+                 FROM events WHERE run_id = ?1 AND room_id = ?2", key,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let media_failures = self.db.query_row(
+                "SELECT COUNT(*) FROM media WHERE run_id = ?1 AND room_id = ?2 AND json_extract(record,'$.error') IS NOT NULL",
+                key, |r| r.get(0),
+            )?;
+            let status = match (
+                info.membership.accessible(),
+                progress.error.as_ref(),
+                events,
+                undecryptable,
+                media_failures,
+            ) {
+                (false, _, _, _, _) => "skipped",
+                (_, Some(_), 0, _, _) => "inaccessible",
+                (_, Some(_), _, _, _) => "partial",
+                (_, _, _, keys, media) if keys > 0 || media > 0 => "partial",
+                (_, _, 0, _, _) => "empty",
+                _ => "complete",
+            };
+            let path = if info.membership.accessible() && (progress.done || events > 0) {
+                let relative = format!("runs/{}/rooms/{}.jsonl", run.id, hash(info.id.as_bytes()));
+                self.write_rows(
+                    &self.root.join(&relative),
+                    "SELECT record FROM events WHERE run_id = ?1 AND room_id = ?2 ORDER BY timestamp, event_id",
+                    key,
+                )?;
+                Some(relative)
+            } else {
+                None
+            };
+            summaries.push(RoomSummary {
+                room: info,
+                status,
+                events,
+                messages,
+                oldest_event_ts: oldest,
+                newest_event_ts: newest,
+                undecryptable,
+                media_failures,
+                path,
+                error: progress.error,
+            });
+        }
+        let media_index = if run.include_media {
+            let relative = format!("runs/{}/media.jsonl", run.id);
+            self.write_rows(
+                &self.root.join(&relative),
+                "SELECT record FROM media WHERE run_id = ?1 ORDER BY room_id, event_id",
+                [&run.id],
+            )?;
+            Some(relative)
+        } else {
+            None
+        };
+        let manifest = Manifest {
+            format_version: 1,
+            run_id: run.id.clone(),
+            account: self.account.clone(),
+            homeserver: self.homeserver.clone(),
+            started_at_ms: run.started,
+            finished_at_ms: now()?,
+            include_media: run.include_media,
+            recovery_error,
+            rooms: summaries,
+            media_index,
+        };
+        File::open(&run_dir)?.sync_all()?;
+        File::open(self.root.join("runs"))?.sync_all()?;
+        atomic_write(&self.root.join("manifest.json"), |file| {
+            serde_json::to_writer_pretty(&mut *file, &manifest)?;
+            Ok(file.write_all(b"\n")?)
+        })?;
+        self.db
+            .execute("UPDATE runs SET published = 1 WHERE id = ?1", [&run.id])?;
+        Ok(manifest)
+    }
+
+    fn write_rows(
+        &self,
+        path: &Path,
+        statement: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<()> {
+        atomic_write(path, |file| {
+            let mut statement = self.db.prepare(statement)?;
+            let mut rows = statement.query(params)?;
+            while let Some(row) = rows.next()? {
+                writeln!(file, "{}", row.get::<_, String>(0)?)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn store_events(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    room: &str,
+    events: &[Event],
+) -> Result<()> {
+    for event in events {
+        let key = params![run, room, event.event_id.as_str()];
+        tx.execute(
+            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT DO UPDATE SET rank = excluded.rank, record = excluded.record
+                 WHERE excluded.rank > events.rank",
+            params![
+                run,
+                room,
+                event.event_id.as_str(),
+                event.origin_server_ts,
+                event.status as i32,
+                serde_json::to_string(event)?
+            ],
+        )?;
+        if let Some(target) = event.redacts() {
+            tx.execute(
+                "INSERT OR IGNORE INTO redactions VALUES (?1, ?2, ?3)",
+                params![run, room, target],
+            )?;
+            redact(tx, run, room, target)?;
+        }
+        let redacted = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM redactions WHERE run_id = ?1 AND room_id = ?2 AND target = ?3)", key,
+                |row| row.get::<_, bool>(0),
+            )?;
+        if redacted {
+            redact(tx, run, room, event.event_id.as_str())?;
+        }
+    }
+    Ok(())
+}
+
+fn redact(tx: &rusqlite::Transaction<'_>, run: &str, room: &str, target: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE events SET rank = ?4,
+           record = json_set(record, '$.status', 'redacted', '$.raw.content', json('{}'))
+         WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3 AND rank < ?4",
+        params![run, room, target, EventStatus::Redacted as i32],
+    )?;
+    Ok(())
+}

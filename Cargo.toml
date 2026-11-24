@@ -1,0 +1,29 @@
+[package]
+name = "matrix-export"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+fs2 = "0.4"
+matrix-sdk = { version = "=0.16.0", default-features = false, features = ["e2e-encryption", "sqlite", "rustls-tls", "sso-login"] }
+rand = "0.9"
+rustix = { version = "1", features = ["fs", "termios"] }
+rusqlite = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+signal-hook = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+zeroize = "1"
+
+tempfile = "3"
+
+[dev-dependencies]
+matrix-sdk-crypto = "=0.16.0"
+reqwest = { version = "0.12", default-features = false }

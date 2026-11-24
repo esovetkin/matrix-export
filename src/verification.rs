@@ -1,0 +1,737 @@
+use std::{
+    fs,
+    io::{Cursor, Read},
+    path::Path,
+};
+
+use matrix_sdk::ruma::{api::client::error::ErrorKind, room_id, serde::Raw, user_id};
+use matrix_sdk_crypto::{
+    AttachmentDecryptor, AttachmentEncryptor, DecryptionSettings, OlmMachine, TrustRequirement,
+    decrypt_room_key_export, encrypt_room_key_export,
+    olm::ExportedRoomKey,
+    vodozemac::{
+        megolm::{GroupSession, InboundGroupSession, SessionConfig},
+        olm::Account,
+    },
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
+
+use crate::{
+    Args,
+    archive::{Archive, private_dir},
+    auth::{Auth, import_keys},
+    export::run_with_auth,
+    matrix::{Event, EventStatus, Membership, RoomInfo},
+};
+
+fn room(id: &str, membership: Membership) -> RoomInfo {
+    RoomInfo {
+        id: id.try_into().unwrap(),
+        name: None,
+        membership,
+    }
+}
+
+fn raw_message(id: &str, timestamp: i64, sender: &str) -> Value {
+    json!({
+        "event_id": id, "origin_server_ts": timestamp, "sender": sender,
+        "type": "m.room.message", "content": {"msgtype": "m.text", "body": id},
+    })
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn json_lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn summary<'a>(manifest: &'a Value, id: &str) -> &'a Value {
+    manifest["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["room"]["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn resumes_transactional_pages_and_retains_previous_publications() {
+    const USER: &str = "@alice:example.test";
+    const SERVER: &str = "https://example.test/";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [
+        room("!dm:example.test", Membership::Joined),
+        room("!group:example.test", Membership::Joined),
+        room("!inaccessible:example.test", Membership::Left),
+        room("!empty:example.test", Membership::Left),
+        room("!invite:example.test", Membership::Invited),
+        room("!knock:example.test", Membership::Knocked),
+    ];
+    let dm = &rooms[0].id;
+    let event = |id, timestamp, sender| {
+        Event::from_raw(dm, raw_message(id, timestamp, sender))
+            .unwrap()
+            .unwrap()
+    };
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    assert!(Archive::open(&root, USER, SERVER).is_err());
+    let run = archive.start(&rooms, false).unwrap();
+    assert!(
+        archive
+            .commit_page(
+                &run,
+                dm,
+                &[event("$second", 200, "@bob:example.test")],
+                Some("a")
+            )
+            .unwrap()
+    );
+    assert!(archive.commit_page(&run, dm, &[], Some("b")).unwrap());
+    assert!(
+        !archive
+            .commit_page(&run, dm, &[event("$discarded", 100, USER)], Some("a"))
+            .unwrap()
+    );
+    assert!(!root.join("manifest.json").exists());
+    drop(archive);
+
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    assert!(archive.start(&[], true).is_err());
+    let resumed = archive.start(&[], false).unwrap();
+    assert_eq!(resumed.id, run.id);
+    let progress = archive
+        .rooms(&run)
+        .unwrap()
+        .into_iter()
+        .find(|entry| &entry.info.id == dm)
+        .unwrap();
+    assert_eq!(progress.cursor.as_deref(), Some("b"));
+    assert!(
+        archive
+            .commit_page(
+                &run,
+                dm,
+                &[
+                    event("$first", 100, USER),
+                    event("$second", 200, "@bob:example.test")
+                ],
+                None
+            )
+            .unwrap()
+    );
+    let group_event = Event::from_raw(&rooms[1].id, raw_message("$group", 100, USER))
+        .unwrap()
+        .unwrap();
+    archive
+        .commit_page(&run, &rooms[1].id, &[group_event], None)
+        .unwrap();
+    archive
+        .room_error(&run, &rooms[2].id, "Matrix HTTP 403 (M_FORBIDDEN)")
+        .unwrap();
+    archive.commit_page(&run, &rooms[3].id, &[], None).unwrap();
+    assert!(archive.publish(&run, None).unwrap().partial());
+    let manifest_path = root.join("manifest.json");
+    let first = read_json(&manifest_path);
+    let dm_summary = summary(&first, dm.as_str());
+    let first_dm_path = root.join(dm_summary["path"].as_str().unwrap());
+    let lines = json_lines(&first_dm_path);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["event_id"], "$first");
+    assert_eq!(lines[1]["sender"], "@bob:example.test");
+    assert_eq!(summary(&first, "!group:example.test")["status"], "complete");
+    assert_eq!(summary(&first, "!empty:example.test")["status"], "empty");
+    assert_eq!(
+        summary(&first, "!inaccessible:example.test")["status"],
+        "inaccessible"
+    );
+    assert_eq!(summary(&first, "!invite:example.test")["status"], "skipped");
+    assert_eq!(summary(&first, "!knock:example.test")["status"], "skipped");
+
+    drop(archive);
+    let db = rusqlite::Connection::open(root.join(".export/staging.sqlite3")).unwrap();
+    db.execute("UPDATE runs SET published = 0", []).unwrap();
+    drop(db);
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let fresh = archive.start(&rooms[..1], false).unwrap();
+    assert_ne!(fresh.id, run.id);
+    let mut redaction = raw_message("$redaction", 300, USER);
+    redaction["type"] = json!("m.room.redaction");
+    redaction["content"] = json!({"redacts": "$first"});
+    let redaction = Event::from_raw(dm, redaction).unwrap().unwrap();
+    archive
+        .commit_page(
+            &fresh,
+            dm,
+            &[
+                redaction,
+                event("$first", 100, USER),
+                event("$new", 400, USER),
+            ],
+            None,
+        )
+        .unwrap();
+    assert_eq!(read_json(&manifest_path)["run_id"], run.id);
+    assert!(!archive.publish(&fresh, None).unwrap().partial());
+    let second = read_json(&manifest_path);
+    let fresh_path = root.join(summary(&second, dm.as_str())["path"].as_str().unwrap());
+    let lines = json_lines(&fresh_path);
+    assert_eq!(lines[0]["status"], "redacted");
+    assert_eq!(lines[0]["raw"]["content"], json!({}));
+    assert_eq!(lines[2]["event_id"], "$new");
+    assert_eq!(json_lines(&first_dm_path)[0]["status"], "readable");
+    drop(archive);
+    assert!(Archive::open(&root, "@other:example.test", SERVER).is_err());
+}
+
+fn encrypted_message() -> (Value, ExportedRoomKey) {
+    let room = room_id!("!encrypted:example.test");
+    let config = SessionConfig::version_1();
+    let mut session = GroupSession::new(config);
+    let incoming = InboundGroupSession::new(&session.session_key(), config);
+    let sender_key = Account::new().curve25519_key().to_base64();
+    let plaintext = json!({
+        "room_id": room, "type": "m.room.message",
+        "content": {"msgtype": "m.text", "body": "old plaintext"},
+    });
+    let message = json!({
+        "event_id": "$encrypted", "origin_server_ts": 50,
+        "sender": "@bob:example.test", "type": "m.room.encrypted",
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2", "session_id": session.session_id(),
+            "sender_key": sender_key, "device_id": "BOB", "ciphertext": session.encrypt(plaintext.to_string()).to_base64(),
+        },
+    });
+    let key = serde_json::from_value(json!({
+        "algorithm": "m.megolm.v1.aes-sha2", "room_id": room, "sender_key": sender_key,
+        "session_id": session.session_id(), "session_key": incoming.export_at_first_known_index().to_base64(),
+    })).unwrap();
+    (message, key)
+}
+
+#[tokio::test]
+async fn exported_key_decrypts_the_same_event_after_import() {
+    use matrix_sdk::ruma::device_id;
+
+    let room = room_id!("!encrypted:example.test").to_owned();
+    let (event, key) = encrypted_message();
+    let placeholder = Event::from_raw(&room, event.clone()).unwrap().unwrap();
+    assert_eq!(placeholder.status, EventStatus::Undecryptable);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [RoomInfo {
+        id: room.clone(),
+        name: None,
+        membership: Membership::Joined,
+    }];
+    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+    let initial = archive.start(&rooms, false).unwrap();
+    archive
+        .commit_page(&initial, &room, &[placeholder], None)
+        .unwrap();
+    let initial_manifest = archive.publish(&initial, None).unwrap();
+    assert!(initial_manifest.partial());
+    assert_eq!(initial_manifest.rooms[0].undecryptable, 1);
+    let machine = OlmMachine::new(user_id!("@alice:example.test"), device_id!("ALICE")).await;
+    let encrypted = Raw::from_json_string(event.to_string()).unwrap();
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    assert!(
+        machine
+            .decrypt_room_event(&encrypted, &room, &settings)
+            .await
+            .is_err()
+    );
+    let serialized = encrypt_room_key_export(&[key], "fixture-passphrase", 10).unwrap();
+    let keys = decrypt_room_key_export(Cursor::new(serialized), "fixture-passphrase").unwrap();
+    machine
+        .store()
+        .import_exported_room_keys(keys, |_, _| {})
+        .await
+        .unwrap();
+    let decrypted = machine
+        .decrypt_room_event(&encrypted, &room, &settings)
+        .await
+        .unwrap();
+    let raw = serde_json::from_str(decrypted.event.json().get()).unwrap();
+    let record = Event::from_raw(&room, raw).unwrap().unwrap();
+    assert_eq!(record.event_id.as_str(), "$encrypted");
+    assert_eq!(record.status, EventStatus::Readable);
+    assert_eq!(record.raw["content"]["body"], "old plaintext");
+    let next = archive.start(&rooms, false).unwrap();
+    archive.commit_page(&next, &room, &[record], None).unwrap();
+    let new_manifest = archive.publish(&next, None).unwrap();
+    assert!(!new_manifest.partial());
+    let published = read_json(&root.join("manifest.json"));
+    let path = root.join(summary(&published, room.as_str())["path"].as_str().unwrap());
+    let contents = fs::read_to_string(path).unwrap();
+    assert!(contents.contains("old plaintext"));
+    assert!(!contents.contains("fixture-passphrase"));
+    assert!(!contents.contains("ciphertext"));
+}
+
+#[tokio::test]
+#[ignore = "requires permission to bind a Unix-domain socket"]
+async fn unix_http_fixture_exports_rooms_and_reuses_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("matrix.sock");
+    let listener = UnixListener::bind(&socket)
+        .expect("local HTTP fixture requires Unix socket bind permission");
+    let (encrypted, room_key) = encrypted_message();
+    let key_path = dir.path().join("keys.txt");
+    fs::write(
+        &key_path,
+        encrypt_room_key_export(&[room_key], "fixture-passphrase", 10).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_fixture(listener, encrypted));
+    let root = dir.path().join("archive");
+    private_dir(&root).unwrap();
+    let mut args = Args {
+        user: "@alice:example.test".try_into().unwrap(),
+        output: root.clone(),
+        homeserver: Some("http://localhost/".parse().unwrap()),
+        include_media: false,
+        non_interactive: true,
+    };
+    let state_dir = dir.path().join("state");
+    let auth = Auth::open_at(&args, state_dir.clone(), false).unwrap();
+    assert!(
+        auth.connect(false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("interactive Matrix login required")
+    );
+    drop(auth);
+    args.non_interactive = false;
+    let mut auth = Auth::open_at(&args, state_dir.clone(), false).unwrap();
+    auth.mock_transport(&socket).unwrap();
+    assert!(run_with_auth(&args, &auth).await.unwrap());
+    let manifest = read_json(&root.join("manifest.json"));
+    assert_eq!(
+        summary(&manifest, "!left:example.test")["status"],
+        "complete"
+    );
+    assert_eq!(summary(&manifest, "!empty:example.test")["status"], "empty");
+    assert_eq!(summary(&manifest, "!group:example.test")["messages"], 1);
+    assert_eq!(
+        summary(&manifest, "!forbidden:example.test")["status"],
+        "inaccessible"
+    );
+    assert_eq!(
+        summary(&manifest, "!invite:example.test")["status"],
+        "skipped"
+    );
+    assert_eq!(
+        summary(&manifest, "!knock:example.test")["status"],
+        "skipped"
+    );
+    assert_eq!(
+        summary(&manifest, "!encrypted:example.test")["undecryptable"],
+        1
+    );
+    let plain = summary(&manifest, "!plain:example.test");
+    let messages = json_lines(&root.join(plain["path"].as_str().unwrap()));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["event_id"], "$first");
+    assert_eq!(
+        messages[1]["raw"]["content"]["m.relates_to"]["rel_type"],
+        "m.thread"
+    );
+    drop(auth);
+
+    args.non_interactive = true;
+    let mut auth = Auth::open_at(&args, state_dir, false).unwrap();
+    auth.mock_transport(&socket).unwrap();
+    let restore = auth.connect(false).await.unwrap();
+    import_keys(&restore, key_path, "fixture-passphrase")
+        .await
+        .unwrap();
+    drop(restore);
+    assert!(run_with_auth(&args, &auth).await.unwrap());
+    let current = read_json(&root.join("manifest.json"));
+    assert_ne!(manifest["run_id"], current["run_id"]);
+    let recovered = summary(&current, "!encrypted:example.test");
+    assert_eq!(recovered["undecryptable"], 0);
+    assert_eq!(
+        json_lines(&root.join(recovered["path"].as_str().unwrap()))[0]["raw"]["content"]["body"],
+        "old plaintext"
+    );
+    server.abort();
+}
+
+async fn serve_fixture(listener: UnixListener, encrypted: Value) {
+    loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let event = encrypted.clone();
+        tokio::spawn(async move {
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let Ok(read) = socket.read(&mut buffer).await else {
+                    return;
+                };
+                if read == 0 || request.len() > 64 * 1024 {
+                    return;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let line = std::str::from_utf8(&request)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            let mut fields = line.split_whitespace();
+            let method = fields.next().unwrap();
+            let path = fields.next().unwrap();
+            let (status, data) = fixture_response(method, path, event);
+            let body = data.to_string();
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
+fn fixture_response(method: &str, path: &str, encrypted: Value) -> (u16, Value) {
+    let endpoint = path.split('?').next().unwrap();
+    let room = json!({"timeline": {"events": [], "limited": false, "prev_batch": "initial"}});
+    let not_found = json!({"errcode": "M_NOT_FOUND", "error": "fixture resource not found"});
+    let body = if endpoint.ends_with("/versions") {
+        json!({"versions": ["v1.1", "v1.3", "v1.11"], "unstable_features": {}})
+    } else if endpoint.ends_with("/login") {
+        if method == "GET" {
+            json!({"flows": [{"type": "m.login.password"}]})
+        } else {
+            json!({"user_id": "@alice:example.test", "device_id": "ALICE", "access_token": "synthetic-fixture-token"})
+        }
+    } else if endpoint.ends_with("/whoami") {
+        json!({"user_id": "@alice:example.test", "device_id": "ALICE"})
+    } else if endpoint.ends_with("/sync") {
+        assert!(path.contains("include_leave"));
+        assert!(path.contains("set_presence=offline"));
+        assert!(!path.contains("since="));
+        json!({"next_batch": "inventory",
+            "rooms": {
+                "join": {"!plain:example.test": room, "!encrypted:example.test": room, "!group:example.test": room},
+                "leave": {"!left:example.test": room, "!forbidden:example.test": room, "!empty:example.test": room},
+                "invite": {"!invite:example.test": {"invite_state": {"events": []}}},
+                "knock": {"!knock:example.test": {"knock_state": {"events": []}}}
+            }
+        })
+    } else if endpoint.ends_with("/messages") {
+        if endpoint.contains("forbidden") {
+            return (
+                403,
+                json!({"errcode": "M_FORBIDDEN", "error": "unauthorized room"}),
+            );
+        }
+        if endpoint.contains("encrypted") {
+            json!({"start":"current", "chunk": [encrypted]})
+        } else if endpoint.contains("plain") && !path.contains("from=") {
+            let mut reply = raw_message("$reply", 20, "@bob:example.test");
+            reply["content"]["m.relates_to"] =
+                json!({"rel_type": "m.thread", "event_id": "$first"});
+            json!({"start":"current", "end":"page2", "chunk": [reply]})
+        } else if endpoint.contains("plain") && path.contains("from=page2") {
+            json!({"start":"page2", "end":"page3", "chunk": []})
+        } else if endpoint.contains("plain") {
+            json!({"start":"page3", "chunk": [raw_message("$first", 10, "@alice:example.test")]})
+        } else if endpoint.contains("left") || endpoint.contains("group") {
+            json!({"start":"current", "chunk": [raw_message("$other-room", 10, "@bob:example.test")]})
+        } else {
+            json!({"start":"current", "chunk": []})
+        }
+    } else if endpoint.ends_with("/keys/upload") {
+        json!({"one_time_key_counts": {"signed_curve25519": 50}})
+    } else if endpoint.ends_with("/keys/query") {
+        json!({"device_keys": {}, "failures": {}})
+    } else {
+        return (404, not_found);
+    };
+    (200, body)
+}
+
+fn sdk_error(status: u16, kind: ErrorKind) -> matrix_sdk::Error {
+    use matrix_sdk::{
+        HttpError, RumaApiError,
+        ruma::api::{
+            client::error::{Error, ErrorBody, StandardErrorBody},
+            error::FromHttpResponseError,
+        },
+    };
+    let error = Error::new(
+        status.try_into().unwrap(),
+        ErrorBody::Standard(StandardErrorBody::new(kind, "private server detail".into())),
+    );
+    HttpError::Api(Box::new(FromHttpResponseError::Server(
+        RumaApiError::ClientApi(error),
+    )))
+    .into()
+}
+
+#[tokio::test]
+async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
+    use matrix_sdk::{deserialized_responses::TimelineEvent, room::Messages};
+    use std::{collections::VecDeque, future::ready};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [room("!room:example.test", Membership::Joined)];
+    let id = &rooms[0].id;
+    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+    let run = archive.start(&rooms, false).unwrap();
+    let stale = Event::from_raw(id, raw_message("$stale", 200, "@bob:example.test"))
+        .unwrap()
+        .unwrap();
+    archive
+        .commit_page(&run, id, &[stale], Some("old-cursor"))
+        .unwrap();
+    let mut progress = archive.rooms(&run).unwrap().remove(0);
+    let event = TimelineEvent::from_plaintext(
+        Raw::from_json_string(raw_message("$fresh", 100, "@alice:example.test").to_string())
+            .unwrap(),
+    );
+    let mut responses = VecDeque::from([
+        (
+            Some("old-cursor"),
+            Err(sdk_error(400, ErrorKind::InvalidParam)),
+        ),
+        (
+            None,
+            Ok(Messages {
+                end: Some("first-page".into()),
+                ..Default::default()
+            }),
+        ),
+        (
+            Some("first-page"),
+            Ok(Messages {
+                chunk: vec![event],
+                ..Default::default()
+            }),
+        ),
+    ]);
+    crate::export::scan_room(&mut archive, &run, &mut progress, None, |cursor| {
+        let (expected, response) = responses.pop_front().unwrap();
+        assert_eq!(cursor.as_deref(), expected);
+        ready(response)
+    })
+    .await
+    .unwrap();
+    assert!(responses.is_empty());
+    let manifest = archive.publish(&run, None).unwrap();
+    let published = read_json(&root.join("manifest.json"));
+    assert!(!manifest.partial());
+    assert_eq!(
+        json_lines(&root.join(summary(&published, id.as_str())["path"].as_str().unwrap()))[0]["event_id"],
+        "$fresh"
+    );
+    assert!(archive.rooms(&run).unwrap()[0].restarted);
+
+    use matrix_sdk::ruma::api::client::error::RetryAfter;
+    let mut attempts = 0;
+    let error = crate::matrix::retry(|| {
+        attempts += 1;
+        ready(Err::<(), _>(sdk_error(
+            429,
+            ErrorKind::LimitExceeded {
+                retry_after: Some(RetryAfter::Delay(std::time::Duration::ZERO)),
+            },
+        )))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(attempts, 4);
+    assert_eq!(
+        crate::matrix::safe_error(&error),
+        "Matrix HTTP 429 (M_LIMIT_EXCEEDED)"
+    );
+}
+
+#[tokio::test]
+async fn archives_requested_media_and_reports_failures() {
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [room("!media:example.test", Membership::Joined)];
+    let id = &rooms[0].id;
+    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+    let run = archive.start(&rooms, true).unwrap();
+
+    let bytes = b"attachment contents";
+    let mut clear = Cursor::new(bytes);
+    let mut encryptor = AttachmentEncryptor::new(&mut clear);
+    let mut ciphertext = Vec::new();
+    encryptor.read_to_end(&mut ciphertext).unwrap();
+    let descriptor = encryptor.finish();
+    let mut file = serde_json::to_value(&descriptor).unwrap();
+    file["url"] = json!("mxc://example.test/encrypted");
+    let media = |event_id, content| {
+        let mut value = raw_message(event_id, 100, "@bob:example.test");
+        value["content"] = content;
+        Event::from_raw(id, value).unwrap().unwrap()
+    };
+    let staged = [
+        media(
+            "$plain",
+            json!({"msgtype":"m.file", "url":"mxc://example.test/plain", "body":"../escape"}),
+        ),
+        media(
+            "$encrypted",
+            json!({"msgtype":"m.file", "file":file, "body":"encrypted.txt"}),
+        ),
+        media(
+            "$large",
+            json!({"msgtype":"m.file", "url":"mxc://example.test/large", "info":{"size":100000000}}),
+        ),
+        media(
+            "$missing",
+            json!({"msgtype":"m.file", "url":"mxc://example.test/missing", "body":"missing.txt"}),
+        ),
+    ];
+    archive.commit_page(&run, id, &staged, None).unwrap();
+
+    let plain = crate::export::fetch_attachment(&staged[0], &archive, &run, |request| async move {
+        assert!(matches!(request.source, MediaSource::Plain(_)));
+        Ok(bytes.to_vec())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(plain.display_name.as_deref(), Some("../escape"));
+    assert_eq!(
+        fs::read(root.join(plain.path.as_ref().unwrap())).unwrap(),
+        bytes
+    );
+    archive.save_attachment(&run, &plain).unwrap();
+
+    let encrypted =
+        crate::export::fetch_attachment(&staged[1], &archive, &run, |request| async move {
+            assert!(matches!(request.source, MediaSource::Encrypted(_)));
+            let mut read = Cursor::new(ciphertext);
+            let mut decryptor = AttachmentDecryptor::new(&mut read, descriptor).unwrap();
+            let mut clear = Vec::new();
+            decryptor.read_to_end(&mut clear).unwrap();
+            Ok(clear)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(encrypted.path, plain.path);
+    archive.save_attachment(&run, &encrypted).unwrap();
+
+    let large = crate::export::fetch_attachment(&staged[2], &archive, &run, |_| async {
+        panic!("oversized declared attachment should not be requested")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(large.error.as_deref().unwrap().contains("32 MiB"));
+    archive.save_attachment(&run, &large).unwrap();
+
+    let missing = crate::export::fetch_attachment(&staged[3], &archive, &run, |_| async {
+        Err(sdk_error(404, ErrorKind::NotFound))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        missing.error.as_deref(),
+        Some("Matrix HTTP 404 (M_NOT_FOUND)")
+    );
+    archive.save_attachment(&run, &missing).unwrap();
+    assert!(archive.media_candidates(&run, None).unwrap().is_empty());
+
+    let manifest = archive.publish(&run, None).unwrap();
+    assert!(manifest.partial());
+    assert_eq!(manifest.rooms[0].media_failures, 2);
+    assert_eq!(
+        json_lines(&root.join(manifest.media_index.unwrap())).len(),
+        4
+    );
+}
+
+#[test]
+fn detects_missing_thread_replies_and_deduplicates_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [room("!thread:example.test", Membership::Joined)];
+    let id = &rooms[0].id;
+    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+    let run = archive.start(&rooms, false).unwrap();
+    let mut parent = raw_message("$root", 10, "@alice:example.test");
+    parent["unsigned"] = json!({"m.relations":{"m.thread":{"count":2}}});
+    let reply = |event_id, timestamp| {
+        let mut raw = raw_message(event_id, timestamp, "@bob:example.test");
+        raw["content"]["m.relates_to"] = json!({"rel_type":"m.thread", "event_id":"$root"});
+        Event::from_raw(id, raw).unwrap().unwrap()
+    };
+    let event = Event::from_raw(id, parent).unwrap().unwrap();
+    archive
+        .commit_page(&run, id, &[event, reply("$one", 20)], None)
+        .unwrap();
+    assert_eq!(
+        archive.missing_threads(&run, id).unwrap()[0].as_str(),
+        "$root"
+    );
+    archive
+        .commit_thread(&run, id, &[reply("$one", 20), reply("$two", 30)])
+        .unwrap();
+    assert!(archive.missing_threads(&run, id).unwrap().is_empty());
+    assert_eq!(archive.publish(&run, None).unwrap().rooms[0].messages, 3);
+}
+
+#[tokio::test]
+async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
+    use std::future::ready;
+
+    use matrix_sdk::room::Messages;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [
+        room("!blocked:example.test", Membership::Left),
+        room("!empty:example.test", Membership::Left),
+    ];
+    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+    let run = archive.start(&rooms, false).unwrap();
+    let mut progress = archive.rooms(&run).unwrap().into_iter();
+    let mut blocked = progress.next().unwrap();
+    let mut empty = progress.next().unwrap();
+    crate::export::scan_room(&mut archive, &run, &mut blocked, None, |_| {
+        let forbidden =
+            serde_json::from_value(json!({"errcode":"M_FORBIDDEN", "error":"fixture"})).unwrap();
+        ready(Err(sdk_error(403, forbidden)))
+    })
+    .await
+    .unwrap();
+    crate::export::scan_room(&mut archive, &run, &mut empty, None, |_| {
+        ready(Ok(Messages::default()))
+    })
+    .await
+    .unwrap();
+    let manifest = archive.publish(&run, None).unwrap();
+    assert!(manifest.partial());
+    assert_eq!(manifest.rooms[0].status, "inaccessible");
+    assert_eq!(
+        manifest.rooms[0].error.as_deref(),
+        Some("Matrix HTTP 403 (M_FORBIDDEN)")
+    );
+    assert_eq!(manifest.rooms[1].status, "empty");
+}

@@ -1,0 +1,44 @@
+# matrix-export
+
+Export the accessible history of a Matrix account to local files. One command discovers joined rooms and discoverable rooms you've left, including DMs and group rooms. Each room file includes messages from all senders, including retained edits and thread replies.
+
+## Install and run
+
+Build on Linux with Rust 1.92, a C toolchain, and SQLite development libraries.
+
+```sh
+cargo install --path . --locked
+matrix-export --user '@you:your-homeserver' --output ./matrix-archive
+```
+
+The first run prompts for the login supported by your homeserver. For browser sign-in, complete the sign-in in your browser and return to the terminal. Use `--homeserver https://matrix.example.org` if discovery cannot find the server. The command creates the output directory with private permissions. An existing output directory must be private.
+
+When prompted about encryption keys, press Enter to use saved keys, choose `b` to unlock an existing Matrix key backup, or choose `i` to import a passphrase-protected room-key export from Element or another device. The CLI can only decrypt messages for which it has the room key. Use `--non-interactive` once a session is saved to run without login or recovery prompts.
+
+Use `--include-media` to download attachments through Matrix. Downloads run one at a time with a two-minute budget per attachment. The CLI skips attachments whose declared size exceeds 32 MiB and rejects oversized responses before saving them. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
+
+Rerun the same command and media option after Ctrl+C to resume. A new invocation after publication scans accessible history again and keeps the earlier published run.
+
+## Read the archive
+
+Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. With media enabled, the manifest links to a media index that maps room and event IDs to local files or download errors.
+
+History depends on what your account can access and what the homeserver retains. Pending invites and knocks are reported as skipped. The session and crypto store are outside the archive under the user's application state directory. The exporter uses the system keyring when `secret-tool` is available and falls back to a private session file.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | All attempted rooms and requested downloads completed. |
+| 1 | Fatal error or invalid arguments. |
+| 2 | The archive was published with inaccessible rooms, missing keys, or other incomplete results. |
+| 130 | Interrupted. Run the same command to resume. |
+
+## Verify locally
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked unix_http_fixture_exports_rooms_and_reuses_session -- --ignored
+```
+
+The final command runs the local Matrix HTTP fixture on a Unix-domain socket. Live account acceptance additionally requires the exporting account's sign-in and access to the homeserver.
