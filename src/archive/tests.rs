@@ -531,3 +531,164 @@ fn legacy_destination_and_pruning_can_be_retried_after_interruption() {
     let db = Connection::open(staging).unwrap();
     assert_eq!(count(&db, "events"), 3);
 }
+
+fn attachment_event(room: &RoomInfo, id: &str, source: serde_json::Value) -> Event {
+    let mut raw = message(room, id, 1).raw;
+    raw["content"] = source;
+    raw["content"]["msgtype"] = json!("m.file");
+    raw["content"]["body"] = json!(id);
+    Event::from_raw(&room.id, raw).unwrap().unwrap()
+}
+
+fn cache_attachment(archive: &Archive, run: &Run, event: &Event) -> String {
+    let mut attachment = Attachment::from_event(event).unwrap();
+    let path = archive
+        .write_attachment(run, event.event_id.as_bytes())
+        .unwrap();
+    attachment.path = Some(path.clone());
+    archive.save_attachment(run, &attachment).unwrap();
+    path
+}
+
+#[test]
+fn text_only_full_rescan_keeps_cached_attachment_without_republishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let rooms = [info("!media:example.test")];
+    let room = &rooms[0];
+    let event = attachment_event(room, "$file", json!({"url": "mxc://example.test/file"}));
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let original = archive.start(&rooms, true, false, None).unwrap();
+    archive
+        .commit_page(&original, &room.id, std::slice::from_ref(&event), None)
+        .unwrap();
+    let path = cache_attachment(&archive, &original, &event);
+    let first = finish(&mut archive, &original);
+    let media_index = first.media_index.unwrap();
+
+    let text = archive.start(&rooms, false, false, None).unwrap();
+    archive.commit_page(&text, &room.id, &[], None).unwrap();
+    let before = finish(&mut archive, &text);
+    let revision = search::Reader::open(&root, None).unwrap().revision;
+    let manifest = fs::read(root.join("manifest.json")).unwrap();
+
+    let full = archive.start(&rooms, false, true, None).unwrap();
+    archive
+        .commit_page(&full, &room.id, std::slice::from_ref(&event), None)
+        .unwrap();
+    let after = finish(&mut archive, &full);
+    assert!(before.same_source(&after));
+    assert_eq!(
+        revision,
+        search::Reader::open(&root, None).unwrap().revision
+    );
+    assert_eq!(manifest, fs::read(root.join("manifest.json")).unwrap());
+
+    drop(archive);
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let media = archive.start(&rooms, true, false, None).unwrap();
+    archive.commit_page(&media, &room.id, &[], None).unwrap();
+    assert!(archive.media_candidates(&media, None).unwrap().is_empty());
+    let after_media = finish(&mut archive, &media);
+    assert_eq!(
+        after_media.media_index.as_deref(),
+        Some(media_index.as_path())
+    );
+    assert_eq!(
+        fs::read(root.join(&path)).unwrap(),
+        event.event_id.as_bytes()
+    );
+
+    let full = archive.start(&rooms, true, true, None).unwrap();
+    archive
+        .commit_page(&full, &room.id, &[event], None)
+        .unwrap();
+    archive.retain_rescanned_media(&full).unwrap();
+    assert!(archive.media_candidates(&full, None).unwrap().is_empty());
+    assert!(after_media.same_source(&finish(&mut archive, &full)));
+}
+
+#[test]
+fn text_only_full_rescan_drops_unusable_cached_attachments() {
+    fn encrypted(iv: &str) -> serde_json::Value {
+        json!({"file": {
+            "url": "mxc://example.test/encrypted",
+            "key": {"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR", "k": "AA", "ext": true},
+            "iv": iv, "hashes": {"sha256": "AA"}, "v": "v2"
+        }})
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let rooms = [info("!media:example.test")];
+    let room = &rooms[0];
+    let plain = |id, file: &str| {
+        attachment_event(
+            room,
+            id,
+            json!({"url": format!("mxc://example.test/{file}")}),
+        )
+    };
+    let missing = plain("$missing", "missing");
+    let redacted = plain("$redacted", "redacted");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let original = archive.start(&rooms, true, false, None).unwrap();
+    let old = [
+        plain("$changed", "old"),
+        attachment_event(room, "$encrypted", encrypted("AA")),
+        plain("$missing", "missing"),
+        plain("$redacted", "redacted"),
+        plain("$removed", "removed"),
+    ];
+    archive
+        .commit_page(&original, &room.id, &old, None)
+        .unwrap();
+    for event in &old {
+        cache_attachment(&archive, &original, event);
+    }
+    finish(&mut archive, &original);
+    let text = archive.start(&rooms, false, false, None).unwrap();
+    archive.commit_page(&text, &room.id, &[], None).unwrap();
+    finish(&mut archive, &text);
+    fs::remove_file(
+        root.join("objects/media")
+            .join(hash(missing.event_id.as_bytes())),
+    )
+    .unwrap();
+
+    let redaction = Event::from_raw(
+        &room.id,
+        json!({
+            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 2,
+            "type": "m.room.redaction", "content": {"redacts": "$redacted"}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let full = archive.start(&rooms, false, true, None).unwrap();
+    archive
+        .commit_page(
+            &full,
+            &room.id,
+            &[
+                plain("$changed", "new"),
+                attachment_event(room, "$encrypted", encrypted("AQ")),
+                missing,
+                redacted,
+                redaction,
+            ],
+            None,
+        )
+        .unwrap();
+    finish(&mut archive, &full);
+    assert_eq!(count(&archive.db, "media"), 0);
+
+    let media = archive.start(&rooms, true, false, None).unwrap();
+    let candidates = archive
+        .media_candidates(&media, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| Attachment::from_event(&event).map(|record| record.event_id))
+        .collect::<Vec<_>>();
+    assert_eq!(candidates, ["$changed", "$encrypted", "$missing"]);
+}

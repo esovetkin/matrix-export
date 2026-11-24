@@ -1,3 +1,5 @@
+use matrix_sdk::ruma::events::room::MediaSource;
+
 use super::*;
 
 pub(super) const CURRENT: &str = "current";
@@ -152,7 +154,7 @@ fn retained_snapshot(
         manifest.run_id.to_string() == revision && manifest.homeserver == homeserver,
         "retained snapshot belongs to a different archive or revision"
     );
-    live.manifest(root, &manifest)
+    live.manifest(root, &manifest, false)
 }
 
 pub(super) fn live_files(
@@ -162,7 +164,7 @@ pub(super) fn live_files(
 ) -> Result<maintenance::LiveFiles> {
     let state = checkpoint(db)?;
     let mut live = maintenance::LiveFiles::default();
-    live.manifest(root, active)?;
+    live.manifest(root, active, true)?;
     if let Some(previous) = state.previous {
         if state.legacy_previous {
             live.legacy_directory(root, &previous)?;
@@ -182,7 +184,7 @@ pub(super) fn live_files(
             target.account == active.account && target.homeserver == active.homeserver,
             "prepared snapshot belongs to a different archive"
         );
-        live.manifest(root, &target)?;
+        live.manifest(root, &target, true)?;
         if let Some(base) = prepared.base {
             retained_snapshot(&mut live, root, &base, &active.account, &active.homeserver)?;
         }
@@ -243,6 +245,11 @@ pub(super) fn media_may_change(db: &Connection, run: &Run, previous: &Manifest) 
                   OR EXISTS(SELECT 1 FROM redactions t WHERE t.run_id = ?1 AND t.room_id = m.room_id AND t.target = m.event_id)
                   OR EXISTS(SELECT 1 FROM events p WHERE p.run_id = ?1 AND p.room_id = m.room_id AND p.event_id = m.event_id)))",
         [&run.id], |row| row.get(0))?)
+}
+
+fn media_source(event: &Event) -> Option<serde_json::Value> {
+    let source: MediaSource = serde_json::from_value(event.raw["content"].clone()).ok()?;
+    serde_json::to_value(source).ok()
 }
 
 struct HashWriter<W> {
@@ -325,6 +332,63 @@ pub(super) fn object(
 }
 
 impl Archive {
+    pub(crate) fn retain_rescanned_media(&mut self, run: &Run) -> Result<()> {
+        if !self.managed || !run.full_scan || self.published_run_id.is_none() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        let mut retained = Vec::new();
+        {
+            let mut select = tx.prepare(
+                "SELECT m.record, old.record, e.record
+                 FROM media m JOIN events old USING (run_id, room_id, event_id)
+                 JOIN effective_events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
+                 WHERE m.run_id = 'current' AND old.rank = 1 AND e.rank = 1
+                   AND json_type(m.record, '$.path') = 'text'
+                   AND json_extract(m.record, '$.error') IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM inherited_rooms i WHERE i.run_id = e.run_id AND i.room_id = e.room_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media p WHERE p.run_id = e.run_id AND p.room_id = e.room_id AND p.event_id = e.event_id
+                   )",
+            )?;
+            let mut rows = select.query([&run.id])?;
+            while let Some(row) = rows.next()? {
+                let saved: Attachment = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+                let old: Event = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                let event: Event = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+                let Some(mut attachment) = Attachment::from_event(&event) else {
+                    continue;
+                };
+                let Some(source) = media_source(&event) else {
+                    continue;
+                };
+                let Some(path) = saved.path else { continue };
+                if saved.source == attachment.source
+                    && media_source(&old).as_ref() == Some(&source)
+                    && maintenance::attachment_exists(&self.root, Path::new(&path))?
+                {
+                    attachment.path = Some(path);
+                    retained.push(attachment);
+                }
+            }
+        }
+        for attachment in retained {
+            tx.execute(
+                "INSERT INTO media VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    run.id,
+                    attachment.room_id.as_str(),
+                    attachment.event_id,
+                    serde_json::to_string(&attachment)?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(super) fn finish_prepared(&mut self, active: Option<&str>) -> Result<()> {
         let state = checkpoint(&self.db)?;
         if let Some(prepared) = Prepared::load(&self.db)? {
@@ -338,7 +402,7 @@ impl Archive {
                 "prepared publication belongs to a different archive"
             );
             let mut live = maintenance::LiveFiles::default();
-            live.manifest(&self.root, &manifest)?;
+            live.manifest(&self.root, &manifest, true)?;
             if let Some(base) = &prepared.base {
                 retained_snapshot(&mut live, &self.root, base, &self.account, &self.homeserver)?;
             }

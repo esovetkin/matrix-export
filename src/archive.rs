@@ -159,6 +159,38 @@ pub struct Attachment {
     pub error: Option<String>,
 }
 
+impl Attachment {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        let content = &event.raw["content"];
+        if event.event_type != "m.sticker"
+            && (event.event_type != "m.room.message"
+                || !matches!(
+                    content["msgtype"].as_str(),
+                    Some("m.image" | "m.video" | "m.audio" | "m.file")
+                ))
+        {
+            return None;
+        }
+        let source = content
+            .pointer("/file/url")
+            .or_else(|| content.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        Some(Self {
+            room_id: event.room_id.clone(),
+            event_id: event.event_id.to_string(),
+            source: source.into(),
+            display_name: content
+                .get("filename")
+                .or_else(|| content.get("body"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            path: None,
+            error: None,
+        })
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Manifest {
     format_version: u32,
@@ -967,6 +999,9 @@ impl Archive {
     }
 
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
+        if !run.include_media {
+            self.retain_rescanned_media(run)?;
+        }
         let previous: Option<Manifest> = if self.managed && self.published_run_id.is_some() {
             Some(serde_json::from_reader(File::open(
                 self.root.join("manifest.json"),

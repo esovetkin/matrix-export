@@ -120,6 +120,20 @@ pub(super) fn regular_path(root: &Path, relative: &Path) -> Result<fs::Metadata>
     unreachable!()
 }
 
+pub(super) fn attachment_exists(root: &Path, relative: &Path) -> Result<bool> {
+    match regular_path(root, relative) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LiveFiles {
     paths: BTreeSet<PathBuf>,
@@ -132,25 +146,44 @@ impl LiveFiles {
         Ok(())
     }
 
-    fn media_index(&mut self, root: &Path, relative: &Path) -> Result<()> {
+    fn media_index(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+        require_attachments: bool,
+    ) -> Result<()> {
         self.add(root, relative)?;
         for line in BufReader::new(File::open(root.join(relative))?).lines() {
             let record: Attachment = serde_json::from_str(&line?)?;
             if let Some(path) = record.path {
-                self.add(root, Path::new(&path))?;
+                let path = PathBuf::from(path);
+                let exists = attachment_exists(root, &path)?;
+                ensure!(
+                    exists || !require_attachments,
+                    "missing attachment {}",
+                    path.display()
+                );
+                if exists {
+                    self.paths.insert(path);
+                }
             }
         }
         Ok(())
     }
 
-    pub(super) fn manifest(&mut self, root: &Path, manifest: &PublishedArchive) -> Result<()> {
+    pub(super) fn manifest(
+        &mut self,
+        root: &Path,
+        manifest: &PublishedArchive,
+        require_attachments: bool,
+    ) -> Result<()> {
         for room in &manifest.rooms {
             if let Some(path) = &room.path {
                 self.add(root, path)?;
             }
         }
         if let Some(path) = &manifest.media_index {
-            self.media_index(root, path)?;
+            self.media_index(root, path, require_attachments)?;
         }
         Ok(())
     }
@@ -163,7 +196,7 @@ impl LiveFiles {
         discover(root, &dir, &mut files, &mut dirs)?;
         for (path, _) in files {
             if path.ends_with("media.jsonl") {
-                self.media_index(root, &path)?;
+                self.media_index(root, &path, true)?;
             } else {
                 self.add(root, &path)?;
             }
@@ -319,7 +352,7 @@ impl LegacyRetention {
             }
         }
         let mut live = LiveFiles::default();
-        live.manifest(root, snapshot)?;
+        live.manifest(root, snapshot, true)?;
         for id in &keep {
             if id != &active {
                 live.legacy_directory(root, id)?;

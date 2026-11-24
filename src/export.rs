@@ -250,7 +250,7 @@ async fn export(
     }
     archive.retain_failed_full_room_history(&run)?;
     if run.include_media {
-        download_media(&archive, &run, client).await?;
+        download_media(&mut archive, &run, client).await?;
     }
     let manifest = archive.publish(&run, recovery_error)?;
     let current = archive
@@ -487,7 +487,8 @@ async fn complete_threads(
     Ok(())
 }
 
-async fn download_media(archive: &Archive, run: &Run, client: &Client) -> Result<()> {
+async fn download_media(archive: &mut Archive, run: &Run, client: &Client) -> Result<()> {
+    archive.retain_rescanned_media(run)?;
     let mut after = None;
     loop {
         let events = archive.media_candidates(
@@ -524,7 +525,7 @@ where
     F: FnOnce(MediaRequestParameters) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, SdkError>>,
 {
-    let Some(mut attachment) = attachment(event) else {
+    let Some(mut attachment) = Attachment::from_event(event) else {
         return Ok(None);
     };
     let content = &event.raw["content"];
@@ -553,34 +554,4 @@ where
         attachment.error = Some("invalid Matrix media descriptor".into());
     }
     Ok(Some(attachment))
-}
-
-fn attachment(event: &Event) -> Option<Attachment> {
-    let content = &event.raw["content"];
-    if event.event_type != "m.sticker"
-        && (event.event_type != "m.room.message"
-            || !matches!(
-                content["msgtype"].as_str(),
-                Some("m.image" | "m.video" | "m.audio" | "m.file")
-            ))
-    {
-        return None;
-    }
-    let source = content
-        .pointer("/file/url")
-        .or_else(|| content.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    Some(Attachment {
-        room_id: event.room_id.clone(),
-        event_id: event.event_id.to_string(),
-        source: source.into(),
-        display_name: content
-            .get("filename")
-            .or_else(|| content.get("body"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        path: None,
-        error: None,
-    })
 }
