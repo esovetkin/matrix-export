@@ -67,6 +67,8 @@ Threaded view orders groups by their latest message, displays each root above it
 
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 
+Unread messages appear in bold. Preview a message or press **r** to mark it as read. With a region selected, **r** marks the selected rows. Use **C-x h** then **r** to mark all loaded results, including folded replies. The local read state persists across sessions in `matrix-export-read.jsonl` under `user-emacs-directory`. Set `matrix-export-read-state-file` to use another path.
+
 Press **s** to search, **Enter** to open the preview, and **g** to sync in the background and reload the current search. Sync failures and incomplete results show a short message in the minibuffer. Press **C-c l** to open the latest sync log and **q** to return. The current row is highlighted. **Up** and **Down** update the open preview while focus stays in the list. Use **C-x o** to focus the preview. **q** closes the preview from either pane. With the preview closed, **q** returns filtered results to All Messages and leaves All Messages open.
 
 ## Search queries
