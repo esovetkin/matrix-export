@@ -1,0 +1,315 @@
+use std::{ffi::c_void, os::unix::ffi::OsStrExt, path::Path, ptr::NonNull, slice};
+
+use anyhow::{Result, bail};
+
+#[derive(Debug)]
+pub struct Modified;
+
+impl std::fmt::Display for Modified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Xapian reader revision changed")
+    }
+}
+
+impl std::error::Error for Modified {}
+
+#[repr(C)]
+struct Input<'a> {
+    data: *const u8,
+    len: usize,
+    lifetime: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> From<&'a [u8]> for Input<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self {
+            data: bytes.as_ptr(),
+            len: bytes.len(),
+            lifetime: std::marker::PhantomData,
+        }
+    }
+}
+
+type Output = extern "C" fn(*mut c_void, *const u8, usize);
+
+unsafe extern "C" {
+    fn mx_open(
+        path: Input<'_>,
+        mode: i32,
+        out: *mut *mut c_void,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+    fn mx_close(db: *mut c_void, writable: bool);
+    fn mx_transaction(db: *mut c_void, action: i32, error: Output, context: *mut c_void) -> i32;
+    fn mx_set_metadata(
+        db: *mut c_void,
+        key: Input<'_>,
+        value: Input<'_>,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+    fn mx_read(
+        db: *mut c_void,
+        writable: bool,
+        key: Input<'_>,
+        revision: *mut u64,
+        count: *mut u64,
+        output: Output,
+        result: *mut c_void,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+    fn mx_mutate(
+        db: *mut c_void,
+        terms: *const Input<'_>,
+        count: usize,
+        sort: Input<'_>,
+        body: Input<'_>,
+        data: Input<'_>,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+    fn mx_query(
+        db: *mut c_void,
+        text: Input<'_>,
+        terms: *const Input<'_>,
+        term_count: usize,
+        lower: Input<'_>,
+        upper: Input<'_>,
+        order: i32,
+        offset: u32,
+        limit: u32,
+        output: Output,
+        result: *mut c_void,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+}
+
+fn output_bytes(data: *const u8, len: usize) -> Vec<u8> {
+    assert!(len == 0 || (!data.is_null() && len <= isize::MAX as usize));
+    if len == 0 {
+        Vec::new()
+    } else {
+        unsafe { slice::from_raw_parts(data, len) }.to_vec()
+    }
+}
+
+extern "C" fn receive(context: *mut c_void, data: *const u8, len: usize) {
+    *unsafe { &mut *context.cast::<Vec<u8>>() } = output_bytes(data, len);
+}
+
+extern "C" fn receive_row(context: *mut c_void, data: *const u8, len: usize) {
+    unsafe { &mut *context.cast::<Vec<Vec<u8>>>() }.push(output_bytes(data, len));
+}
+
+fn native(operation: impl FnOnce(Output, *mut c_void) -> i32) -> Result<()> {
+    let mut error = Vec::new();
+    match operation(receive, (&raw mut error).cast()) {
+        0 => Ok(()),
+        2 => Err(Modified.into()),
+        _ => bail!(
+            "Xapian operation failed ({})",
+            String::from_utf8_lossy(&error)
+        ),
+    }
+}
+
+struct Handle {
+    ptr: NonNull<c_void>,
+    writable: bool,
+}
+
+impl Handle {
+    fn open(path: &Path, mode: i32) -> Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        native(|error, context| unsafe {
+            mx_open(
+                path.as_os_str().as_bytes().into(),
+                mode,
+                &mut ptr,
+                error,
+                context,
+            )
+        })?;
+        Ok(Self {
+            ptr: NonNull::new(ptr).ok_or_else(|| anyhow::anyhow!("missing Xapian handle"))?,
+            writable: mode != 0,
+        })
+    }
+
+    fn state(&self, key: &str) -> Result<State> {
+        let (mut revision, mut count, mut value) = (0, 0, Vec::new());
+        native(|error, context| unsafe {
+            mx_read(
+                self.ptr.as_ptr(),
+                self.writable,
+                key.as_bytes().into(),
+                &mut revision,
+                &mut count,
+                receive,
+                (&raw mut value).cast(),
+                error,
+                context,
+            )
+        })?;
+        Ok(State {
+            revision,
+            count,
+            value,
+        })
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { mx_close(self.ptr.as_ptr(), self.writable) };
+    }
+}
+
+pub struct State {
+    pub revision: u64,
+    pub count: u64,
+    pub value: Vec<u8>,
+}
+
+pub struct Reader(Handle);
+pub struct Writer(Handle);
+
+#[derive(Default)]
+pub enum Order {
+    #[default]
+    Oldest = 0,
+    Newest = 1,
+    Relevance = 2,
+}
+
+#[derive(Default)]
+pub struct Query<'a> {
+    pub text: &'a str,
+    pub terms: &'a [&'a str],
+    pub lower: &'a [u8],
+    pub upper: &'a [u8],
+    pub order: Order,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self(Handle::open(path, 0)?))
+    }
+
+    pub fn state(&self, key: &str) -> Result<State> {
+        self.0.state(key)
+    }
+
+    pub fn query(&self, query: Query<'_>) -> Result<Vec<Vec<u8>>> {
+        let terms: Vec<_> = query
+            .terms
+            .iter()
+            .map(|term| term.as_bytes().into())
+            .collect();
+        let mut rows = Vec::new();
+        native(|error, context| unsafe {
+            mx_query(
+                self.0.ptr.as_ptr(),
+                query.text.as_bytes().into(),
+                terms.as_ptr(),
+                terms.len(),
+                query.lower.into(),
+                query.upper.into(),
+                query.order as i32,
+                query.offset,
+                query.limit,
+                receive_row,
+                (&raw mut rows).cast(),
+                error,
+                context,
+            )
+        })?;
+        Ok(rows)
+    }
+}
+
+impl Writer {
+    pub fn open(path: &Path, create: bool) -> Result<Self> {
+        Ok(Self(Handle::open(path, if create { 2 } else { 1 })?))
+    }
+
+    pub fn state(&self, key: &str) -> Result<State> {
+        self.0.state(key)
+    }
+
+    fn action(&self, action: i32) -> Result<()> {
+        native(|error, context| unsafe {
+            mx_transaction(self.0.ptr.as_ptr(), action, error, context)
+        })
+    }
+
+    pub fn begin(&mut self) -> Result<Transaction<'_>> {
+        self.action(0)?;
+        Ok(Transaction {
+            writer: self,
+            active: true,
+        })
+    }
+}
+
+pub struct Transaction<'a> {
+    writer: &'a mut Writer,
+    active: bool,
+}
+
+impl Transaction<'_> {
+    pub fn metadata(&self, key: &str, value: &[u8]) -> Result<()> {
+        native(|error, context| unsafe {
+            mx_set_metadata(
+                self.writer.0.ptr.as_ptr(),
+                key.as_bytes().into(),
+                value.into(),
+                error,
+                context,
+            )
+        })
+    }
+
+    pub fn replace(&self, terms: &[&str], sort: &[u8], body: &str, data: &[u8]) -> Result<()> {
+        assert!(terms.len() >= 2);
+        self.mutate(terms, sort, body, data)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<()> {
+        self.mutate(&[key], &[], "", &[])
+    }
+
+    fn mutate(&self, terms: &[&str], sort: &[u8], body: &str, data: &[u8]) -> Result<()> {
+        let terms: Vec<_> = terms.iter().map(|term| term.as_bytes().into()).collect();
+        native(|error, context| unsafe {
+            mx_mutate(
+                self.writer.0.ptr.as_ptr(),
+                terms.as_ptr(),
+                terms.len(),
+                sort.into(),
+                body.as_bytes().into(),
+                data.into(),
+                error,
+                context,
+            )
+        })
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.active = false;
+        self.writer.action(1)
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.writer.action(2);
+        }
+    }
+}

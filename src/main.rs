@@ -2,6 +2,8 @@ mod archive;
 mod auth;
 mod export;
 mod matrix;
+mod search;
+mod tui;
 
 use std::{
     fs, io,
@@ -29,30 +31,67 @@ const DEFAULT_CONFIG: &str = "matrix-export.toml";
 struct Cli {
     #[arg(
         long,
+        global = true,
         help = "Read user and output from a TOML file (default: matrix-export.toml)"
     )]
     config: Option<PathBuf>,
-    #[arg(long, help = "Matrix user ID, overriding the configured user")]
+    #[arg(
+        long,
+        global = true,
+        help = "Matrix user ID, overriding the configured user"
+    )]
     user: Option<OwnedUserId>,
-    #[arg(long, help = "Archive directory, overriding the configured output")]
+    #[arg(
+        long,
+        global = true,
+        help = "Archive directory, overriding the configured output"
+    )]
     output: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     homeserver: Option<url::Url>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     include_media: bool,
-    #[arg(long)]
+    #[arg(long, global = true)]
     non_interactive: bool,
     #[arg(
         long,
+        global = true,
         conflicts_with = "non_interactive",
         help = "Prompt to unlock the Matrix key backup or import room keys"
     )]
     recover_keys: bool,
     #[arg(
         long,
+        global = true,
         help = "Rescan the full accessible history instead of updating the existing archive"
     )]
     full: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Sync Matrix history and update the local search index
+    Sync,
+    /// Search and browse the local archive
+    Tui,
+    /// Maintain the local search index
+    Index {
+        #[command(subcommand)]
+        action: IndexAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum IndexAction {
+    /// Rebuild the search index from the published archive
+    Rebuild,
+}
+
+struct LocalArgs {
+    user: Option<OwnedUserId>,
+    output: PathBuf,
 }
 
 struct Args {
@@ -73,7 +112,7 @@ struct Config {
 }
 
 impl Cli {
-    fn resolve(self, default_config: &Path) -> Result<Args> {
+    fn resolve_local(&self, default_config: &Path) -> Result<LocalArgs> {
         let path = self.config.as_deref().unwrap_or(default_config);
         let config: Config = match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text)
@@ -86,12 +125,10 @@ impl Cli {
             }
         };
 
-        let user = self
-            .user
-            .or(config.user)
-            .context("specify --user or set user in the config file")?;
+        let user = self.user.clone().or(config.user);
         let output = self
             .output
+            .clone()
             .or_else(|| {
                 config
                     .output
@@ -99,9 +136,20 @@ impl Cli {
             })
             .context("specify --output or set output in the config file")?;
 
+        Ok(LocalArgs { user, output })
+    }
+
+    fn resolve(self, default_config: &Path) -> Result<Args> {
+        anyhow::ensure!(
+            !(self.recover_keys && self.non_interactive),
+            "--recover-keys conflicts with --non-interactive"
+        );
+        let local = self.resolve_local(default_config)?;
         Ok(Args {
-            user,
-            output,
+            user: local
+                .user
+                .context("specify --user or set user in the config file")?,
+            output: local.output,
             homeserver: self.homeserver,
             include_media: self.include_media,
             non_interactive: self.non_interactive,
@@ -124,6 +172,15 @@ fn main() -> ExitCode {
             };
         }
     };
+    if matches!(cli.command, Some(Command::Tui | Command::Index { .. })) {
+        return match run_local(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("matrix-export: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match cli.resolve(Path::new(DEFAULT_CONFIG)) {
         Ok(args) => args,
         Err(error) => {
@@ -153,6 +210,33 @@ fn main() -> ExitCode {
     exit
 }
 
+fn run_local(cli: &Cli) -> Result<()> {
+    anyhow::ensure!(
+        cli.homeserver.is_none()
+            && !cli.include_media
+            && !cli.non_interactive
+            && !cli.recover_keys
+            && !cli.full,
+        "sync options require the sync command"
+    );
+    let local = cli.resolve_local(Path::new(DEFAULT_CONFIG))?;
+    let account = local.user.as_deref().map(|user| user.as_str());
+    match cli.command {
+        Some(Command::Tui) => tui::run(&local.output, account),
+        Some(Command::Index {
+            action: IndexAction::Rebuild,
+        }) => {
+            let stats = search::rebuild_local(&local.output, account)?;
+            println!(
+                "Indexed {} message records across {} rooms.",
+                stats.messages, stats.rooms
+            );
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
 async fn run_until_interrupt(args: &Args, interrupted: &AtomicBool) -> ExitCode {
     let wait = async {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
@@ -166,7 +250,11 @@ async fn run_until_interrupt(args: &Args, interrupted: &AtomicBool) -> ExitCode 
             eprintln!("Export interrupted. Rerun the same command to resume.");
             ExitCode::from(130)
         },
-        result = export::run(args) => match result {
+        result = export::run(args, interrupted) => match result {
+            _ if interrupted.load(Ordering::Relaxed) => {
+                eprintln!("Export interrupted. Rerun the same command to resume.");
+                ExitCode::from(130)
+            }
             Ok(partial) => ExitCode::from(if partial { 2 } else { 0 }),
             Err(error) => {
                 eprintln!("matrix-export: {error:#}");
@@ -284,6 +372,35 @@ mod tests {
             .err()
             .unwrap();
         assert!(invalid.to_string().contains("invalid config"));
+    }
+    #[test]
+    fn subcommands_share_config_and_allow_flags_on_either_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(DEFAULT_CONFIG);
+        fs::write(&config, "output = \"archive\"\n").unwrap();
+        for flags in [
+            vec!["--output", "local", "tui"],
+            vec!["tui", "--output", "local"],
+            vec!["index", "--output", "local", "rebuild"],
+            vec!["index", "rebuild", "--output", "local"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("matrix-export").chain(flags)).unwrap();
+            let local = cli.resolve_local(&config).unwrap();
+            assert_eq!(local.output, PathBuf::from("local"));
+            assert!(local.user.is_none());
+        }
+        let cli = Cli::try_parse_from([
+            "matrix-export",
+            "--user",
+            "@alice:example.test",
+            "sync",
+            "--full",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Sync)));
+        let sync = cli.resolve(&config).unwrap();
+        assert!(sync.full);
+        assert_eq!(sync.output, dir.path().join("archive"));
     }
 }
 

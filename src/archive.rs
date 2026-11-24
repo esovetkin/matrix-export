@@ -1,9 +1,9 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -50,6 +50,10 @@ PRAGMA user_version = 3;
 
 pub fn private_dir(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    verify_private_dir(path)
+}
+
+pub fn verify_private_dir(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
@@ -175,6 +179,118 @@ impl Manifest {
     }
 }
 
+#[derive(Deserialize)]
+pub struct PublishedArchive {
+    format_version: u32,
+    pub run_id: uuid::Uuid,
+    pub account: String,
+    pub homeserver: String,
+    pub rooms: Vec<PublishedRoom>,
+}
+
+#[derive(Deserialize)]
+pub struct PublishedRoom {
+    pub room: RoomInfo,
+    pub status: String,
+    pub error: Option<String>,
+    pub undecryptable: u64,
+    events: u64,
+    pub path: Option<PathBuf>,
+}
+
+impl PublishedArchive {
+    pub fn load(root: &Path, account: Option<&str>) -> Result<Option<Self>> {
+        let file = match File::open(root.join("manifest.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("opening archive manifest"),
+        };
+        let manifest: Self =
+            serde_json::from_reader(BufReader::new(file)).context("reading archive manifest")?;
+        ensure!(
+            manifest.format_version == 1,
+            "unsupported archive manifest version"
+        );
+        ensure!(
+            matrix_sdk::ruma::UserId::parse(&manifest.account).is_ok(),
+            "invalid manifest account"
+        );
+        let homeserver =
+            url::Url::parse(&manifest.homeserver).context("invalid manifest homeserver")?;
+        ensure!(
+            matches!(homeserver.scheme(), "http" | "https") && homeserver.has_host(),
+            "invalid manifest homeserver"
+        );
+        ensure!(
+            account.is_none_or(|id| id == manifest.account),
+            "archive belongs to a different account"
+        );
+        let mut seen = BTreeSet::new();
+        for entry in &manifest.rooms {
+            ensure!(seen.insert(&entry.room.id), "duplicate room in manifest");
+            if let Some(path) = &entry.path {
+                ensure!(
+                    !path.as_os_str().is_empty()
+                        && path
+                            .components()
+                            .all(|part| matches!(part, Component::Normal(_))),
+                    "invalid room path in manifest"
+                );
+            }
+        }
+        Ok(Some(manifest))
+    }
+
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.run_id == other.run_id
+            && self.account == other.account
+            && self.homeserver == other.homeserver
+    }
+}
+
+impl PublishedRoom {
+    pub fn visit_events(
+        &self,
+        root: &Path,
+        mut visit: impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let root = root.canonicalize()?;
+        let path = root.join(path);
+        let resolved = path
+            .canonicalize()
+            .with_context(|| format!("opening {}", path.display()))?;
+        ensure!(
+            resolved.starts_with(&root) && resolved.is_file(),
+            "invalid published room file {}",
+            path.display()
+        );
+        let mut count = 0;
+        for (index, line) in BufReader::new(File::open(resolved)?).lines().enumerate() {
+            let line = line.with_context(|| format!("reading {}:{}", path.display(), index + 1))?;
+            let event: Event = serde_json::from_str(&line).map_err(|_| {
+                anyhow::anyhow!("invalid event in {}:{}", path.display(), index + 1)
+            })?;
+            ensure!(
+                event.room_id == self.room.id,
+                "event has the wrong room in {}:{}",
+                path.display(),
+                index + 1
+            );
+            visit(event)?;
+            count += 1;
+        }
+        ensure!(
+            count == self.events,
+            "event count does not match the manifest for {}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
 pub struct Archive {
     root: PathBuf,
     account: String,
@@ -255,6 +371,66 @@ impl Archive {
             _lock: lock,
             published_run_id,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn published_snapshot(&self) -> Result<Option<PublishedArchive>> {
+        let snapshot = PublishedArchive::load(&self.root, Some(&self.account))?;
+        if let Some(snapshot) = &snapshot {
+            ensure!(
+                snapshot.homeserver == self.homeserver,
+                "archive belongs to a different homeserver"
+            );
+        }
+        Ok(snapshot)
+    }
+
+    pub fn has_index_base(&self, snapshot: &PublishedArchive) -> Result<bool> {
+        let id = snapshot.run_id.to_string();
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND account = ?2 AND homeserver = ?3 AND published = 1)",
+            params![id, snapshot.account, snapshot.homeserver], |row| row.get(0)
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let mut counts = self
+            .db
+            .prepare("SELECT room_id, COUNT(*) FROM events WHERE run_id = ?1 GROUP BY room_id")?;
+        let counts = counts
+            .query_map([&id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(snapshot
+            .rooms
+            .iter()
+            .filter(|room| room.path.is_some())
+            .all(|room| counts.get(room.room.id.as_str()).copied().unwrap_or(0) == room.events))
+    }
+
+    pub fn index_changes(
+        &self,
+        old: &PublishedArchive,
+        new: &PublishedArchive,
+    ) -> Result<BTreeSet<String>> {
+        let mut changed = BTreeSet::new();
+        let old_id = old.run_id.to_string();
+        let new_id = new.run_id.to_string();
+        let mut query = self.db.prepare(
+            "SELECT DISTINCT n.room_id FROM events AS n
+             LEFT JOIN events AS o ON o.run_id = ?1 AND o.room_id = n.room_id AND o.event_id = n.event_id
+             WHERE n.run_id = ?2 AND (o.event_id IS NULL OR n.record <> o.record OR n.rank <> o.rank)"
+        )?;
+        for (base, next) in [(&old_id, &new_id), (&new_id, &old_id)] {
+            for room in query.query_map([base, next], |row| row.get(0))? {
+                changed.insert(room?);
+            }
+        }
+        Ok(changed)
     }
 
     pub fn published_inventory(&self) -> Result<(Option<String>, Vec<RoomInfo>)> {

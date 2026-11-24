@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -23,19 +24,24 @@ use crate::{
     archive::{Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir},
     auth::Auth,
     matrix::{self, Event},
+    search,
 };
 
 const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 
-pub async fn run(args: &Args) -> Result<bool> {
+pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
     let auth = Auth::open(args)?;
-    run_with_auth(args, &auth).await
+    run_with_auth(args, &auth, interrupted).await
 }
 
-pub(crate) async fn run_with_auth(args: &Args, auth: &Auth) -> Result<bool> {
+pub(crate) async fn run_with_auth(
+    args: &Args,
+    auth: &Auth,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     let client = auth.connect(false).await?;
-    match export(args, auth, &client).await {
+    match export(args, auth, &client, interrupted).await {
         Err(error)
             if error
                 .downcast_ref::<SdkError>()
@@ -43,29 +49,41 @@ pub(crate) async fn run_with_auth(args: &Args, auth: &Auth) -> Result<bool> {
         {
             drop(client);
             let client = auth.connect(true).await?;
-            export(args, auth, &client).await.map_err(|error| {
-                if error
-                    .downcast_ref::<SdkError>()
-                    .is_some_and(matrix::unknown_token)
-                {
-                    anyhow::anyhow!(
-                        "Matrix authentication expired again; committed pages were retained"
-                    )
-                } else {
-                    error
-                }
-            })
+            export(args, auth, &client, interrupted)
+                .await
+                .map_err(|error| {
+                    if error
+                        .downcast_ref::<SdkError>()
+                        .is_some_and(matrix::unknown_token)
+                    {
+                        anyhow::anyhow!(
+                            "Matrix authentication expired again; committed pages were retained"
+                        )
+                    } else {
+                        error
+                    }
+                })
         }
         result => result,
     }
 }
 
-async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
+async fn export(
+    args: &Args,
+    auth: &Auth,
+    client: &Client,
+    interrupted: &AtomicBool,
+) -> Result<bool> {
     let mut archive = Archive::open(
         &args.output,
         args.user.as_str(),
         client.homeserver().as_str(),
     )?;
+    let previous = archive.published_snapshot()?;
+    if let Some(previous) = &previous {
+        search::ensure_current(&archive, previous, Some(interrupted))
+            .context("indexing the existing archive")?;
+    }
     let (published_token, previous_rooms) = archive.published_inventory()?;
     let since = if args.full {
         None
@@ -223,6 +241,11 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
         download_media(&archive, &run, client).await?;
     }
     let manifest = archive.publish(&run, recovery_error)?;
+    let current = archive
+        .published_snapshot()?
+        .context("published archive is missing")?;
+    search::advance_to(&archive, previous.as_ref(), &current, Some(interrupted))
+        .context("archive published, but Xapian indexing failed; rerun sync or ./matrix-export index rebuild")?;
     let failed_rooms = manifest
         .rooms
         .iter()

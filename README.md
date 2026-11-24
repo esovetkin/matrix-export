@@ -4,7 +4,7 @@ Export the accessible history of a Matrix account to local files. One command di
 
 ## Install and run
 
-Build on Linux with Rust 1.92, a C toolchain, and SQLite development libraries.
+Build on Linux with Rust 1.92, C and C++17 toolchains, SQLite development libraries, `pkg-config`, and the Xapian development library. On Debian or Ubuntu, install `build-essential pkg-config libsqlite3-dev libxapian-dev`. On Arch Linux, install `base-devel sqlite xapian-core`.
 
 ```sh
 cargo install --path . --locked
@@ -34,7 +34,22 @@ Rerun the same command and options after Ctrl+C to resume. With an existing arch
 matrix-export --non-interactive
 ```
 
-Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. The manifest records the base run ID for incremental exports.
+Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. The manifest records the base run ID for incremental exports.
+
+## Search and browse locally
+
+```sh
+matrix-export index rebuild   # Backfill or repair from the published archive
+matrix-export tui
+```
+
+Both commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt.
+
+The TUI starts with a room picker. Press **Enter** to open a room or show details for a selected message. Use **↑/↓** or **j/k** to scroll and **Page Up/Page Down** to load more. Use **F** in the room picker to filter by name or room ID. Use **/** for global search, **s** for the current room, and **f** to filter by an exact Matrix sender ID. Search supports quoted phrases and uppercase `AND`, `OR`, and `NOT`.
+
+Press **r** to see the message in its room timeline and **t** to open its thread. The details show the room, the thread where applicable, and the selected message's own Matrix permalink. Press **y** to copy the permalink in terminals that support OSC 52, or select the URL in the details. **Tab** switches between the list and details, **Esc** goes back, **g** opens the room picker, **F5** refreshes, and **q** or **Ctrl+C** exits.
+
+The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, the TUI detects the stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
 ## Read the archive
 

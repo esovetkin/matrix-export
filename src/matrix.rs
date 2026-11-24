@@ -7,7 +7,7 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     room::{Messages, MessagesOptions, Room},
     ruma::{
-        OwnedEventId, OwnedRoomId,
+        OwnedEventId, OwnedRoomId, OwnedServerName,
         api::client::{error::ErrorKind, filter::FilterDefinition},
         presence::PresenceState,
         uint,
@@ -41,11 +41,13 @@ impl Membership {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RoomInfo {
     pub id: OwnedRoomId,
     pub name: Option<String>,
     pub membership: Membership,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<OwnedServerName>,
 }
 
 pub struct Inventory {
@@ -99,6 +101,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 id: room.room_id().to_owned(),
                 name: room_name(&room),
                 membership,
+                via: Vec::new(),
             });
         }
     } else {
@@ -108,6 +111,7 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
                 id,
                 name,
                 membership,
+                via: Vec::new(),
             });
         };
         for (id, update) in updates.joined {
@@ -134,6 +138,13 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
         }
     }
 
+    for info in &mut rooms {
+        if info.membership.accessible()
+            && let Some(room) = client.get_room(&info.id)
+        {
+            info.via = room.route().await.unwrap_or_default();
+        }
+    }
     Ok(Inventory {
         rooms,
         next_batch: sync.next_batch,

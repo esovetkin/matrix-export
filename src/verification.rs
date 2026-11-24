@@ -33,6 +33,7 @@ fn room(id: &str, membership: Membership) -> RoomInfo {
         id: id.try_into().unwrap(),
         name: None,
         membership,
+        via: Vec::new(),
     }
 }
 
@@ -233,6 +234,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
         id: room.clone(),
         name: None,
         membership: Membership::Joined,
+        via: Vec::new(),
     }];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
     let initial = archive.start(&rooms, false, false, None).unwrap();
@@ -320,7 +322,11 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     args.non_interactive = false;
     let mut auth = Auth::open_at(&args, state_dir.clone(), false).unwrap();
     auth.mock_transport(&socket).unwrap();
-    assert!(run_with_auth(&args, &auth).await.unwrap());
+    assert!(
+        run_with_auth(&args, &auth, &std::sync::atomic::AtomicBool::new(false))
+            .await
+            .unwrap()
+    );
     let manifest = read_json(&root.join("manifest.json"));
     assert_eq!(
         summary(&manifest, "!left:example.test")["status"],
@@ -363,7 +369,11 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         .unwrap();
     drop(restore);
     args.full = true;
-    assert!(run_with_auth(&args, &auth).await.unwrap());
+    assert!(
+        run_with_auth(&args, &auth, &std::sync::atomic::AtomicBool::new(false))
+            .await
+            .unwrap()
+    );
     let current = read_json(&root.join("manifest.json"));
     assert_ne!(manifest["run_id"], current["run_id"]);
     let recovered = summary(&current, "!encrypted:example.test");

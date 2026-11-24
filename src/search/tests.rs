@@ -1,0 +1,533 @@
+use std::{collections::BTreeSet, fs, time::Instant};
+
+use matrix_sdk::ruma::{OwnedRoomId, RoomId, room_id};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::matrix::{Event, Membership, RoomInfo};
+
+const ACCOUNT: &str = "@alice:example.test";
+const HOMESERVER: &str = "https://example.test/";
+static ROOM_ID: std::sync::LazyLock<OwnedRoomId> =
+    std::sync::LazyLock::new(|| room_id!("!main:example.test").to_owned());
+static LEFT: std::sync::LazyLock<OwnedRoomId> =
+    std::sync::LazyLock::new(|| room_id!("!left:example.test").to_owned());
+static EMPTY: std::sync::LazyLock<OwnedRoomId> =
+    std::sync::LazyLock::new(|| room_id!("!empty:example.test").to_owned());
+
+fn room(id: &RoomId, name: &str, membership: Membership) -> RoomInfo {
+    RoomInfo {
+        id: id.to_owned(),
+        name: Some(name.into()),
+        membership,
+        via: vec![],
+    }
+}
+
+fn event(room: &RoomId, id: &str, time: i64, kind: &str, content: Value) -> Event {
+    Event::from_raw(
+        &room.to_owned(),
+        json!({
+            "event_id": id, "origin_server_ts": time, "sender": ACCOUNT, "type": kind,
+            "content": content,
+        }),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn message(room: &RoomId, id: &str, time: i64, body: &str) -> Event {
+    event(
+        room,
+        id,
+        time,
+        "m.room.message",
+        json!({ "msgtype": "m.text", "body": body }),
+    )
+}
+
+fn related(id: &str, time: i64, relation: &str, target: &str, body: &str) -> Event {
+    event(
+        &ROOM_ID,
+        id,
+        time,
+        "m.room.message",
+        json!({
+            "msgtype": "m.text", "body": body,
+            "m.relates_to": { "rel_type": relation, "event_id": target },
+            "m.new_content": { "msgtype": "m.text", "body": body },
+        }),
+    )
+}
+
+fn redaction(id: &str, target: &str) -> Event {
+    event(
+        &ROOM_ID,
+        id,
+        15,
+        "m.room.redaction",
+        json!({ "redacts": target }),
+    )
+}
+
+fn ids(reader: &Reader, room: &RoomId) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    let mut rows = reader.timeline(room, None, Page::First).unwrap();
+    loop {
+        assert!(
+            rows.0
+                .windows(2)
+                .all(|pair| pair[0].sort_key() < pair[1].sort_key())
+        );
+        for row in &rows.0 {
+            assert!(result.insert(row.event_id.to_string()));
+        }
+        if !rows.1 {
+            return result;
+        }
+        rows = reader
+            .timeline(room, None, Page::After(rows.0.last().unwrap()))
+            .unwrap();
+    }
+}
+
+fn expected(values: &[&str]) -> BTreeSet<String> {
+    values.iter().map(|id| (*id).to_string()).collect()
+}
+
+fn search_count(reader: &Reader, text: &str) -> usize {
+    reader.search(text, None, None, 0).unwrap().0.len()
+}
+
+#[test]
+fn native_index_backfills_copied_published_data_and_validates_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source");
+    let copy = temp.path().join("copy");
+    let mut archive = Archive::open(&src, ACCOUNT, HOMESERVER).unwrap();
+    let run = archive
+        .start(
+            &[
+                room(&ROOM_ID, "Main", Membership::Joined),
+                room(&LEFT, "Former room", Membership::Left),
+                room(&EMPTY, "Empty", Membership::Joined),
+            ],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[
+                message(&ROOM_ID, "$fixed/+id", -5, "older text"),
+                related("$reply", 1, "m.thread", "$fixed/+id", "東京 Café"),
+                related("$edit", 2, "m.replace", "$fixed/+id", "new text"),
+                event(
+                    &ROOM_ID,
+                    "$locked",
+                    3,
+                    "m.room.encrypted",
+                    json!({"ciphertext":"fixturesecret"}),
+                ),
+                event(
+                    &ROOM_ID,
+                    "$file",
+                    4,
+                    "m.room.message",
+                    json!({"msgtype":"m.file"}),
+                ),
+                event(
+                    &ROOM_ID,
+                    "$ordinary",
+                    5,
+                    "m.room.message",
+                    json!({
+                        "body": "> <@someone:example.test> duplicatequote\n\nactual reply",
+                        "m.relates_to": { "m.in_reply_to": { "event_id": "$reply" } }
+                    }),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+    archive
+        .commit_page(
+            &run,
+            &LEFT,
+            &[message(&LEFT, "$former", 0, "retained")],
+            None,
+        )
+        .unwrap();
+    archive.commit_page(&run, &EMPTY, &[], None).unwrap();
+    archive.publish(&run, None).unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    archive::private_dir(&copy).unwrap();
+    fs::copy(src.join("manifest.json"), copy.join("manifest.json")).unwrap();
+    for entry in &snapshot.rooms {
+        if let Some(relative) = &entry.path {
+            fs::create_dir_all(copy.join(relative).parent().unwrap()).unwrap();
+            fs::copy(src.join(relative), copy.join(relative)).unwrap();
+        }
+    }
+    assert!(!copy.join(".export/staging.sqlite3").exists());
+    assert_eq!(
+        rebuild_local(&copy, None).unwrap(),
+        Stats {
+            rooms: 3,
+            messages: 6
+        }
+    );
+    let reader = Reader::open(&copy, None).unwrap();
+    assert_eq!(
+        ids(&reader, &ROOM_ID),
+        expected(&["$fixed/+id", "$reply", "$locked", "$file", "$ordinary"])
+    );
+    assert_eq!(ids(&reader, &LEFT), expected(&["$former"]));
+    assert!(ids(&reader, &EMPTY).is_empty());
+    assert_eq!(search_count(&reader, "\"new text\""), 1);
+    assert_eq!(
+        search_count(&reader, "older OR fixturesecret OR duplicatequote"),
+        0
+    );
+    assert_eq!(search_count(&reader, "東京 AND café"), 1);
+    assert_eq!(
+        reader
+            .search("retained", Some(&ROOM_ID), None, 0)
+            .unwrap()
+            .0
+            .len(),
+        0
+    );
+    assert_eq!(
+        reader
+            .search("retained", Some(&LEFT), Some(ACCOUNT), 0)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert!(reader.search("Tokyo AND", None, None, 0).is_err());
+    let root = reader
+        .message(&ROOM_ID, "$fixed/+id".try_into().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(root.edited);
+    assert_eq!(root.thread.as_deref(), Some(&*root.event_id));
+    let (replies, _) = reader
+        .timeline(&ROOM_ID, root.thread.as_deref(), Page::First)
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    let rooms = reader.rooms().unwrap();
+    let room = rooms.iter().find(|room| room.info.id == *ROOM_ID).unwrap();
+    let permalink = room.permalink(&root.event_id);
+    let parsed = matrix_sdk::ruma::MatrixToUri::parse(&permalink).unwrap();
+    assert_eq!(parsed.id(), ROOM_ID.matrix_to_event_uri(root.event_id).id());
+    assert!(Reader::open(&copy, Some("@other:example.test")).is_err());
+
+    let current = pointer(&index_root(&copy)).unwrap().unwrap();
+    let room = snapshot
+        .rooms
+        .iter()
+        .find(|room| room.room.id == *ROOM_ID)
+        .unwrap();
+    let relative = room.path.as_deref().unwrap();
+    fs::write(copy.join(relative), "{invalid json}\n").unwrap();
+    let error = rebuild_local(&copy, None).unwrap_err().to_string();
+    assert!(error.contains("invalid event"));
+    assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
+    assert_eq!(search_count(&Reader::open(&copy, None).unwrap(), "café"), 1);
+}
+
+#[test]
+fn published_deltas_match_rebuild_and_recover_after_interruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let rooms = [
+        room(&ROOM_ID, "Main", Membership::Joined),
+        room(&LEFT, "Left", Membership::Left),
+        room(&EMPTY, "Empty", Membership::Joined),
+    ];
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[
+                message(&ROOM_ID, "$root", 1, "original paragraph"),
+                related("$edit1", 2, "m.replace", "$root", "valid edit"),
+                related("$edit2", 3, "m.replace", "$root", "obsolete phrase"),
+                message(&ROOM_ID, "$hide", 4, "private phrase"),
+                event(&ROOM_ID, "$locked", 5, "m.room.encrypted", json!({})),
+                related("$late-reply", 6, "m.thread", "$late", "reply before root"),
+            ],
+            None,
+        )
+        .unwrap();
+    archive
+        .commit_page(
+            &run,
+            &LEFT,
+            &[message(&LEFT, "$left", 1, "old left room")],
+            None,
+        )
+        .unwrap();
+    archive.commit_page(&run, &EMPTY, &[], None).unwrap();
+    archive.publish(&run, None).unwrap();
+    let mut before = archive.published_snapshot().unwrap().unwrap();
+    let start = Instant::now();
+    ensure_current(&archive, &before, None).unwrap();
+    eprintln!("fixture bootstrap: {:.2?}", start.elapsed());
+    let previous_reader = Reader::open(&root, None).unwrap();
+    assert_eq!(search_count(&previous_reader, "obsolete"), 1);
+
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    for room in &rooms {
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+    }
+    archive.publish(&run, None).unwrap();
+    let unchanged = archive.published_snapshot().unwrap().unwrap();
+    let start = Instant::now();
+    advance_to(&archive, Some(&before), &unchanged, None).unwrap();
+    eprintln!("fixture no-change update: {:.2?}", start.elapsed());
+    assert_eq!(
+        search_count(&Reader::open(&root, None).unwrap(), "obsolete"),
+        1
+    );
+    before = unchanged;
+
+    let rooms = [
+        room(&ROOM_ID, "Renamed", Membership::Joined),
+        room(&LEFT, "Renamed left", Membership::Left),
+    ];
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[
+                redaction("$removeedit", "$edit2"),
+                redaction("$removemsg", "$hide"),
+                message(&ROOM_ID, "$locked", 5, "now readable"),
+                message(&ROOM_ID, "$late", 0, "late root"),
+                message(&ROOM_ID, "$new", 6, "latest"),
+            ],
+            None,
+        )
+        .unwrap();
+    archive.commit_page(&run, &LEFT, &[], None).unwrap();
+    archive.publish(&run, None).unwrap();
+    let current = archive.published_snapshot().unwrap().unwrap();
+    assert!(Reader::open(&root, None).is_err());
+    let cancelled = AtomicBool::new(true);
+    assert!(advance_to(&archive, Some(&before), &current, Some(&cancelled)).is_err());
+    assert!(Reader::open(&root, None).is_err());
+    assert_eq!(search_count(&previous_reader, "obsolete"), 1);
+    let start = Instant::now();
+    advance_to(&archive, Some(&before), &current, None).unwrap();
+    eprintln!("fixture one-room update: {:.2?}", start.elapsed());
+    let reader = Reader::open(&root, None).unwrap();
+    assert_ne!(previous_reader.revision, reader.revision);
+    assert_eq!(
+        reader
+            .rooms()
+            .unwrap()
+            .iter()
+            .map(|room| room.label().to_owned())
+            .collect::<Vec<_>>(),
+        ["Renamed", "Renamed left"]
+    );
+    assert_eq!(search_count(&reader, "obsolete OR private"), 0);
+    assert_eq!(search_count(&reader, "valid OR readable"), 2);
+    let late = reader
+        .message(&ROOM_ID, "$late".try_into().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(late.thread, Some(late.event_id));
+    assert_eq!(ids(&reader, &LEFT), expected(&["$left"]));
+    let complete = ids(&reader, &ROOM_ID);
+    let rooms_after_delta = reader.rooms().unwrap();
+    let messages_after_delta = reader.timeline(&ROOM_ID, None, Page::First).unwrap();
+    let previous_gen = pointer(&index_root(&root)).unwrap().unwrap();
+    drop(archive);
+    rebuild_local(&root, None).unwrap();
+    let fresh = Reader::open(&root, None).unwrap();
+    assert_ne!(fresh.revision.generation, reader.revision.generation);
+    assert!(generation(&index_root(&root), previous_gen.generation).is_dir());
+    assert_eq!(complete, ids(&fresh, &ROOM_ID));
+    assert_eq!(rooms_after_delta, fresh.rooms().unwrap());
+    assert_eq!(
+        messages_after_delta,
+        fresh.timeline(&ROOM_ID, None, Page::First).unwrap()
+    );
+    drop(reader);
+    drop(previous_reader);
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let latest = archive.published_snapshot().unwrap().unwrap();
+    ensure_current(&archive, &latest, None).unwrap();
+    assert!(!generation(&index_root(&root), previous_gen.generation).exists());
+
+    let run = archive.start(&rooms, false, true, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[message(&ROOM_ID, "$last", -10, "replacement snapshot")],
+            None,
+        )
+        .unwrap();
+    archive.commit_page(&run, &LEFT, &[], None).unwrap();
+    archive.publish(&run, None).unwrap();
+    let full = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, Some(&latest), &full, None).unwrap();
+    assert_eq!(
+        ids(&Reader::open(&root, None).unwrap(), &ROOM_ID),
+        expected(&["$last"])
+    );
+}
+
+#[test]
+fn chronological_paging_and_long_ids_round_trip() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let long: OwnedRoomId = format!("!{}:example.test", "a".repeat(230))
+        .try_into()
+        .unwrap();
+    let rooms = [room(&long, "Long ID", Membership::Joined)];
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    let events = (0..110)
+        .map(|index| {
+            message(
+                &long,
+                &format!("$event{index:03}{}", "b".repeat(230)),
+                1,
+                "same token",
+            )
+        })
+        .collect::<Vec<_>>();
+    archive.commit_page(&run, &long, &events, None).unwrap();
+    archive.publish(&run, None).unwrap();
+    ensure_current(
+        &archive,
+        &archive.published_snapshot().unwrap().unwrap(),
+        None,
+    )
+    .unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    assert_eq!(
+        ids(&reader, &long),
+        events
+            .iter()
+            .map(|event| event.event_id.to_string())
+            .collect()
+    );
+    let (ranked, more) = reader.search("token", None, Some(ACCOUNT), 0).unwrap();
+    let (following, _) = reader
+        .search("token", None, Some(ACCOUNT), PAGE_SIZE)
+        .unwrap();
+    assert!(more);
+    assert!(ranked.last().unwrap().sort_key() < following.first().unwrap().sort_key());
+    let latest = reader.timeline(&long, None, Page::Last).unwrap().0;
+    let preceding = reader
+        .timeline(&long, None, Page::Before(latest.first().unwrap()))
+        .unwrap()
+        .0;
+    assert!(preceding.last().unwrap().sort_key() < latest.first().unwrap().sort_key());
+}
+
+#[test]
+#[ignore = "set MATRIX_EXPORT_TEST_ARCHIVE to benchmark an existing archive in a private temporary copy"]
+fn representative_archive_deltas() {
+    let source = std::env::var_os("MATRIX_EXPORT_TEST_ARCHIVE").unwrap();
+    let source = Path::new(&source);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let before = PublishedArchive::load(source, None).unwrap().unwrap();
+    archive::private_dir(&root).unwrap();
+    fs::copy(source.join("manifest.json"), root.join("manifest.json")).unwrap();
+    for room in &before.rooms {
+        if let Some(path) = &room.path {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::copy(source.join(path), root.join(path)).unwrap();
+        }
+    }
+    let start = Instant::now();
+    let backfilled = rebuild_local(&root, None).unwrap();
+    eprintln!(
+        "representative bootstrap: {:.2?}; {backfilled:?}",
+        start.elapsed()
+    );
+    let sqlite = rusqlite::Connection::open_with_flags(
+        source.join(".export/staging.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    sqlite
+        .execute(
+            "VACUUM INTO ?1",
+            [root.join(".export/staging.sqlite3").to_str().unwrap()],
+        )
+        .unwrap();
+    drop(sqlite);
+    let mut archive = Archive::open(&root, &before.account, &before.homeserver).unwrap();
+    assert!(archive.has_index_base(&before).unwrap());
+    let rooms = before
+        .rooms
+        .iter()
+        .map(|room| room.room.clone())
+        .collect::<Vec<_>>();
+    let target = rooms
+        .iter()
+        .find(|room| room.membership == Membership::Joined)
+        .unwrap();
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    for room in rooms.iter().filter(|room| room.membership.accessible()) {
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+    }
+    archive.publish(&run, None).unwrap();
+    let stable = archive.published_snapshot().unwrap().unwrap();
+    assert!(archive.index_changes(&before, &stable).unwrap().is_empty());
+    let start = Instant::now();
+    advance_to(&archive, Some(&before), &stable, None).unwrap();
+    eprintln!(
+        "representative no-change index update: {:.2?}",
+        start.elapsed()
+    );
+    let run = archive.start(&rooms, false, false, None).unwrap();
+    let addition = format!("$matrix-export-test-{}", Uuid::new_v4());
+    for room in rooms.iter().filter(|room| room.membership.accessible()) {
+        let new = (room.id == target.id)
+            .then(|| message(&room.id, &addition, 1, "temporary acceptance message"));
+        archive
+            .commit_page(&run, &room.id, new.as_slice(), None)
+            .unwrap();
+    }
+    archive.publish(&run, None).unwrap();
+    let after = archive.published_snapshot().unwrap().unwrap();
+    assert_eq!(
+        archive.index_changes(&stable, &after).unwrap(),
+        expected(&[target.id.as_str()])
+    );
+    let start = Instant::now();
+    advance_to(&archive, Some(&stable), &after, None).unwrap();
+    eprintln!(
+        "representative one-room index update: {:.2?}",
+        start.elapsed()
+    );
+    let updated = Reader::open(&root, None).unwrap();
+    let keys = ids(&updated, &target.id);
+    assert!(keys.contains(&addition));
+    drop(archive);
+    assert_eq!(
+        rebuild_local(&root, None).unwrap(),
+        Stats {
+            rooms: backfilled.rooms,
+            messages: backfilled.messages + 1
+        }
+    );
+    assert_eq!(keys, ids(&Reader::open(&root, None).unwrap(), &target.id));
+}
