@@ -130,6 +130,8 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 
 `date:` uses the Matrix event timestamp. A single expression covers the time it describes. Range bounds include the full named day, month, year, or other time unit, and either bound may be omitted. ISO timestamps with an offset and Unix timestamps such as `date:@1700000000` are also accepted. [Notmuch date and time search](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html#date-and-time-search)
 
+When the clocks go back, an ambiguous local time uses the earlier occurrence for a range start and the later occurrence for a range end. A query for a repeated minute covers the interval from the start of its first occurrence through the end of its second. Add an explicit offset to select one occurrence.
+
 `from:`, `date:`, and `room:` are top-level filters. Combine them with spaces or `AND`. Body expressions can still use grouping, such as `(agenda OR minutes) from:"alice" room:"release planning"`. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
 
 ## Read the archive

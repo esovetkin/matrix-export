@@ -29,11 +29,14 @@ struct Client {
 
 impl Client {
     fn new(config: &Path, override_account: Option<&str>) -> Self {
-        let mut cmd = Command::new(BIN);
-        cmd.args(["--config"]).arg(config);
+        let mut cmd = matrix_export(config);
         if let Some(account) = override_account {
             cmd.args(["--user", account]);
         }
+        Self::start(cmd)
+    }
+
+    fn start(mut cmd: Command) -> Self {
         let mut child = cmd
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -291,13 +294,18 @@ fn publish(root: &Path, include_new: bool) {
     fs::rename(temp, root.join("manifest.json")).unwrap();
 }
 
+fn matrix_export(config: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--config").arg(config);
+    cmd
+}
+
 fn cli(config: &Path, args: &[&str]) -> Vec<u8> {
-    let result = Command::new(BIN)
-        .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .unwrap();
+    cli_output(matrix_export(config).args(args))
+}
+
+fn cli_output(cmd: &mut Command) -> Vec<u8> {
+    let result = cmd.output().unwrap();
     assert!(result.status.success(), "{:?}", result);
     result.stdout
 }
@@ -314,6 +322,71 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn searches_both_occurrences_of_a_repeated_local_minute() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let mut file = fs::File::create(root.join("room.jsonl")).unwrap();
+    let rows = [
+        ("$before", "2026-10-25T00:29:59.999Z"),
+        ("$first", "2026-10-25T00:30:00Z"),
+        ("$between", "2026-10-25T01:00:00Z"),
+        ("$second", "2026-10-25T01:30:00Z"),
+        ("$after", "2026-10-25T01:31:00Z"),
+    ];
+    for (id, timestamp) in rows {
+        let millis = chrono::DateTime::parse_from_rfc3339(timestamp)
+            .unwrap()
+            .timestamp_millis();
+        writeln!(file, "{}", event(MAIN, id, ACCOUNT, millis, "clock change")).unwrap();
+    }
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "Clock change", "membership": "joined"},
+                "path": "room.jsonl", "status": "complete", "events": rows.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let amsterdam = || {
+        let mut cmd = matrix_export(&config);
+        cmd.env("TZ", "Europe/Amsterdam");
+        cmd
+    };
+    let mut client = Client::start(amsterdam());
+    for (date, expected) in [
+        ("2026-10-25 02:30", &["$second", "$between", "$first"][..]),
+        ("2026-10-25 02:30 +02:00", &["$first"][..]),
+        ("2026-10-25 02:30 +01:00", &["$second"][..]),
+    ] {
+        let query = format!(r#"date:"{date}""#);
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli_output(amsterdam().args(["search", "--query", &query])))
+                .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let page = client.search(&query, 10, None);
+        assert_eq!(
+            ids(&page).into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    client.finish();
 }
 
 #[test]

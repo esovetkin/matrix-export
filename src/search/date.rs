@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{
-    DateTime, Datelike, Days, FixedOffset, Local, Months, NaiveDate, NaiveDateTime, NaiveTime,
-    TimeDelta, TimeZone, Timelike,
+    DateTime, Datelike, Days, FixedOffset, Local, MappedLocalTime, Months, NaiveDate,
+    NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike,
 };
 
 #[derive(Default)]
@@ -107,11 +107,11 @@ fn time_zone(text: &str) -> Option<FixedOffset> {
 }
 
 fn resolve_local(zone: &impl TimeZone, stamp: NaiveDateTime, end: bool) -> Option<i64> {
-    let local = zone.from_local_datetime(&stamp);
-    let instant = if end {
-        local.latest()?
-    } else {
-        local.earliest()?
+    let instant = match zone.from_local_datetime(&stamp) {
+        MappedLocalTime::Single(instant) => instant,
+        MappedLocalTime::Ambiguous(first, second) if end => first.max(second),
+        MappedLocalTime::Ambiguous(first, second) => first.min(second),
+        MappedLocalTime::None => return None,
     };
     Some(instant.timestamp_millis())
 }
