@@ -593,6 +593,10 @@ impl Reader {
         mut checkpoint: impl FnMut() -> Result<()>,
         mut visit: impl FnMut(Message) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
+        if let Some(text) = &query.text_with_filter_operands {
+            checkpoint()?;
+            self.db.validate_query(text)?;
+        }
         let rooms = self.query_rooms(query, &mut checkpoint)?;
         let room_filter = query.has_room_filter();
         if room_filter && rooms.is_empty() {

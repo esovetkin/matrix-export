@@ -12,6 +12,7 @@ use super::{
 
 pub(crate) struct SearchQuery<'a> {
     pub text: Cow<'a, str>,
+    pub text_with_filter_operands: Option<String>,
     pub lower: Option<[u8; 8]>,
     pub upper: Option<[u8; 8]>,
     senders: Vec<SenderFilter>,
@@ -103,6 +104,7 @@ impl<'a> SearchQuery<'a> {
                 words.push(Some(word));
             }
         }
+        let mut removed_conjunction = false;
         let body = if words.iter().any(Option::is_none) {
             let mut body = Vec::new();
             for (i, word) in words.iter().enumerate() {
@@ -110,6 +112,7 @@ impl<'a> SearchQuery<'a> {
                 let joins_filter = i.checked_sub(1).is_some_and(|i| words[i].is_none())
                     || words.get(i + 1) == Some(&None);
                 if joins_filter && word.eq_ignore_ascii_case("AND") {
+                    removed_conjunction = true;
                     continue;
                 }
                 if joins_filter
@@ -127,6 +130,13 @@ impl<'a> SearchQuery<'a> {
         };
         Ok(Self {
             text: body,
+            text_with_filter_operands: removed_conjunction.then(|| {
+                words
+                    .into_iter()
+                    .map(|word| word.unwrap_or("filter"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
             lower: dates.start.map(timestamp_key),
             upper: dates.end.map(timestamp_key),
             senders,

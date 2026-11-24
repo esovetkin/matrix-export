@@ -579,6 +579,11 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     for query in [
         "alpha AND (beta OR) room:project",
         "alpha AND (beta OR) room:absent",
+        "review and RoOm:project anD",
+        "review and RoOm:absent anD",
+        "aNd ROOM:project",
+        "ROOM:project AND and From:alice",
+        "ROOM:project AND ()",
     ] {
         for flags in [&[][..], &["--threads", "--stream"][..]] {
             let output = matrix_export(&config)
@@ -595,6 +600,10 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
             "invalid_query",
         );
     }
+    assert_eq!(
+        ids(&client.search("room:project and from:alice", 20, None)),
+        ids(&client.search("room:project from:alice", 20, None)),
+    );
     assert_eq!(
         client.get(MAIN, "$reply")["body"],
         "review plan reply\nSecond line"
