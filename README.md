@@ -127,6 +127,9 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 | `from:"@alice:example.org"` | Exact, case-sensitive Matrix sender ID |
 | `room:"release planning"` | Rooms whose name contains that phrase, ignoring case |
 | `room:!room:example.org` | The room with that exact Matrix room ID |
+| `attachment:` | Messages with attachments |
+| `attachment:"quarterly plan"` | Messages whose attachment filename contains that phrase, ignoring case |
+| `attachment: report` | Messages with attachments whose indexed text matches `report` |
 | `date:"2026-11-24"` | Messages on November 24 in your local time zone |
 | `date:"yesterday..today"` | Messages on either of those two days |
 | `date:"last week"` | Messages during the previous calendar week |
@@ -138,7 +141,7 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 
 Adjacent calendar periods meet at midnight. If midnight repeats, they meet at its first occurrence. If the clocks skip midnight, they meet at the transition instant. A query for a repeated minute covers the interval from the start of its first occurrence through the end of its second. Add an explicit offset to select one occurrence.
 
-`from:`, `date:`, and `room:` are top-level filters. Filter names and operators are case-insensitive. Combine filters with spaces or `and`. Body expressions can use grouping, such as `(agenda or minutes) FROM:"alice" ROOM:"release planning"`. Quote words such as `"and"` to search for them literally. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
+`from:`, `date:`, `room:`, and `attachment:` are top-level filters. Filter names and operators are case-insensitive. Combine filters with spaces or `and`. Body expressions can use grouping, such as `(agenda or minutes) FROM:"alice" ROOM:"release planning"`. Quote words such as `"and"` to search for them literally. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
 
 A quoted room filter such as `room:"!alerts"` searches room names when the index has no room with that exact ID.
 

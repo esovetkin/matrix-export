@@ -655,7 +655,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (matrix-export-refresh))
 
 (defun matrix-export-search ()
-  "Search message text with optional from:, date:, and room: filters.
+  "Search text with optional from:, date:, room:, and attachment: filters.
 An empty query shows all messages."
   (interactive)
   (matrix-export--search-query

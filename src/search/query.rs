@@ -18,6 +18,8 @@ pub(crate) struct SearchQuery<'a> {
     pub text_with_filter_operands: Option<String>,
     pub lower: Option<[u8; 8]>,
     pub upper: Option<[u8; 8]>,
+    pub attachments_only: bool,
+    pub attachment_names: Vec<String>,
     senders: Vec<SenderFilter>,
     rooms: Vec<RoomFilter>,
 }
@@ -52,6 +54,8 @@ impl<'a> SearchQuery<'a> {
         let mut senders = Vec::new();
         let mut rooms = Vec::new();
         let mut dates = DateRange::default();
+        let mut attachments_only = false;
+        let mut attachment_names = Vec::new();
         let mut words = Vec::new();
         let mut rest = text;
         let mut depth = 0;
@@ -62,7 +66,7 @@ impl<'a> SearchQuery<'a> {
             rest = remaining;
             let head = word.trim_start_matches(['-', '+']);
             let field = head.split_once(':').and_then(|(prefix, value)| {
-                let name = ["from", "date", "room"]
+                let name = ["from", "date", "room", "attachment"]
                     .into_iter()
                     .find(|name| prefix.eq_ignore_ascii_case(name))?;
                 Some((name, value))
@@ -79,8 +83,19 @@ impl<'a> SearchQuery<'a> {
                     value.to_owned()
                 };
                 let value = value.trim();
-                ensure!(!value.is_empty(), "{prefix}: needs a value");
+                ensure!(
+                    prefix == "attachment" || !value.is_empty(),
+                    "{prefix}: needs a value"
+                );
                 match prefix {
+                    "attachment" => {
+                        attachments_only = true;
+                        if !value.is_empty() {
+                            let name = normalize_name(value);
+                            ensure!(!name.is_empty(), "attachment: needs a visible name");
+                            attachment_names.push(name);
+                        }
+                    }
                     "date" => {
                         let reference = now.get_or_insert_with(&clock);
                         dates.intersect(DateRange::parse(value, reference)?);
@@ -130,7 +145,7 @@ impl<'a> SearchQuery<'a> {
                         .iter()
                         .any(|operator| word.eq_ignore_ascii_case(operator))
                 {
-                    bail!("combine from:, date:, and room: filters with AND");
+                    bail!("combine search filters with AND");
                 }
                 body.push(word);
             }
@@ -149,6 +164,8 @@ impl<'a> SearchQuery<'a> {
             }),
             lower: dates.start.map(timestamp_key),
             upper: dates.end.map(timestamp_key),
+            attachments_only,
+            attachment_names,
             senders,
             rooms,
         })
@@ -162,6 +179,14 @@ impl<'a> SearchQuery<'a> {
 
     pub fn has_room_filter(&self) -> bool {
         !self.rooms.is_empty()
+    }
+
+    pub fn matches_attachment_name(&self, name: Option<&str>) -> bool {
+        self.attachment_names.is_empty()
+            || name.is_some_and(|name| {
+                let name = normalize_name(name);
+                self.attachment_names.iter().all(|term| name.contains(term))
+            })
     }
 
     pub fn filter_rooms(&self, mut rooms: Vec<Room>) -> Vec<Room> {

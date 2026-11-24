@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    archive::{PublishedRoom, hash},
+    archive::{Attachment, PublishedRoom, hash},
     matrix::{Event, EventStatus, RoomInfo},
 };
 
@@ -70,6 +70,8 @@ pub struct Message {
     pub reply_to: Option<OwnedEventId>,
     pub edited: bool,
     pub attachment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_name: Option<String>,
 }
 
 impl Message {
@@ -166,6 +168,7 @@ struct Replacement {
     offset: u64,
     size: usize,
     attachment: bool,
+    attachment_name: Option<String>,
 }
 
 fn is_message(event: &Event) -> bool {
@@ -245,6 +248,10 @@ impl RoomRelations {
             let spool = self.spool.as_mut().unwrap();
             let text = sanitize(body(replacement));
             let attachment = is_attachment(&event.event_type, replacement);
+            let attachment_name = attachment
+                .then(|| Attachment::display_name(replacement))
+                .flatten()
+                .map(str::to_owned);
             let offset = spool.stream_position()?;
             spool.write_all(text.as_bytes())?;
             self.replacements
@@ -255,6 +262,7 @@ impl RoomRelations {
                     time: event.origin_server_ts,
                     sender: event.sender,
                     attachment,
+                    attachment_name,
                     kind: event.event_type,
                     offset,
                     size: text.len(),
@@ -268,7 +276,7 @@ pub fn visit(
     archive: &Path,
     scratch: &Path,
     room: &PublishedRoom,
-    check: impl Fn() -> Result<()>,
+    mut check: impl FnMut() -> Result<()>,
     mut document: impl FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let mut relations = RoomRelations::default();
@@ -311,6 +319,7 @@ pub fn visit(
         let mut reply_to = None;
         let mut edited = false;
         let mut attachment = false;
+        let mut attachment_name = None;
         if event.status == EventStatus::Readable {
             let content = &event.raw["content"];
             if let Some(Relation {
@@ -330,9 +339,13 @@ pub fn visit(
                 text = String::from_utf8(bytes)?;
                 edited = true;
                 attachment = replacement.attachment;
+                attachment_name = replacement.attachment_name;
             } else {
                 text = sanitize(body(content));
                 attachment = is_attachment(&event.event_type, content);
+                if attachment {
+                    attachment_name = Attachment::display_name(content).map(str::to_owned);
+                }
             }
         }
         document(Message {
@@ -346,6 +359,7 @@ pub fn visit(
             reply_to,
             edited,
             attachment,
+            attachment_name,
         })
     })
 }

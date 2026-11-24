@@ -5,7 +5,7 @@ mod query;
 mod xapian;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     ops::ControlFlow,
@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
-use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
@@ -30,7 +30,8 @@ pub use project::{Message, Room};
 pub(crate) use query::SearchQuery;
 use xapian::{Order, Query, Transaction};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
 const METADATA: &str = "matrix_export";
 const PAGE_SIZE: u32 = 50;
 
@@ -50,6 +51,15 @@ impl From<&PublishedArchive> for Catalog {
             account: snapshot.account.clone(),
             homeserver: snapshot.homeserver.clone(),
         }
+    }
+}
+
+impl Catalog {
+    fn matches(&self, snapshot: &PublishedArchive, allow_legacy: bool) -> bool {
+        (self.version == VERSION || (allow_legacy && self.version == LEGACY_VERSION))
+            && self.source == snapshot.run_id
+            && self.account == snapshot.account
+            && self.homeserver == snapshot.homeserver
     }
 }
 
@@ -291,7 +301,11 @@ fn cleanup(path: &Path, active: Pointer) -> Result<()> {
     Ok(())
 }
 
-fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>> {
+fn index_for(
+    root: &Path,
+    expected: &PublishedArchive,
+    allow_legacy: bool,
+) -> Result<Option<Pointer>> {
     let path = index_root(root);
     let Some(current) = pointer(&path).unwrap_or(None) else {
         return Ok(None);
@@ -309,12 +323,12 @@ fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>
         catalog.account == expected.account && catalog.homeserver == expected.homeserver,
         "Xapian index belongs to a different account or homeserver"
     );
-    Ok((catalog == Catalog::from(expected)).then_some(current))
+    Ok(catalog.matches(expected, allow_legacy).then_some(current))
 }
 
 pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
     ensure!(
-        index_for(root, snapshot)?.is_some(),
+        index_for(root, snapshot, true)?.is_some(),
         "search index is missing or stale; run ./matrix-export index rebuild before archive compaction"
     );
     Ok(())
@@ -326,7 +340,7 @@ pub fn ensure_current(
     interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
     let path = writer_root(archive.root())?;
-    match index_for(archive.root(), snapshot)? {
+    match index_for(archive.root(), snapshot, false)? {
         Some(active) => cleanup(&path, active),
         None => rebuild(archive.root(), &path, snapshot, interrupted).map(|_| ()),
     }
@@ -344,7 +358,7 @@ pub fn advance_to(
     let root = archive.root();
     let path = writer_root(root)?;
     if let Some(previous) = previous
-        && let Some(active) = index_for(root, previous)?
+        && let Some(active) = index_for(root, previous, false)?
         && (archive.managed()
             || (archive.has_index_base(previous)? && archive.has_index_base(current)?))
     {
@@ -441,17 +455,18 @@ fn delta_room(
 pub struct Reader {
     db: xapian::Reader,
     _lease: File,
+    legacy_archive: Option<(PathBuf, PublishedArchive)>,
     pub revision: Revision,
 }
 
 impl Reader {
     pub fn open(root: &Path, account: Option<&str>) -> Result<Self> {
         let snapshot = require_snapshot(root, account)?;
-        Self::open_snapshot(root, &snapshot)
+        Self::open_snapshot(root, snapshot)
             .context("local index unavailable; run ./matrix-export index rebuild")
     }
 
-    fn open_snapshot(root: &Path, snapshot: &PublishedArchive) -> Result<Self> {
+    fn open_snapshot(root: &Path, snapshot: PublishedArchive) -> Result<Self> {
         archive::verify_private_dir(root)?;
         archive::verify_private_dir(&root.join(".export"))?;
         let path = index_root(root);
@@ -478,13 +493,15 @@ impl Reader {
             let db = xapian::Reader::open(&db_path)?;
             let state = db.state(METADATA)?;
             let catalog: Catalog = serde_json::from_slice(&state.value)?;
+            let legacy = catalog.version == LEGACY_VERSION;
             ensure!(
-                catalog == Catalog::from(snapshot),
+                catalog.matches(&snapshot, true),
                 "search index is stale, incompatible, or belongs to another archive"
             );
             return Ok(Self {
                 db,
                 _lease: lease,
+                legacy_archive: legacy.then(|| (root.to_owned(), snapshot)),
                 revision: Revision {
                     generation: current.generation,
                     native: state.revision,
@@ -613,6 +630,7 @@ impl Reader {
         };
         let mut terms = vec![MESSAGE];
         terms.extend(room_term.as_deref());
+        let mut legacy_names = BTreeMap::new();
         const BATCH: u32 = 512;
         let mut upper = query
             .upper
@@ -637,14 +655,37 @@ impl Reader {
             let last = batch.len() < BATCH as usize;
             for message in batch {
                 let key = message.sort_key();
-                if key != upper {
-                    upper = key;
-                    if (!room_filter || rooms.contains_key(&message.room_id))
-                        && query.matches_sender(&message, &rooms)
-                        && visit(message)?.is_break()
-                    {
-                        return Ok(());
-                    }
+                if key == upper {
+                    continue;
+                }
+                upper = key;
+                if (room_filter && !rooms.contains_key(&message.room_id))
+                    || (query.attachments_only && !message.attachment)
+                    || !query.matches_sender(&message, &rooms)
+                {
+                    continue;
+                }
+                let name = if !query.attachment_names.is_empty()
+                    && let Some((root, snapshot)) = &self.legacy_archive
+                {
+                    let names = match legacy_names.entry(message.room_id.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let names = legacy_attachment_names(
+                                root,
+                                snapshot,
+                                entry.key(),
+                                &mut checkpoint,
+                            )?;
+                            entry.insert(names)
+                        }
+                    };
+                    names.get(&message.event_id).map(String::as_str)
+                } else {
+                    message.attachment_name.as_deref()
+                };
+                if query.matches_attachment_name(name) && visit(message)?.is_break() {
+                    return Ok(());
                 }
             }
             if last {
@@ -741,6 +782,28 @@ impl Reader {
         rows.truncate(PAGE_SIZE as usize);
         Ok((rows, more))
     }
+}
+
+fn legacy_attachment_names(
+    root: &Path,
+    snapshot: &PublishedArchive,
+    room: &RoomId,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<BTreeMap<OwnedEventId, String>> {
+    let room = snapshot
+        .rooms
+        .iter()
+        .find(|entry| entry.room.id == room)
+        .context("indexed room is unavailable in the local archive")?;
+    let scratch = tempfile::tempdir()?;
+    let mut names = BTreeMap::new();
+    project::visit(root, scratch.path(), room, checkpoint, |message| {
+        if let Some(name) = message.attachment_name {
+            names.insert(message.event_id, name);
+        }
+        Ok(())
+    })?;
+    Ok(names)
 }
 
 #[cfg(test)]

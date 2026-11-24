@@ -81,7 +81,7 @@ enum Command {
         #[arg(
             long,
             default_value = "",
-            help = "Search message text with optional from:, date:, and room: filters"
+            help = "Search message text with optional from:, date:, room:, and attachment: filters"
         )]
         query: String,
         #[arg(long, help = "Expand threads and sort by their latest message")]

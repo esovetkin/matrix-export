@@ -211,7 +211,17 @@ fn publish(root: &Path, include_new: bool) {
     main[5]["type"] = json!("m.room.encrypted");
     main[5]["status"] = json!("undecryptable");
     main[5]["raw"]["content"] = json!({"ciphertext": "private sentinel ciphertext"});
-    main[6]["raw"]["content"] = json!({"msgtype": "m.image", "url": "mxc://example.test/image"});
+    main[6]["raw"]["content"] = json!({
+        "msgtype": "m.image", "filename": "Status Diagram.png", "url": "mxc://example.test/image"
+    });
+    main.push(event(MAIN, "$report", BOB, 10_081, "draft"));
+    let mut report_edit = event(MAIN, "$report-edit", BOB, 10_082, "* roadmap report");
+    relation(&mut report_edit, "m.replace", "$report");
+    report_edit["raw"]["content"]["m.new_content"] = json!({
+        "msgtype": "m.file", "filename": "Quarterly Plan.pdf",
+        "body": "roadmap report", "url": "mxc://example.test/report"
+    });
+    main.push(report_edit);
     if include_new {
         main.push(event(MAIN, "$new", ACCOUNT, 50_000, "review plan new"));
     }
@@ -758,6 +768,68 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     );
     assert_eq!(client.get(MAIN, "$attachment")["has_attachment"], true);
     assert_eq!(client.get(MAIN, "$attachment")["body"], "[Attachment]");
+    for (query, expected) in [
+        ("attachment:", &["$report", "$attachment"][..]),
+        (
+            "ATTACHMENT: and roadmap room:project from:bob date:@10",
+            &["$report"][..],
+        ),
+        ("attachment: review", &[][..]),
+        ("attachment: room:absent", &[][..]),
+        (
+            r#"AtTaChMeNt:"QUARTERLY PLAN" AND roadmap room:project"#,
+            &["$report"][..],
+        ),
+        ("attachment:diagram.png", &["$attachment"][..]),
+        ("attachment:roadmap", &[][..]),
+        ("attachment:plan attachment:.pdf", &["$report"][..]),
+    ] {
+        let page = client.search(query, 10, None);
+        assert_eq!(
+            ids(&page)
+                .into_iter()
+                .map(|(_, event)| event)
+                .collect::<Vec<_>>(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["has_attachment"] == true)
+        );
+        for flags in [&[][..], &["--threads", "--stream"][..]] {
+            let result = cli_output(
+                matrix_export(&config)
+                    .args(["search", "--query", query])
+                    .args(flags),
+            );
+            let rows: Vec<Value> = result
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .flat_map(|line| serde_json::from_slice::<Vec<Value>>(line).unwrap())
+                .collect();
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row["event_id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{query} {flags:?}"
+            );
+        }
+    }
+    for query in [
+        r#"attachment:"missing quote"#,
+        "attachment: OR review",
+        "review AND attachment: AND",
+    ] {
+        failure(
+            client.call("search_messages", json!({"query": query})),
+            "invalid_query",
+        );
+    }
     let long = client.get(MAIN, "$long");
     assert_eq!(long["body_truncated"], true);
     let body = long["body"].as_str().unwrap();

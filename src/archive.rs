@@ -228,6 +228,13 @@ impl Attachment {
             .unwrap_or_default()
     }
 
+    pub(crate) fn display_name(content: &serde_json::Value) -> Option<&str> {
+        content
+            .get("filename")
+            .or_else(|| content.get("body"))
+            .and_then(serde_json::Value::as_str)
+    }
+
     pub fn from_event(event: &Event) -> Option<Self> {
         let content = Self::content(event);
         if event.event_type != "m.sticker"
@@ -243,11 +250,7 @@ impl Attachment {
             room_id: event.room_id.clone(),
             event_id: event.event_id.to_string(),
             source: Self::source_url(content).into(),
-            display_name: content
-                .get("filename")
-                .or_else(|| content.get("body"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            display_name: Self::display_name(content).map(str::to_owned),
             path: None,
             error: None,
         })

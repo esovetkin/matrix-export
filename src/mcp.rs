@@ -45,7 +45,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
-    /// Xapian text and optional room:, from:, and date: filters. Empty lists recent messages.
+    /// Xapian text and optional room:, from:, date:, and attachment: filters.
+    /// Use attachment:<name> for a case-insensitive filename substring or attachment: for any attachment.
+    /// Empty lists recent messages.
     #[schemars(length(max = 4096))]
     query: String,
     /// Number of messages, 1–50. Defaults to 20.
@@ -170,7 +172,7 @@ impl ToolError {
             Self::InvalidArguments => ("invalid_arguments", "Check the limit or Matrix IDs."),
             Self::InvalidQuery => (
                 "invalid_query",
-                "Check the text and room:, from:, or date: query syntax.",
+                "Check the text and room:, from:, date:, or attachment: query syntax.",
             ),
             Self::InvalidCursor => (
                 "invalid_cursor",
