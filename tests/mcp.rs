@@ -326,20 +326,58 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
 
 #[test]
 fn searches_both_occurrences_of_a_repeated_local_minute() {
+    assert_local_date_searches(
+        "Europe/Amsterdam",
+        &[
+            ("$before", "2026-10-25T00:29:59.999Z"),
+            ("$first", "2026-10-25T00:30:00Z"),
+            ("$between", "2026-10-25T01:00:00Z"),
+            ("$second", "2026-10-25T01:30:00Z"),
+            ("$after", "2026-10-25T01:31:00Z"),
+        ],
+        &[
+            ("2026-10-25 02:30", &["$second", "$between", "$first"]),
+            ("2026-10-25 02:30 +02:00", &["$first"]),
+            ("2026-10-25 02:30 +01:00", &["$second"]),
+        ],
+    );
+}
+
+#[test]
+fn searches_local_hours_across_half_hour_clock_changes() {
+    assert_local_date_searches(
+        "Australia/Lord_Howe",
+        &[
+            ("$april-before", "2026-04-04T13:59:59.999Z"),
+            ("$april-first", "2026-04-04T14:45:00Z"),
+            ("$april-second", "2026-04-04T15:15:00Z"),
+            ("$april-after", "2026-04-04T15:30:00Z"),
+            ("$october-before", "2026-10-03T15:29:59.999Z"),
+            ("$october-start", "2026-10-03T15:30:00Z"),
+            ("$october-message", "2026-10-03T15:45:00Z"),
+            ("$october-after", "2026-10-03T16:00:00Z"),
+        ],
+        &[
+            (
+                "2026-04-05 01:00..2026-04-05 01:59",
+                &["$april-second", "$april-first"],
+            ),
+            ("2026-04-05 1am", &["$april-second", "$april-first"]),
+            ("2026-04-05 2am", &["$april-after"]),
+            ("2026-10-04 1am", &["$october-before"]),
+            ("2026-10-04 2am", &["$october-message", "$october-start"]),
+        ],
+    );
+}
+
+fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &[(&str, &[&str])]) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let config = temp.path().join("export.toml");
     fs::write(&config, "output = \"archive\"\n").unwrap();
     let mut file = fs::File::create(root.join("room.jsonl")).unwrap();
-    let rows = [
-        ("$before", "2026-10-25T00:29:59.999Z"),
-        ("$first", "2026-10-25T00:30:00Z"),
-        ("$between", "2026-10-25T01:00:00Z"),
-        ("$second", "2026-10-25T01:30:00Z"),
-        ("$after", "2026-10-25T01:31:00Z"),
-    ];
-    for (id, timestamp) in rows {
+    for &(id, timestamp) in rows {
         let millis = chrono::DateTime::parse_from_rfc3339(timestamp)
             .unwrap()
             .timestamp_millis();
@@ -359,31 +397,29 @@ fn searches_both_occurrences_of_a_repeated_local_minute() {
     )
     .unwrap();
     cli(&config, &["index", "rebuild"]);
-    let amsterdam = || {
+    let local = || {
         let mut cmd = matrix_export(&config);
-        cmd.env("TZ", "Europe/Amsterdam");
+        cmd.env("TZ", timezone);
         cmd
     };
-    let mut client = Client::start(amsterdam());
-    for (date, expected) in [
-        ("2026-10-25 02:30", &["$second", "$between", "$first"][..]),
-        ("2026-10-25 02:30 +02:00", &["$first"][..]),
-        ("2026-10-25 02:30 +01:00", &["$second"][..]),
-    ] {
+    let mut client = Client::start(local());
+    for &(date, expected) in searches {
         let query = format!(r#"date:"{date}""#);
         let rows: Vec<Value> =
-            serde_json::from_slice(&cli_output(amsterdam().args(["search", "--query", &query])))
+            serde_json::from_slice(&cli_output(local().args(["search", "--query", &query])))
                 .unwrap();
         assert_eq!(
             rows.iter()
                 .map(|row| row["event_id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            expected
+            expected,
+            "{timezone} CLI date:{date}"
         );
         let page = client.search(&query, 10, None);
         assert_eq!(
             ids(&page).into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
-            expected
+            expected,
+            "{timezone} MCP date:{date}"
         );
     }
     client.finish();

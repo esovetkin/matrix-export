@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{
     DateTime, Datelike, Days, FixedOffset, Local, MappedLocalTime, Months, NaiveDate,
-    NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike,
+    NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Timelike,
 };
 
 #[derive(Default)]
@@ -73,18 +73,23 @@ fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> 
         |zone| now.with_timezone(&zone).naive_local(),
     );
     let (stamp, precision) = expression(input, reference)?;
-    let mut boundary = precision.boundary(stamp, end)?;
-    let mut elapsed = 0;
-    if end && precision >= Precision::Hour {
-        let start = precision.boundary(stamp, false)?;
-        elapsed = (boundary - start).num_milliseconds();
-        boundary = start;
+    let boundary = precision.boundary(stamp, end)?;
+    let resolve = |stamp| {
+        zone.as_ref().map_or_else(
+            || resolve_local(&Local, stamp, end),
+            |zone| resolve_local(zone, stamp, end),
+        )
+    };
+    if precision < Precision::Hour {
+        return resolve(boundary);
     }
-    let instant = zone.as_ref().map_or_else(
-        || resolve_local(&Local, boundary, end),
-        |zone| resolve_local(zone, boundary, end),
-    )?;
-    instant.checked_add(elapsed)
+    let opposite = precision.boundary(stamp, !end)?;
+    let width = (boundary - opposite).num_seconds().abs();
+    let instant = (0..width).find_map(|skip| {
+        let seconds = if end { -1 - skip } else { skip };
+        resolve(boundary.checked_add_signed(TimeDelta::seconds(seconds))?)
+    })?;
+    instant.checked_add(i64::from(end) * 1000)
 }
 
 fn time_zone(text: &str) -> Option<FixedOffset> {
@@ -107,13 +112,19 @@ fn time_zone(text: &str) -> Option<FixedOffset> {
 }
 
 fn resolve_local(zone: &impl TimeZone, stamp: NaiveDateTime, end: bool) -> Option<i64> {
-    let instant = match zone.from_local_datetime(&stamp) {
-        MappedLocalTime::Single(instant) => instant,
-        MappedLocalTime::Ambiguous(first, second) if end => first.max(second),
-        MappedLocalTime::Ambiguous(first, second) => first.min(second),
+    let candidates = match zone.from_local_datetime(&stamp) {
+        MappedLocalTime::Single(instant) => [Some(instant), None],
+        MappedLocalTime::Ambiguous(first, second) => [Some(first), Some(second)],
         MappedLocalTime::None => return None,
     };
-    Some(instant.timestamp_millis())
+    candidates
+        .into_iter()
+        .flatten()
+        .filter(|instant| {
+            zone.offset_from_utc_datetime(&instant.naive_utc()).fix() == instant.offset().fix()
+        })
+        .map(|instant| instant.timestamp_millis())
+        .reduce(|a, b| if end { a.max(b) } else { a.min(b) })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
