@@ -32,6 +32,11 @@ struct Args {
     include_media: bool,
     #[arg(long)]
     non_interactive: bool,
+    #[arg(
+        long,
+        help = "Rescan the full accessible history instead of updating the existing archive"
+    )]
+    full: bool,
 }
 
 fn main() -> ExitCode {

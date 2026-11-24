@@ -26,6 +26,15 @@ pub enum Membership {
 }
 
 impl Membership {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Joined => "joined",
+            Self::Left => "left",
+            Self::Invited => "invited",
+            Self::Knocked => "knocked",
+        }
+    }
+
     pub fn accessible(self) -> bool {
         matches!(self, Self::Joined | Self::Left)
     }
@@ -80,9 +89,9 @@ pub async fn inventory(client: &Client) -> Result<(Vec<RoomInfo>, String), SdkEr
     Ok((rooms, sync.next_batch))
 }
 
-pub async fn messages(room: &Room, cursor: Option<&str>) -> Result<Messages, SdkError> {
+pub async fn messages(room: &Room, cursor: Option<&str>, limit: u32) -> Result<Messages, SdkError> {
     let mut options = MessagesOptions::backward().from(cursor);
-    options.limit = uint!(100);
+    options.limit = limit.into();
     room.messages(options).await
 }
 

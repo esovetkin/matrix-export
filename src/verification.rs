@@ -86,7 +86,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     };
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     assert!(Archive::open(&root, USER, SERVER).is_err());
-    let run = archive.start(&rooms, false).unwrap();
+    let run = archive.start(&rooms, false, false).unwrap();
     assert!(
         archive
             .commit_page(
@@ -107,8 +107,8 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     drop(archive);
 
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    assert!(archive.start(&[], true).is_err());
-    let resumed = archive.start(&[], false).unwrap();
+    assert!(archive.start(&[], true, false).is_err());
+    let resumed = archive.start(&[], false, false).unwrap();
     assert_eq!(resumed.id, run.id);
     let progress = archive
         .rooms(&run)
@@ -163,7 +163,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     db.execute("UPDATE runs SET published = 0", []).unwrap();
     drop(db);
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    let fresh = archive.start(&rooms[..1], false).unwrap();
+    let fresh = archive.start(&rooms[..1], false, true).unwrap();
     assert_ne!(fresh.id, run.id);
     let mut redaction = raw_message("$redaction", 300, USER);
     redaction["type"] = json!("m.room.redaction");
@@ -235,7 +235,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
         membership: Membership::Joined,
     }];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let initial = archive.start(&rooms, false).unwrap();
+    let initial = archive.start(&rooms, false, false).unwrap();
     archive
         .commit_page(&initial, &room, &[placeholder], None)
         .unwrap();
@@ -269,7 +269,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
     assert_eq!(record.event_id.as_str(), "$encrypted");
     assert_eq!(record.status, EventStatus::Readable);
     assert_eq!(record.raw["content"]["body"], "old plaintext");
-    let next = archive.start(&rooms, false).unwrap();
+    let next = archive.start(&rooms, false, false).unwrap();
     archive.commit_page(&next, &room, &[record], None).unwrap();
     let new_manifest = archive.publish(&next, None).unwrap();
     assert!(!new_manifest.partial());
@@ -304,6 +304,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         homeserver: Some("http://localhost/".parse().unwrap()),
         include_media: false,
         non_interactive: true,
+        full: false,
     };
     let state_dir = dir.path().join("state");
     let auth = Auth::open_at(&args, state_dir.clone(), false).unwrap();
@@ -494,7 +495,7 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     let rooms = [room("!room:example.test", Membership::Joined)];
     let id = &rooms[0].id;
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false).unwrap();
+    let run = archive.start(&rooms, false, false).unwrap();
     let stale = Event::from_raw(id, raw_message("$stale", 200, "@bob:example.test"))
         .unwrap()
         .unwrap();
@@ -526,7 +527,7 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
             }),
         ),
     ]);
-    crate::export::scan_room(&mut archive, &run, &mut progress, None, |cursor| {
+    crate::export::scan_room(&mut archive, &run, &mut progress, None, |cursor, _| {
         let (expected, response) = responses.pop_front().unwrap();
         assert_eq!(cursor.as_deref(), expected);
         ready(response)
@@ -572,7 +573,7 @@ async fn archives_requested_media_and_reports_failures() {
     let rooms = [room("!media:example.test", Membership::Joined)];
     let id = &rooms[0].id;
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, true).unwrap();
+    let run = archive.start(&rooms, true, false).unwrap();
 
     let bytes = b"attachment contents";
     let mut clear = Cursor::new(bytes);
@@ -674,7 +675,7 @@ fn detects_missing_thread_replies_and_deduplicates_backfill() {
     let rooms = [room("!thread:example.test", Membership::Joined)];
     let id = &rooms[0].id;
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false).unwrap();
+    let run = archive.start(&rooms, false, false).unwrap();
     let mut parent = raw_message("$root", 10, "@alice:example.test");
     parent["unsigned"] = json!({"m.relations":{"m.thread":{"count":2}}});
     let reply = |event_id, timestamp| {
@@ -710,18 +711,18 @@ async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
         room("!empty:example.test", Membership::Left),
     ];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false).unwrap();
+    let run = archive.start(&rooms, false, false).unwrap();
     let mut progress = archive.rooms(&run).unwrap().into_iter();
     let mut blocked = progress.next().unwrap();
     let mut empty = progress.next().unwrap();
-    crate::export::scan_room(&mut archive, &run, &mut blocked, None, |_| {
+    crate::export::scan_room(&mut archive, &run, &mut blocked, None, |_, _| {
         let forbidden =
             serde_json::from_value(json!({"errcode":"M_FORBIDDEN", "error":"fixture"})).unwrap();
         ready(Err(sdk_error(403, forbidden)))
     })
     .await
     .unwrap();
-    crate::export::scan_room(&mut archive, &run, &mut empty, None, |_| {
+    crate::export::scan_room(&mut archive, &run, &mut empty, None, |_, _| {
         ready(Ok(Messages::default()))
     })
     .await
@@ -734,4 +735,137 @@ async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
         Some("Matrix HTTP 403 (M_FORBIDDEN)")
     );
     assert_eq!(manifest.rooms[1].status, "empty");
+}
+
+#[tokio::test]
+async fn incremental_run_migrates_v1_and_stops_at_the_published_boundary() {
+    use std::future::ready;
+
+    use matrix_sdk::{deserialized_responses::TimelineEvent, room::Messages};
+
+    const USER: &str = "@alice:example.test";
+    const SERVER: &str = "https://example.test/";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let rooms = [room("!incremental:example.test", Membership::Joined)];
+    let id = &rooms[0].id;
+    let raw = |event_id, ts| raw_message(event_id, ts, USER);
+    let event = |event_id, ts| Event::from_raw(id, raw(event_id, ts)).unwrap().unwrap();
+    let timeline = |value: Value| {
+        TimelineEvent::from_plaintext(Raw::from_json_string(value.to_string()).unwrap())
+    };
+
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let original = archive.start(&rooms, false, false).unwrap();
+    archive
+        .commit_page(
+            &original,
+            id,
+            &[event("$old", 10), event("$boundary", 20)],
+            None,
+        )
+        .unwrap();
+    archive.publish(&original, None).unwrap();
+    let old_manifest = read_json(&root.join("manifest.json"));
+    let old_path = root.join(
+        summary(&old_manifest, id.as_str())["path"]
+            .as_str()
+            .unwrap(),
+    );
+    drop(archive);
+
+    let db = rusqlite::Connection::open(root.join(".export/staging.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE runs DROP COLUMN base_run_id;
+                      ALTER TABLE runs DROP COLUMN full_scan;
+                      PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let incremental = archive.start(&rooms, false, false).unwrap();
+    assert_eq!(
+        archive
+            .previous_boundary(&incremental, &rooms[0])
+            .unwrap()
+            .as_deref(),
+        Some("$boundary")
+    );
+    assert_eq!(
+        archive
+            .previous_boundary(&incremental, &room(id.as_str(), Membership::Left))
+            .unwrap(),
+        None
+    );
+    assert!(archive.start(&rooms, false, true).is_err());
+    archive
+        .commit_page(
+            &incremental,
+            id,
+            &[event("$discarded-cursor-page", 35)],
+            Some("expired"),
+        )
+        .unwrap();
+
+    drop(archive);
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let resumed = archive.start(&rooms, false, false).unwrap();
+    assert_eq!(resumed.id, incremental.id);
+    let mut progress = archive.rooms(&resumed).unwrap().remove(0);
+    let mut redaction = raw("$redaction", 30);
+    redaction["type"] = json!("m.room.redaction");
+    redaction["content"] = json!({"redacts": "$old"});
+    let mut requests = 0;
+    crate::export::scan_room(
+        &mut archive,
+        &resumed,
+        &mut progress,
+        None,
+        |cursor, limit| {
+            requests += 1;
+            if requests == 1 {
+                assert_eq!(cursor.as_deref(), Some("expired"));
+                assert_eq!(limit, 100);
+                return ready(Err(sdk_error(400, ErrorKind::InvalidParam)));
+            }
+            assert_eq!(requests, 2, "the previous boundary must stop pagination");
+            assert_eq!(cursor.as_deref(), None);
+            assert_eq!(limit, 20);
+            ready(Ok(Messages {
+                chunk: vec![
+                    timeline(raw("$new", 40)),
+                    timeline(redaction.clone()),
+                    timeline(raw("$boundary", 20)),
+                ],
+                end: Some("more-old-history".into()),
+                ..Default::default()
+            }))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(requests, 2);
+    let published = archive.publish(&resumed, None).unwrap();
+    assert!(!published.partial());
+    let manifest = read_json(&root.join("manifest.json"));
+    assert_eq!(manifest["base_run_id"], original.id);
+    let path = root.join(summary(&manifest, id.as_str())["path"].as_str().unwrap());
+    let lines = json_lines(&path);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["$old", "$boundary", "$redaction", "$new"]
+    );
+    assert_eq!(lines[0]["status"], "redacted");
+    assert_eq!(json_lines(&old_path)[0]["status"], "readable");
+
+    let full = archive.start(&rooms, false, true).unwrap();
+    assert_eq!(archive.previous_boundary(&full, &rooms[0]).unwrap(), None);
+    archive
+        .commit_page(&full, id, &[event("$new", 40)], None)
+        .unwrap();
+    assert_eq!(archive.publish(&full, None).unwrap().rooms[0].events, 1);
 }

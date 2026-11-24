@@ -699,6 +699,7 @@ mod tests {
             homeserver: Some("https://example.test/".parse().unwrap()),
             include_media: false,
             non_interactive: true,
+            full: false,
         };
         let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();
         let error = auth.connect(false).await.unwrap_err();
@@ -720,6 +721,7 @@ mod tests {
             homeserver: Some("https://example.test/".parse().unwrap()),
             include_media: false,
             non_interactive: true,
+            full: false,
         };
         let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();
         let store_id = uuid::Uuid::new_v4();

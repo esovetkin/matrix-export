@@ -17,7 +17,8 @@ use crate::matrix::{Event, EventStatus, RoomInfo};
 const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
-    include_media INTEGER NOT NULL, started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0
+    include_media INTEGER NOT NULL, started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0,
+    base_run_id TEXT, full_scan INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE rooms (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, info TEXT NOT NULL,
@@ -42,7 +43,7 @@ CREATE TABLE media (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, record TEXT NOT NULL,
     PRIMARY KEY(run_id, room_id, event_id)
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 ";
 
 pub fn private_dir(path: &Path) -> Result<()> {
@@ -105,6 +106,8 @@ pub struct Run {
     pub id: String,
     pub include_media: bool,
     started: i64,
+    base_run_id: Option<String>,
+    full_scan: bool,
 }
 
 pub struct RoomProgress {
@@ -129,6 +132,7 @@ pub struct Attachment {
 pub struct Manifest {
     format_version: u32,
     pub run_id: String,
+    base_run_id: Option<String>,
     account: String,
     homeserver: String,
     started_at_ms: i64,
@@ -168,6 +172,7 @@ pub struct Archive {
     homeserver: String,
     db: Connection,
     _lock: File,
+    published_run_id: Option<String>,
 }
 
 impl Archive {
@@ -185,7 +190,16 @@ impl Archive {
                 transaction.execute_batch(SCHEMA)?;
                 transaction.commit()?;
             }
-            1 => {}
+            1 => {
+                let transaction = db.transaction()?;
+                transaction.execute_batch(
+                    "ALTER TABLE runs ADD COLUMN base_run_id TEXT;
+                     ALTER TABLE runs ADD COLUMN full_scan INTEGER NOT NULL DEFAULT 0;
+                     PRAGMA user_version = 2;",
+                )?;
+                transaction.commit()?;
+            }
+            2 => {}
             _ => bail!("unsupported staging database version {version}"),
         }
         let previous: Option<(String, String)> = db
@@ -204,7 +218,7 @@ impl Archive {
                 "archive belongs to a different account or homeserver"
             );
         }
-        if let Some(published) = published {
+        let published_run_id = if let Some(published) = published {
             ensure!(
                 published["account"] == account && published["homeserver"] == homeserver,
                 "manifest belongs to a different account or homeserver"
@@ -212,26 +226,39 @@ impl Archive {
             let id = published["run_id"]
                 .as_str()
                 .context("manifest is missing its run ID")?;
-            db.execute("UPDATE runs SET published = 1 WHERE id = ?1", [id])?;
-        }
+            let updated = db.execute("UPDATE runs SET published = 1 WHERE id = ?1", [id])?;
+            (updated > 0).then(|| id.to_owned())
+        } else {
+            None
+        };
         Ok(Self {
             root: root.to_owned(),
             account: account.into(),
             homeserver: homeserver.into(),
             db,
             _lock: lock,
+            published_run_id,
         })
     }
 
-    pub fn start(&mut self, inventory: &[RoomInfo], include_media: bool) -> Result<Run> {
+    pub fn start(
+        &mut self,
+        inventory: &[RoomInfo],
+        include_media: bool,
+        full_scan: bool,
+    ) -> Result<Run> {
         let pending = self.db.query_row(
-            "SELECT id, include_media, started FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
-            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)? }),
+            "SELECT id, include_media, started, base_run_id, full_scan FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
+            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)?, base_run_id: row.get(3)?, full_scan: row.get(4)? }),
         ).optional()?;
         if let Some(run) = pending {
             ensure!(
                 run.include_media == include_media,
                 "rerun with the original --include-media setting to resume"
+            );
+            ensure!(
+                run.full_scan == full_scan,
+                "rerun with the original --full setting to resume"
             );
             return Ok(run);
         }
@@ -239,11 +266,17 @@ impl Archive {
             id: uuid::Uuid::new_v4().to_string(),
             include_media,
             started: now()?,
+            base_run_id: if full_scan {
+                None
+            } else {
+                self.published_run_id.clone()
+            },
+            full_scan,
         };
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO runs (id, account, homeserver, include_media, started) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run.id, self.account, self.homeserver, run.include_media, run.started],
+            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![run.id, self.account, self.homeserver, run.include_media, run.started, run.base_run_id, run.full_scan],
         )?;
         for room in inventory {
             tx.execute(
@@ -251,6 +284,7 @@ impl Archive {
                 params![run.id, room.id.as_str(), serde_json::to_string(room)?],
             )?;
         }
+        seed_history(&tx, &run, None)?;
         tx.commit()?;
         Ok(run)
     }
@@ -279,6 +313,24 @@ impl Archive {
         Ok(())
     }
 
+    pub fn previous_boundary(&self, run: &Run, room: &RoomInfo) -> Result<Option<String>> {
+        let Some(base) = &run.base_run_id else {
+            return Ok(None);
+        };
+        self.db
+            .query_row(
+                "SELECT e.event_id FROM events e
+             JOIN rooms r ON r.run_id = e.run_id AND r.room_id = e.room_id
+             WHERE e.run_id = ?1 AND e.room_id = ?2 AND r.done = 1 AND r.error IS NULL
+               AND json_extract(r.info, '$.membership') = ?3
+             ORDER BY e.timestamp DESC, e.event_id DESC LIMIT 1",
+                params![base, room.id.as_str(), room.membership.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn reset_room(&mut self, run: &Run, id: &OwnedRoomId) -> Result<()> {
         let tx = self.db.transaction()?;
         let values = params![run.id, id.as_str()];
@@ -294,7 +346,12 @@ impl Archive {
             "DELETE FROM seen_cursors WHERE run_id = ?1 AND room_id = ?2",
             values,
         )?;
+        tx.execute(
+            "DELETE FROM media WHERE run_id = ?1 AND room_id = ?2",
+            values,
+        )?;
         tx.execute("UPDATE rooms SET cursor = NULL, done = 0, restarted = 1 WHERE run_id = ?1 AND room_id = ?2", values)?;
+        seed_history(&tx, run, Some(id.as_str()))?;
         tx.commit()?;
         Ok(())
     }
@@ -396,7 +453,7 @@ impl Archive {
         Ok(relative)
     }
 
-    pub fn publish(&self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
+    pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
         let run_dir = self.root.join("runs").join(&run.id);
         private_dir(&run_dir.join("rooms"))?;
         let mut summaries = Vec::new();
@@ -456,7 +513,8 @@ impl Archive {
             let relative = format!("runs/{}/media.jsonl", run.id);
             self.write_rows(
                 &self.root.join(&relative),
-                "SELECT record FROM media WHERE run_id = ?1 ORDER BY room_id, event_id",
+                "SELECT m.record FROM media m JOIN events e USING (run_id, room_id, event_id)
+                 WHERE m.run_id = ?1 AND e.rank = 1 ORDER BY m.room_id, m.event_id",
                 [&run.id],
             )?;
             Some(relative)
@@ -466,6 +524,7 @@ impl Archive {
         let manifest = Manifest {
             format_version: 1,
             run_id: run.id.clone(),
+            base_run_id: run.base_run_id.clone(),
             account: self.account.clone(),
             homeserver: self.homeserver.clone(),
             started_at_ms: run.started,
@@ -483,6 +542,7 @@ impl Archive {
         })?;
         self.db
             .execute("UPDATE runs SET published = 1 WHERE id = ?1", [&run.id])?;
+        self.published_run_id = Some(run.id.clone());
         Ok(manifest)
     }
 
@@ -503,6 +563,40 @@ impl Archive {
     }
 }
 
+fn seed_history(tx: &rusqlite::Transaction<'_>, run: &Run, room: Option<&str>) -> Result<()> {
+    let Some(base) = &run.base_run_id else {
+        return Ok(());
+    };
+    let values = params![run.id, base, room];
+    tx.execute(
+        "INSERT INTO events
+         SELECT ?1, e.room_id, e.event_id, e.timestamp, e.rank, e.record
+         FROM events e JOIN rooms r ON r.run_id = ?1 AND r.room_id = e.room_id
+         WHERE e.run_id = ?2 AND (?3 IS NULL OR e.room_id = ?3)
+           AND json_extract(r.info, '$.membership') IN ('joined', 'left')",
+        values,
+    )?;
+    tx.execute(
+        "INSERT INTO redactions
+         SELECT ?1, d.room_id, d.target
+         FROM redactions d JOIN rooms r ON r.run_id = ?1 AND r.room_id = d.room_id
+         WHERE d.run_id = ?2 AND (?3 IS NULL OR d.room_id = ?3)
+           AND json_extract(r.info, '$.membership') IN ('joined', 'left')",
+        values,
+    )?;
+    if run.include_media {
+        tx.execute(
+            "INSERT INTO media
+             SELECT ?1, m.room_id, m.event_id, m.record
+             FROM media m JOIN events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
+             WHERE m.run_id = ?2 AND (?3 IS NULL OR m.room_id = ?3)
+               AND e.rank = 1 AND json_extract(m.record, '$.path') IS NOT NULL",
+            values,
+        )?;
+    }
+    Ok(())
+}
+
 fn store_events(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -514,7 +608,7 @@ fn store_events(
         tx.execute(
             "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT DO UPDATE SET rank = excluded.rank, record = excluded.record
-                 WHERE excluded.rank > events.rank",
+                 WHERE excluded.rank >= events.rank",
             params![
                 run,
                 room,

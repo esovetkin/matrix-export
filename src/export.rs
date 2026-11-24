@@ -76,7 +76,7 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
         args.user.as_str(),
         client.homeserver().as_str(),
     )?;
-    let run = archive.start(&rooms, args.include_media)?;
+    let run = archive.start(&rooms, args.include_media, args.full)?;
     let old_server =
         matrix::retry(|| async { client.supported_versions().await.map_err(SdkError::from) })
             .await
@@ -152,9 +152,9 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
             &run,
             &mut progress,
             starting_token,
-            |cursor| {
+            |cursor, limit| {
                 let room = &room;
-                async move { matrix::messages(room, cursor.as_deref()).await }
+                async move { matrix::messages(room, cursor.as_deref(), limit).await }
             },
         )
         .await?;
@@ -195,7 +195,9 @@ async fn export(args: &Args, auth: &Auth, client: &Client) -> Result<bool> {
         eprintln!("{error}");
     }
     if undecryptable > 0 && args.non_interactive {
-        eprintln!("For additional key recovery options, rerun without --non-interactive.");
+        eprintln!(
+            "For additional key recovery options, rerun with --full and without --non-interactive."
+        );
     }
     println!(
         "{} · {messages} messages across {} rooms, {failed_rooms} partial or inaccessible, {skipped} skipped, {undecryptable} undecryptable events, {media_failures} attachment failures",
@@ -213,13 +215,19 @@ pub(crate) async fn scan_room<F, Fut>(
     mut fetch: F,
 ) -> Result<()>
 where
-    F: FnMut(Option<String>) -> Fut,
+    F: FnMut(Option<String>, u32) -> Fut,
     Fut: Future<Output = Result<Messages, SdkError>>,
 {
     let id = &progress.info.id;
+    let boundary = archive.previous_boundary(run, &progress.info)?;
     loop {
         let cursor = progress.cursor.as_deref().or(starting_token);
-        let page = match matrix::retry(|| fetch(cursor.map(str::to_owned))).await {
+        let limit = if boundary.is_some() && progress.cursor.is_none() {
+            20
+        } else {
+            100
+        };
+        let page = match matrix::retry(|| fetch(cursor.map(str::to_owned), limit)).await {
             Ok(page) => page,
             Err(error) if matrix::unknown_token(&error) => return Err(error.into()),
             Err(error)
@@ -240,12 +248,18 @@ where
                 return archive.room_error(run, id, "response contained an invalid timeline event");
             }
         };
-        if page.end.as_deref().is_some_and(|end| Some(end) == cursor)
-            || !archive.commit_page(run, id, &records, page.end.as_deref())?
+        let reached_boundary = boundary.as_deref().is_some_and(|boundary| {
+            records
+                .iter()
+                .any(|record| record.event_id.as_str() == boundary)
+        });
+        let next = if reached_boundary { None } else { page.end };
+        if next.as_deref().is_some_and(|end| Some(end) == cursor)
+            || !archive.commit_page(run, id, &records, next.as_deref())?
         {
             return archive.room_error(run, id, "homeserver repeated a pagination cursor");
         }
-        progress.cursor = page.end;
+        progress.cursor = next;
         if progress.cursor.is_none() {
             return Ok(());
         }
