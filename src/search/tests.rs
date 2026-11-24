@@ -257,6 +257,22 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
             messages: 6
         }
     );
+    let manifest = fs::read(copy.join("manifest.json")).unwrap();
+    let error = archive::require_staging_file(&copy).unwrap_err();
+    assert!(error.to_string().contains("staging baseline"));
+    assert!(!copy.join(".export/staging.sqlite3").exists());
+
+    let copied_writer = Archive::open(&copy, ACCOUNT, HOMESERVER).unwrap();
+    archive::require_staging_file(&copy).unwrap();
+    let copied_snapshot = copied_writer.published_snapshot().unwrap().unwrap();
+    let error = copied_writer
+        .require_incremental_base(&copied_snapshot)
+        .unwrap_err();
+    assert!(error.to_string().contains("staging baseline"));
+    drop(copied_writer);
+    archive.require_incremental_base(&snapshot).unwrap();
+    assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
+
     let reader = Reader::open(&copy, None).unwrap();
     assert_eq!(
         ids(&reader, &ROOM_ID),

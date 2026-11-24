@@ -30,6 +30,8 @@ Use `--include-media` to download attachments through Matrix. Downloads run one 
 
 Rerun the same command and options after Ctrl+C to resume. With an existing archive, repeat exports are incremental by default. The exporter saves the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history, and earlier snapshots remain available.
 
+A copy with `manifest.json` and `runs/` supports offline search after `matrix-export index rebuild`. For incremental sync, keep the matching `.export/staging.sqlite3` with the copy. If the database or its published run is missing, sync exits before publishing.
+
 ```sh
 matrix-export --non-interactive
 ```

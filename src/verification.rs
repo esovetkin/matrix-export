@@ -914,6 +914,14 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
             .unwrap()
             .is_some()
     );
+    let mut hits = Vec::new();
+    index
+        .visit_newest("original", |message| {
+            hits.push(message.room_id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(hits, [rooms[0].id.clone()]);
 }
 
 #[tokio::test]

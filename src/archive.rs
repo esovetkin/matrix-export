@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::matrix::{Event, EventStatus, RoomInfo};
 
+const STAGING_DB: &str = ".export/staging.sqlite3";
+const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
+
 const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
@@ -59,6 +62,14 @@ pub fn verify_private_dir(path: &Path) -> Result<()> {
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
         "{} must be a private directory (chmod 700)",
         path.display()
+    );
+    Ok(())
+}
+
+pub fn require_staging_file(root: &Path) -> Result<()> {
+    ensure!(
+        !root.join("manifest.json").try_exists()? || root.join(STAGING_DB).try_exists()?,
+        "{MISSING_INCREMENTAL_BASE}"
     );
     Ok(())
 }
@@ -306,7 +317,7 @@ impl Archive {
         let stage = root.join(".export");
         private_dir(&stage)?;
         let lock = lock(&stage.join("writer.lock"))?;
-        let mut db = Connection::open(stage.join("staging.sqlite3"))?;
+        let mut db = Connection::open(root.join(STAGING_DB))?;
         db.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
@@ -386,6 +397,14 @@ impl Archive {
             );
         }
         Ok(snapshot)
+    }
+
+    pub fn require_incremental_base(&self, snapshot: &PublishedArchive) -> Result<()> {
+        ensure!(
+            self.published_run_id.as_deref() == Some(snapshot.run_id.to_string().as_str()),
+            "{MISSING_INCREMENTAL_BASE}"
+        );
+        Ok(())
     }
 
     pub fn has_index_base(&self, snapshot: &PublishedArchive) -> Result<bool> {

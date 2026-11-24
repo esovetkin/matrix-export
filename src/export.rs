@@ -21,7 +21,9 @@ use serde_json::Value;
 
 use crate::{
     Args,
-    archive::{Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir},
+    archive::{
+        Archive, Attachment, RoomProgress, Run, SyncCheckpoint, private_dir, require_staging_file,
+    },
     auth::Auth,
     matrix::{self, Event},
     search,
@@ -31,6 +33,9 @@ const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
+    if !args.full {
+        require_staging_file(&args.output)?;
+    }
     let auth = Auth::open(args)?;
     run_with_auth(args, &auth, interrupted).await
 }
@@ -81,6 +86,9 @@ async fn export(
     )?;
     let previous = archive.published_snapshot()?;
     if let Some(previous) = &previous {
+        if !args.full {
+            archive.require_incremental_base(previous)?;
+        }
         search::ensure_current(&archive, previous, Some(interrupted))
             .context("indexing the existing archive")?;
     }
