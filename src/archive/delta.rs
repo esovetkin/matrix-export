@@ -250,7 +250,7 @@ pub(super) fn media_may_change(db: &Connection, run: &Run, previous: &Manifest) 
 }
 
 fn media_source(event: &Event) -> Option<serde_json::Value> {
-    let source: MediaSource = serde_json::from_value(event.raw["content"].clone()).ok()?;
+    let source = MediaSource::deserialize(Attachment::content(event)).ok()?;
     serde_json::to_value(source).ok()
 }
 

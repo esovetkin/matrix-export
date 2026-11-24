@@ -549,7 +549,7 @@ where
     let Some(mut attachment) = Attachment::from_event(event) else {
         return Ok(None);
     };
-    let content = &event.raw["content"];
+    let content = Attachment::content(event);
     const TOO_LARGE: &str = "attachment exceeds the 32 MiB limit";
     if content
         .pointer("/info/size")

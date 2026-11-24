@@ -27,15 +27,18 @@ const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory"
 const ATTACHMENT_EVENT: &str = "rank = 1 AND (
     json_extract(record, '$.type') = 'm.sticker'
     OR (json_extract(record, '$.type') = 'm.room.message'
-        AND json_extract(record, '$.raw.content.msgtype') IN ('m.image', 'm.video', 'm.audio', 'm.file'))
+        AND CASE WHEN json_extract(record, '$.raw.content.\"m.relates_to\".rel_type') = 'm.replace'
+            THEN json_extract(record, '$.raw.content.\"m.new_content\".msgtype')
+            ELSE json_extract(record, '$.raw.content.msgtype')
+        END IN ('m.image', 'm.video', 'm.audio', 'm.file'))
 )";
 
 fn attachment_page_sql() -> String {
     format!(
-        "SELECT room_id, event_id FROM events INDEXED BY event_attachments
+        "SELECT room_id, event_id FROM events INDEXED BY event_attachments_v2
          WHERE run_id = ?1 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
          UNION
-         SELECT room_id, event_id FROM events INDEXED BY event_attachments
+         SELECT room_id, event_id FROM events INDEXED BY event_attachments_v2
          WHERE run_id = ?4 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
          ORDER BY room_id, event_id LIMIT 128"
     )
@@ -177,8 +180,30 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    pub fn from_event(event: &Event) -> Option<Self> {
+    pub(crate) fn content(event: &Event) -> &serde_json::Value {
         let content = &event.raw["content"];
+        if event.event_type == "m.room.message"
+            && content
+                .pointer("/m.relates_to/rel_type")
+                .and_then(serde_json::Value::as_str)
+                == Some("m.replace")
+        {
+            &content["m.new_content"]
+        } else {
+            content
+        }
+    }
+
+    fn source_url(content: &serde_json::Value) -> &str {
+        content
+            .pointer("/file/url")
+            .or_else(|| content.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    }
+
+    pub fn from_event(event: &Event) -> Option<Self> {
+        let content = Self::content(event);
         if event.event_type != "m.sticker"
             && (event.event_type != "m.room.message"
                 || !matches!(
@@ -188,15 +213,10 @@ impl Attachment {
         {
             return None;
         }
-        let source = content
-            .pointer("/file/url")
-            .or_else(|| content.get("url"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
         Some(Self {
             room_id: event.room_id.clone(),
             event_id: event.event_id.to_string(),
-            source: source.into(),
+            source: Self::source_url(content).into(),
             display_name: content
                 .get("filename")
                 .or_else(|| content.get("body"))
@@ -471,8 +491,9 @@ impl Archive {
             None
         };
         db.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS event_attachments ON events(run_id, room_id, event_id)
-             WHERE {ATTACHMENT_EVENT}"
+            "CREATE INDEX IF NOT EXISTS event_attachments_v2 ON events(run_id, room_id, event_id)
+             WHERE {ATTACHMENT_EVENT};
+             DROP INDEX IF EXISTS event_attachments"
         ))?;
         let mut archive = Self {
             root: root.to_owned(),
@@ -938,7 +959,8 @@ impl Archive {
         ))?;
         let mut read_media = self.db.prepare_cached(&format!(
             "SELECT json_extract(record, '$.path') FROM {media}
-             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3"
+             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3
+                AND json_extract(record, '$.source') = ?4"
         ))?;
         loop {
             let mut rows = page.query(params![run.id, cursor.0, cursor.1, baseline])?;
@@ -951,8 +973,12 @@ impl Archive {
                     .query_row(values, |row| row.get::<_, String>(0))
                     .optional()?
                 {
+                    let event = serde_json::from_str::<Event>(&record)?;
+                    let source = Attachment::source_url(Attachment::content(&event));
                     let cached = read_media
-                        .query_row(values, |row| row.get::<_, Option<String>>(0))
+                        .query_row(params![run.id, key.0, key.1, source], |row| {
+                            row.get::<_, Option<String>>(0)
+                        })
                         .optional()?;
                     let needs_download = match cached {
                         None => true,
@@ -962,7 +988,7 @@ impl Archive {
                         }
                     };
                     if needs_download {
-                        candidates.push(serde_json::from_str(&record)?);
+                        candidates.push(event);
                     }
                 }
                 last = Some(key);
