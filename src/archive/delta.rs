@@ -22,10 +22,14 @@ PRAGMA user_version = 4;
 ";
 
 const VIEWS: &str = "
-CREATE TEMP VIEW inherited_rooms AS
-SELECT r.run_id, r.room_id FROM rooms r JOIN runs p ON p.id = r.run_id
-WHERE p.published = 0 AND (p.full_scan = 0 OR r.error IS NOT NULL)
+CREATE TEMP VIEW staged_rooms AS
+SELECT r.run_id, r.room_id, (p.full_scan = 0 OR r.error IS NOT NULL) AS inherits
+FROM rooms r JOIN runs p ON p.id = r.run_id
+WHERE p.published = 0
     AND json_extract(r.info, '$.membership') IN ('joined','left');
+
+CREATE TEMP VIEW inherited_rooms AS
+SELECT run_id, room_id FROM staged_rooms WHERE inherits;
 
 CREATE TEMP VIEW pending_room_events AS
 SELECT r.run_id, e.room_id, e.event_id, e.timestamp, e.rank, e.record, 1 AS inherited
@@ -35,11 +39,9 @@ WHERE NOT EXISTS (
         AND p.event_id = e.event_id AND p.rank >= e.rank
 )
 UNION ALL
-SELECT p.run_id, p.room_id, p.event_id, p.timestamp, p.rank, p.record, r.run_id IS NOT NULL
-FROM events p JOIN rooms candidate ON candidate.run_id = p.run_id AND candidate.room_id = p.room_id
-LEFT JOIN inherited_rooms r ON r.run_id = p.run_id AND r.room_id = p.room_id
-WHERE p.run_id <> 'current' AND json_extract(candidate.info, '$.membership') IN ('joined','left')
-    AND (r.run_id IS NULL OR NOT EXISTS (
+SELECT p.run_id, p.room_id, p.event_id, p.timestamp, p.rank, p.record, r.inherits
+FROM events p JOIN staged_rooms r USING (run_id, room_id)
+WHERE p.run_id <> 'current' AND (NOT r.inherits OR NOT EXISTS (
     SELECT 1 FROM events e WHERE e.run_id = 'current' AND e.room_id = p.room_id
         AND e.event_id = p.event_id AND e.rank > p.rank
 ));

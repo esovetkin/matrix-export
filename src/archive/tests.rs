@@ -800,3 +800,117 @@ async fn unchanged_sync_redownloads_missing_attachments_past_cached_results() {
         );
     }
 }
+
+#[test]
+fn attachment_pages_skip_text_without_scanning_or_sorting() {
+    use rusqlite::StatementStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let rooms = [info("!media:example.test")];
+    let room = &rooms[0];
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let baseline = archive.start(&rooms, true, false, None).unwrap();
+    archive.commit_page(&baseline, &room.id, &[], None).unwrap();
+    archive.publish(&baseline, None).unwrap();
+    archive
+        .db
+        .execute_batch("DROP INDEX event_attachments")
+        .unwrap();
+    let record = serde_json::to_string(&message(room, "$text", 1)).unwrap();
+    let fill = |archive: &Archive, first, last| {
+        archive.db.execute(
+            "WITH RECURSIVE numbers(n) AS (
+                 SELECT ?1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?2
+             )
+             INSERT INTO events SELECT 'current', ?3, printf('$text%05d', n), n, 1, ?4 FROM numbers",
+            params![first, last, room.id.as_str(), record],
+        ).unwrap();
+    };
+    fill(&archive, 1, 8192);
+    drop(archive);
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive.start(&rooms, true, false, None).unwrap();
+
+    for size in [8192, 32768] {
+        if size == 32768 {
+            fill(&archive, 8193, size);
+        }
+        let start = Instant::now();
+        assert!(archive.media_candidates(&run, None).unwrap().is_empty());
+        let elapsed = start.elapsed();
+        let mut page = archive.db.prepare(&attachment_page_sql()).unwrap();
+        assert!(
+            page.query(params![run.id, "", "", delta::CURRENT])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(page.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(page.get_status(StatementStatus::Sort), 0);
+        let steps = page.get_status(StatementStatus::VmStep);
+        assert!(steps < 128, "{steps} VM steps for {size} text events");
+        eprintln!(
+            "{size} text events: media candidates in {elapsed:?}, {steps} SQLite VM steps in the page query"
+        );
+    }
+}
+
+#[test]
+fn attachment_pages_use_effective_events_and_deduplicate_staged_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let rooms = [info("!media:example.test")];
+    let room = &rooms[0];
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let file = |id| attachment_event(room, id, json!({"url": "mxc://example.test/file"}));
+    let baseline = archive.start(&rooms, true, false, None).unwrap();
+    archive
+        .commit_page(
+            &baseline,
+            &room.id,
+            &[file("$duplicate"), file("$changed"), file("$hidden")],
+            None,
+        )
+        .unwrap();
+    archive.publish(&baseline, None).unwrap();
+
+    let next = archive.start(&rooms, true, false, None).unwrap();
+    let mut updated = file("$duplicate");
+    updated.raw["unsigned"] = json!({"age": 12});
+    let redaction = Event::from_raw(
+        &room.id,
+        json!({
+            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 2,
+            "type": "m.room.redaction", "content": {"redacts": "$hidden"}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let mut raw_sticker = message(room, "$sticker", 2).raw;
+    raw_sticker["type"] = json!("m.sticker");
+    raw_sticker["content"] = json!({"url": "mxc://example.test/sticker", "body": "Sticker"});
+    let sticker = Event::from_raw(&room.id, raw_sticker).unwrap().unwrap();
+    archive
+        .commit_page(
+            &next,
+            &room.id,
+            &[message(room, "$changed", 1), updated, redaction, sticker],
+            None,
+        )
+        .unwrap();
+
+    let candidates = archive.media_candidates(&next, None).unwrap();
+    let ids = candidates
+        .iter()
+        .map(|event| event.event_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["$duplicate", "$sticker"]);
+    assert_eq!(candidates[0].raw["unsigned"]["age"], 12);
+    let next_page = archive
+        .media_candidates(&next, Some((room.id.as_str(), "$duplicate")))
+        .unwrap();
+    assert_eq!(next_page.len(), 1);
+    assert_eq!(next_page[0].event_id.as_str(), "$sticker");
+}

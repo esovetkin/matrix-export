@@ -24,6 +24,23 @@ const STAGING_DB: &str = ".export/staging.sqlite3";
 const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
 const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory";
 
+const ATTACHMENT_EVENT: &str = "rank = 1 AND (
+    json_extract(record, '$.type') = 'm.sticker'
+    OR (json_extract(record, '$.type') = 'm.room.message'
+        AND json_extract(record, '$.raw.content.msgtype') IN ('m.image', 'm.video', 'm.audio', 'm.file'))
+)";
+
+fn attachment_page_sql() -> String {
+    format!(
+        "SELECT room_id, event_id FROM events INDEXED BY event_attachments
+         WHERE run_id = ?1 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
+         UNION
+         SELECT room_id, event_id FROM events INDEXED BY event_attachments
+         WHERE run_id = ?4 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
+         ORDER BY room_id, event_id LIMIT 128"
+    )
+}
+
 const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
@@ -453,6 +470,10 @@ impl Archive {
         } else {
             None
         };
+        db.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS event_attachments ON events(run_id, room_id, event_id)
+             WHERE {ATTACHMENT_EVENT}"
+        ))?;
         let mut archive = Self {
             root: root.to_owned(),
             account: account.into(),
@@ -909,26 +930,42 @@ impl Archive {
         let mut cursor = (room.to_owned(), event.to_owned());
         let events = self.event_table();
         let media = self.media_table();
-        let mut query = self.db.prepare(&format!(
-            "SELECT e.room_id, e.event_id, e.record, json_extract(m.record, '$.path')
-             FROM {events} e LEFT JOIN {media} m USING (run_id, room_id, event_id)
-             WHERE e.run_id = ?1 AND e.rank = 1
-             AND (m.event_id IS NULL OR json_extract(m.record, '$.path') IS NOT NULL)
-             AND (e.room_id, e.event_id) > (?2, ?3)
-             ORDER BY e.room_id, e.event_id LIMIT 128",
+        let baseline = self.managed.then_some(delta::CURRENT);
+        let mut page = self.db.prepare_cached(&attachment_page_sql())?;
+        let mut read_event = self.db.prepare_cached(&format!(
+            "SELECT record FROM {events}
+             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3 AND {ATTACHMENT_EVENT}"
+        ))?;
+        let mut read_media = self.db.prepare_cached(&format!(
+            "SELECT json_extract(record, '$.path') FROM {media}
+             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3"
         ))?;
         loop {
-            let mut rows = query.query(params![run.id, cursor.0, cursor.1])?;
+            let mut rows = page.query(params![run.id, cursor.0, cursor.1, baseline])?;
             let mut candidates = Vec::new();
             let mut last = None;
             while let Some(row) = rows.next()? {
-                last = Some((row.get(0)?, row.get(1)?));
-                if let Some(path) = row.get::<_, Option<String>>(3)?
-                    && maintenance::attachment_exists(&self.root, Path::new(&path))?
+                let key: (String, String) = (row.get(0)?, row.get(1)?);
+                let values = params![run.id, key.0, key.1];
+                if let Some(record) = read_event
+                    .query_row(values, |row| row.get::<_, String>(0))
+                    .optional()?
                 {
-                    continue;
+                    let cached = read_media
+                        .query_row(values, |row| row.get::<_, Option<String>>(0))
+                        .optional()?;
+                    let needs_download = match cached {
+                        None => true,
+                        Some(None) => false,
+                        Some(Some(path)) => {
+                            !maintenance::attachment_exists(&self.root, Path::new(&path))?
+                        }
+                    };
+                    if needs_download {
+                        candidates.push(serde_json::from_str(&record)?);
+                    }
                 }
-                candidates.push(serde_json::from_str(row.get_ref(2)?.as_str()?)?);
+                last = Some(key);
             }
             let Some(last) = last else {
                 return Ok(candidates);
