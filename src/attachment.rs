@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs,
     io::{ErrorKind, Write},
     os::unix::fs::DirBuilderExt,
@@ -135,14 +134,14 @@ async fn run_with_auth(
 struct ResolvedAttachment {
     event: Event,
     record: Attachment,
-    original_record: Option<Attachment>,
+    previous_records: Vec<Attachment>,
 }
 
 impl ResolvedAttachment {
     fn retained_bytes(&self, root: &Path, snapshot: &PublishedArchive) -> Option<Vec<u8>> {
-        snapshot
-            .retained_attachment(root, &self.record)
-            .or_else(|| snapshot.retained_attachment(root, self.original_record.as_ref()?))
+        std::iter::once(&self.record)
+            .chain(&self.previous_records)
+            .find_map(|record| snapshot.retained_attachment(root, record))
     }
 }
 
@@ -157,16 +156,17 @@ fn resolve_attachment(
         .iter()
         .find(|entry| entry.room.id == room)
         .context("room is unavailable in the local archive")?;
-    let (event, original) = attachment_event(root, room, event)?;
+    let (event, previous) = attachment_event(root, room, event)?;
     let record = Attachment::from_event(&event).context("no attachment on this message")?;
-    let original_record = original
-        .as_ref()
-        .filter(|original| Attachment::same_media_source(original, &event))
-        .and_then(Attachment::from_event);
+    let previous_records = previous
+        .iter()
+        .filter(|earlier| Attachment::same_media_source(earlier, &event))
+        .filter_map(Attachment::from_event)
+        .collect();
     Ok(ResolvedAttachment {
         event,
         record,
-        original_record,
+        previous_records,
     })
 }
 
@@ -174,20 +174,14 @@ fn attachment_event(
     root: &Path,
     room: &PublishedRoom,
     id: &EventId,
-) -> Result<(Event, Option<Event>)> {
+) -> Result<(Event, Vec<Event>)> {
     let mut original = None;
-    let mut edits = BTreeMap::<_, Event>::new();
+    let mut edits = Vec::new();
     room.visit_events(root, |event| {
         if event.event_id == id {
             original = Some(event);
         } else if event.replacement().is_some_and(|(target, _)| target == id) {
-            let key = (event.sender.clone(), event.event_type.clone());
-            if edits.get(&key).is_none_or(|latest| {
-                (latest.origin_server_ts, &latest.event_id)
-                    < (event.origin_server_ts, &event.event_id)
-            }) {
-                edits.insert(key, event);
-            }
+            edits.push(event);
         }
         Ok(())
     })?;
@@ -200,12 +194,20 @@ fn attachment_event(
         .raw
         .pointer("/content/m.relates_to/rel_type")
         .and_then(serde_json::Value::as_str)
-        != Some("m.replace")
-        && let Some(edit) = edits.remove(&(original.sender.clone(), original.event_type.clone()))
+        == Some("m.replace")
     {
-        return Ok((edit, Some(original)));
+        return Ok((original, Vec::new()));
     }
-    Ok((original, None))
+    edits.retain(|edit| edit.sender == original.sender && edit.event_type == original.event_type);
+    edits.sort_unstable_by(|left, right| {
+        (left.origin_server_ts, &left.event_id).cmp(&(right.origin_server_ts, &right.event_id))
+    });
+    let Some(latest) = edits.pop() else {
+        return Ok((original, edits));
+    };
+    edits.reverse();
+    edits.push(original);
+    Ok((latest, edits))
 }
 
 pub(crate) async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
@@ -317,7 +319,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn renamed_attachment_reuses_verified_original_with_same_descriptor() {
+    async fn renamed_attachment_reuses_verified_earlier_event_with_same_descriptor() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("archive");
         let directory = temp.path().join("downloads");
@@ -331,6 +333,7 @@ mod tests {
             .start(std::slice::from_ref(&room), true, false, None)
             .unwrap();
         let plain = json!({"url": "mxc://example.test/plain"});
+        let old = json!({"url": "mxc://example.test/old"});
         let encrypted = |iv| {
             json!({"file": {
                 "url": "mxc://example.test/encrypted",
@@ -340,9 +343,23 @@ mod tests {
             }})
         };
         let cases = [
-            ("plain", plain.clone(), plain, true),
-            ("encrypted", encrypted("AA"), encrypted("AA"), true),
-            ("changed-iv", encrypted("AA"), encrypted("AQ"), false),
+            ("plain", plain.clone(), None, plain.clone(), true),
+            ("encrypted", encrypted("AA"), None, encrypted("AA"), true),
+            ("changed-iv", encrypted("AA"), None, encrypted("AQ"), false),
+            (
+                "earlier-edit",
+                old.clone(),
+                Some(plain.clone()),
+                plain,
+                true,
+            ),
+            (
+                "earlier-changed-iv",
+                old,
+                Some(encrypted("AA")),
+                encrypted("AQ"),
+                false,
+            ),
         ];
         let make_event = |id, timestamp, content| {
             Event::from_raw(
@@ -356,7 +373,7 @@ mod tests {
             .unwrap()
         };
         let mut events = Vec::new();
-        for (name, original, edited, _) in &cases {
+        for (name, original, earlier, edited, _) in &cases {
             let id = format!("${name}");
             let file = |mut source: serde_json::Value, filename: String| {
                 source["msgtype"] = json!("m.file");
@@ -364,26 +381,33 @@ mod tests {
                 source
             };
             let original = make_event(id.clone(), 0, file(original.clone(), "original.pdf".into()));
-            let mut record = Attachment::from_event(&original).unwrap();
+            let edit = |suffix, when, source, filename| {
+                make_event(
+                    format!("${name}-{suffix}"),
+                    when,
+                    json!({
+                        "msgtype": "m.text", "body": "* edited",
+                        "m.relates_to": {"rel_type": "m.replace", "event_id": id},
+                        "m.new_content": file(source, filename),
+                    }),
+                )
+            };
+            let earlier = earlier
+                .as_ref()
+                .map(|source| edit("earlier", 1, source.clone(), "replacement.pdf".into()));
+            let mut record = Attachment::from_event(earlier.as_ref().unwrap_or(&original)).unwrap();
             record.path = Some(archive.write_attachment(&run, name.as_bytes()).unwrap());
             archive.save_attachment(&run, &record).unwrap();
             events.push(original);
-            events.push(make_event(
-                format!("${name}-edit"),
-                1,
-                json!({
-                    "msgtype": "m.text", "body": "* edited",
-                    "m.relates_to": {"rel_type": "m.replace", "event_id": id},
-                    "m.new_content": file(edited.clone(), format!("{name}.pdf")),
-                }),
-            ));
+            events.extend(earlier);
+            events.push(edit("latest", 2, edited.clone(), format!("{name}.pdf")));
         }
         archive.commit_page(&run, &room.id, &events, None).unwrap();
         let manifest = archive.publish(&run, None).unwrap();
         assert!(manifest.media_index.is_some());
         drop(archive);
         fs::remove_file(root.join(".export/staging.sqlite3")).unwrap();
-        for (name, _, _, reusable) in cases {
+        for (name, _, _, _, reusable) in cases {
             let event = EventId::parse(format!("${name}")).unwrap();
             let result = run_with_auth(
                 LocalArgs {
