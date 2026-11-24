@@ -394,6 +394,9 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
                 message(&ROOM_ID, "$locked", 5, "now readable"),
                 message(&ROOM_ID, "$late", 0, "late root"),
                 message(&ROOM_ID, "$new", 6, "latest"),
+                event(&ROOM_ID, "$file", 8, "m.room.message", json!({
+                    "msgtype": "m.file", "url": "mxc://example.test/file", "body": "index fixture"
+                })),
             ],
             None,
         )

@@ -102,6 +102,26 @@ enum Command {
         #[command(subcommand)]
         action: IndexAction,
     },
+    /// Maintain the local archive
+    Archive {
+        #[command(subcommand)]
+        action: ArchiveAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum ArchiveAction {
+    /// Report or reclaim space used by old exports
+    Compact {
+        #[arg(
+            long,
+            conflicts_with = "apply",
+            help = "Report planned changes (default)"
+        )]
+        dry_run: bool,
+        #[arg(long, help = "Apply the compaction to the local archive")]
+        apply: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -262,6 +282,9 @@ fn run_local(cli: &Cli) -> Result<()> {
         Some(Command::Message { room, event }) => {
             search_cli::message(&local.output, account, room, event)
         }
+        Some(Command::Archive {
+            action: ArchiveAction::Compact { apply, .. },
+        }) => archive::maintenance::compact(&local.output, account, *apply),
         Some(Command::Index {
             action: IndexAction::Rebuild,
         }) => {

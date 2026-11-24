@@ -138,6 +138,16 @@ fn retries_changed_revision_after_incremental_publication() {
     let cursor = first["next_cursor"].as_str().map(str::to_owned);
     assert!(cursor.is_some());
     let resume = search("release", cursor, Utc::now());
+    publish(&mut archive, &[]);
+    let stable = archive.published_snapshot().unwrap().unwrap();
+    assert!(previous.same_source(&stable));
+    advance_to(&archive, Some(&previous), &stable, None).unwrap();
+    let next_page = source
+        .read(resume.revision, deadline, |reader| {
+            search_page(reader, &resume, deadline)
+        })
+        .unwrap();
+    assert_eq!(next_page["messages"][0]["event_id"], "$old");
 
     let mut calls = 0;
     let next = source
@@ -165,6 +175,45 @@ fn retries_changed_revision_after_incremental_publication() {
         ToolError::from_worker(&stale),
         ToolError::StaleCursor
     ));
+}
+
+#[test]
+fn concurrent_searches_stay_available_during_compaction() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = fixture(&root);
+    publish(&mut archive, &[("$old", 1), ("$current", 2)]);
+    ensure_current(
+        &archive,
+        &archive.published_snapshot().unwrap().unwrap(),
+        None,
+    )
+    .unwrap();
+    drop(archive);
+    let source = Source {
+        root,
+        account: None,
+    };
+    let start = std::sync::Barrier::new(9);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                let request = search("release", None, Utc::now());
+                for _ in 0..16 {
+                    let deadline = Instant::now() + TIMEOUT;
+                    let page = source
+                        .read(None, deadline, |reader| {
+                            search_page(reader, &request, deadline)
+                        })
+                        .unwrap();
+                    assert_eq!(page["messages"][0]["event_id"], "$current");
+                }
+            });
+        }
+        start.wait();
+        crate::archive::maintenance::compact(&source.root, None, true).unwrap();
+    });
 }
 
 #[tokio::test]

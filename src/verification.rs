@@ -87,7 +87,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
             .unwrap()
             .unwrap()
     };
-    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let mut archive = Archive::open_legacy(&root, USER, SERVER).unwrap();
     assert!(Archive::open(&root, USER, SERVER).is_err());
     let run = archive.start(&rooms, false, false, None).unwrap();
     assert!(
@@ -587,6 +587,7 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     .await
     .unwrap();
     assert!(responses.is_empty());
+    assert!(archive.rooms(&run).unwrap()[0].restarted);
     let manifest = archive.publish(&run, None).unwrap();
     let published = read_json(&root.join("manifest.json"));
     assert!(!manifest.partial());
@@ -594,7 +595,6 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
         json_lines(&root.join(summary(&published, id.as_str())["path"].as_str().unwrap()))[0]["event_id"],
         "$fresh"
     );
-    assert!(archive.rooms(&run).unwrap()[0].restarted);
 
     use matrix_sdk::ruma::api::client::error::RetryAfter;
     let mut attempts = 0;
@@ -714,9 +714,29 @@ async fn archives_requested_media_and_reports_failures() {
     let manifest = archive.publish(&run, None).unwrap();
     assert!(manifest.partial());
     assert_eq!(manifest.rooms[0].media_failures, 2);
+    let index = manifest.media_index.unwrap();
+    assert_eq!(json_lines(&root.join(&index)).len(), 4);
+    let before = archive.published_snapshot().unwrap().unwrap();
+    let retry = archive.start(&rooms, true, false, None).unwrap();
+    archive.commit_page(&retry, id, &[], None).unwrap();
+    let retry_ids = archive
+        .media_candidates(&retry, None)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.event_id.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(retry_ids, ["$large", "$missing"]);
+    archive.save_attachment(&retry, &large).unwrap();
+    archive.save_attachment(&retry, &missing).unwrap();
+    let manifest = archive.publish(&retry, None).unwrap();
+    assert_eq!(manifest.media_index.as_deref(), Some(index.as_str()));
+    assert!(before.same_source(&archive.published_snapshot().unwrap().unwrap()));
+    assert_eq!(fs::read_dir(root.join("objects/media")).unwrap().count(), 1);
     assert_eq!(
-        json_lines(&root.join(manifest.media_index.unwrap())).len(),
-        4
+        fs::read_dir(root.join("objects/media-index"))
+            .unwrap()
+            .count(),
+        1
     );
 }
 
@@ -799,6 +819,7 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     let temp = tempfile::tempdir().unwrap();
     let rooms = [
         room("!blocked:example.test", Membership::Joined),
+        room("!empty:example.test", Membership::Joined),
         room("!partial:example.test", Membership::Joined),
         room("!success:example.test", Membership::Joined),
     ];
@@ -829,6 +850,15 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         &mut progress.next().unwrap(),
         None,
         |_, _| ready(Err(forbidden())),
+    )
+    .await
+    .unwrap();
+    crate::export::scan_room(
+        &mut archive,
+        &rescan,
+        &mut progress.next().unwrap(),
+        None,
+        |_, _| ready(Ok(Messages::default())),
     )
     .await
     .unwrap();
@@ -885,10 +915,12 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         manifest.rooms[0].error.as_deref(),
         Some("Matrix HTTP 403 (M_FORBIDDEN)")
     );
-    assert_eq!(manifest.rooms[1].status, "partial");
-    assert_eq!(manifest.rooms[1].messages, 2);
-    assert_eq!(manifest.rooms[2].status, "complete");
-    assert_eq!(manifest.rooms[2].messages, 1);
+    assert_eq!(manifest.rooms[1].status, "empty");
+    assert_eq!(manifest.rooms[1].messages, 0);
+    assert_eq!(manifest.rooms[2].status, "partial");
+    assert_eq!(manifest.rooms[2].messages, 2);
+    assert_eq!(manifest.rooms[3].status, "complete");
+    assert_eq!(manifest.rooms[3].messages, 1);
 
     let current = archive.published_snapshot().unwrap().unwrap();
     crate::search::advance_to(&archive, Some(&previous), &current, None).unwrap();
@@ -898,19 +930,20 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         index.message(&rooms[0].id, original).unwrap().unwrap().body,
         "$original"
     );
-    let redacted = index.message(&rooms[1].id, original).unwrap().unwrap();
+    assert!(index.message(&rooms[1].id, original).unwrap().is_none());
+    let redacted = index.message(&rooms[2].id, original).unwrap().unwrap();
     assert_eq!(redacted.status, EventStatus::Redacted);
     assert!(redacted.body.is_empty());
     assert!(
         index
-            .message(&rooms[1].id, event_id!("$new"))
+            .message(&rooms[2].id, event_id!("$new"))
             .unwrap()
             .is_some()
     );
-    assert!(index.message(&rooms[2].id, original).unwrap().is_none());
+    assert!(index.message(&rooms[3].id, original).unwrap().is_none());
     assert!(
         index
-            .message(&rooms[2].id, event_id!("$replacement"))
+            .message(&rooms[3].id, event_id!("$replacement"))
             .unwrap()
             .is_some()
     );
@@ -942,7 +975,7 @@ async fn incremental_run_migrates_v1_and_stops_at_the_published_boundary() {
         TimelineEvent::from_plaintext(Raw::from_json_string(value.to_string()).unwrap())
     };
 
-    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
+    let mut archive = Archive::open_legacy(&root, USER, SERVER).unwrap();
     let original = archive.start(&rooms, false, false, None).unwrap();
     archive
         .commit_page(

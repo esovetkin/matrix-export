@@ -15,6 +15,11 @@ use sha2::{Digest, Sha256};
 
 use crate::matrix::{Event, EventStatus, RoomInfo};
 
+mod delta;
+pub mod maintenance;
+#[cfg(test)]
+mod tests;
+
 const STAGING_DB: &str = ".export/staging.sqlite3";
 const MISSING_INCREMENTAL_BASE: &str = "incremental sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
 
@@ -152,7 +157,7 @@ pub struct Attachment {
     pub error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Manifest {
     format_version: u32,
     pub run_id: String,
@@ -167,10 +172,10 @@ pub struct Manifest {
     pub media_index: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RoomSummary {
     pub room: RoomInfo,
-    pub status: &'static str,
+    pub status: String,
     pub events: u64,
     pub messages: u64,
     oldest_event_ts: Option<i64>,
@@ -182,6 +187,13 @@ pub struct RoomSummary {
 }
 
 impl Manifest {
+    fn same_export(&self, old: &Self) -> bool {
+        self.include_media == old.include_media
+            && self.recovery_error == old.recovery_error
+            && self.rooms == old.rooms
+            && self.media_index == old.media_index
+    }
+
     pub fn partial(&self) -> bool {
         self.recovery_error.is_some()
             || self.rooms.iter().any(|room| {
@@ -197,6 +209,7 @@ pub struct PublishedArchive {
     pub account: String,
     pub homeserver: String,
     pub rooms: Vec<PublishedRoom>,
+    media_index: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -211,7 +224,11 @@ pub struct PublishedRoom {
 
 impl PublishedArchive {
     pub fn load(root: &Path, account: Option<&str>) -> Result<Option<Self>> {
-        let file = match File::open(root.join("manifest.json")) {
+        Self::load_path(root, Path::new("manifest.json"), account)
+    }
+
+    fn load_path(root: &Path, relative: &Path, account: Option<&str>) -> Result<Option<Self>> {
+        let file = match File::open(root.join(relative)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("opening archive manifest"),
@@ -309,10 +326,25 @@ pub struct Archive {
     db: Connection,
     _lock: File,
     published_run_id: Option<String>,
+    managed: bool,
 }
 
 impl Archive {
     pub fn open(root: &Path, account: &str, homeserver: &str) -> Result<Self> {
+        Self::open_with_layout(root, account, homeserver, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_legacy(root: &Path, account: &str, homeserver: &str) -> Result<Self> {
+        Self::open_with_layout(root, account, homeserver, false)
+    }
+
+    fn open_with_layout(
+        root: &Path,
+        account: &str,
+        homeserver: &str,
+        new_layout: bool,
+    ) -> Result<Self> {
         private_dir(root).context("opening archive directory")?;
         let stage = root.join(".export");
         private_dir(&stage)?;
@@ -320,10 +352,15 @@ impl Archive {
         let mut db = Connection::open(root.join(STAGING_DB))?;
         db.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let mut managed = version == 4;
         match version {
             0 => {
                 let transaction = db.transaction()?;
                 transaction.execute_batch(SCHEMA)?;
+                if new_layout && !root.join("manifest.json").try_exists()? {
+                    delta::install_schema(&transaction)?;
+                    managed = true;
+                }
                 transaction.commit()?;
             }
             1 | 2 => {
@@ -342,7 +379,7 @@ impl Archive {
                 )?;
                 transaction.commit()?;
             }
-            3 => {}
+            3 | 4 => {}
             _ => bail!("unsupported staging database version {version}"),
         }
         let previous: Option<(String, String)> = db
@@ -361,7 +398,7 @@ impl Archive {
                 "archive belongs to a different account or homeserver"
             );
         }
-        let published_run_id = if let Some(published) = published {
+        let active = if let Some(published) = &published {
             ensure!(
                 published["account"] == account && published["homeserver"] == homeserver,
                 "manifest belongs to a different account or homeserver"
@@ -369,19 +406,68 @@ impl Archive {
             let id = published["run_id"]
                 .as_str()
                 .context("manifest is missing its run ID")?;
+            Some(id)
+        } else {
+            None
+        };
+        let published_run_id = if managed {
+            delta::open_views(&db)?;
+            delta::checkpoint(&db)?.revision
+        } else if let Some(id) = active {
             let updated = db.execute("UPDATE runs SET published = 1 WHERE id = ?1", [id])?;
             (updated > 0).then(|| id.to_owned())
         } else {
             None
         };
-        Ok(Self {
+        let mut archive = Self {
             root: root.to_owned(),
             account: account.into(),
             homeserver: homeserver.into(),
             db,
             _lock: lock,
             published_run_id,
-        })
+            managed,
+        };
+        if managed {
+            archive.finish_prepared(active)?;
+        }
+        Ok(archive)
+    }
+
+    fn storage_id<'a>(&self, revision: &'a str) -> &'a str {
+        if self.managed {
+            delta::CURRENT
+        } else {
+            revision
+        }
+    }
+
+    fn event_table(&self) -> &'static str {
+        if self.managed {
+            "effective_events"
+        } else {
+            "events"
+        }
+    }
+
+    fn media_table(&self) -> &'static str {
+        if self.managed {
+            "effective_media"
+        } else {
+            "media"
+        }
+    }
+
+    pub fn managed(&self) -> bool {
+        self.managed
+    }
+
+    pub fn collect_after_index(&self, snapshot: &PublishedArchive) -> Result<()> {
+        if self.managed {
+            crate::search::verify_current_for_maintenance(&self.root, snapshot)?;
+            delta::live_files(&self.db, &self.root, snapshot)?.collect(&self.root)?;
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -408,7 +494,11 @@ impl Archive {
     }
 
     pub fn has_index_base(&self, snapshot: &PublishedArchive) -> Result<bool> {
-        let id = snapshot.run_id.to_string();
+        let revision = snapshot.run_id.to_string();
+        if self.managed && self.published_run_id.as_deref() != Some(&revision) {
+            return Ok(false);
+        }
+        let id = self.storage_id(&revision);
         let exists: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND account = ?2 AND homeserver = ?3 AND published = 1)",
             params![id, snapshot.account, snapshot.homeserver], |row| row.get(0)
@@ -420,7 +510,7 @@ impl Archive {
             .db
             .prepare("SELECT room_id, COUNT(*) FROM events WHERE run_id = ?1 GROUP BY room_id")?;
         let counts = counts
-            .query_map([&id], |row| {
+            .query_map([id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
             })?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
@@ -436,6 +526,23 @@ impl Archive {
         old: &PublishedArchive,
         new: &PublishedArchive,
     ) -> Result<BTreeSet<String>> {
+        if self.managed {
+            let previous: BTreeMap<_, _> = old
+                .rooms
+                .iter()
+                .map(|room| (&room.room.id, &room.path))
+                .collect();
+            return Ok(new
+                .rooms
+                .iter()
+                .filter(|room| {
+                    previous
+                        .get(&room.room.id)
+                        .is_none_or(|path| *path != &room.path)
+                })
+                .map(|room| room.room.id.to_string())
+                .collect());
+        }
         let mut changed = BTreeSet::new();
         let old_id = old.run_id.to_string();
         let new_id = new.run_id.to_string();
@@ -456,6 +563,7 @@ impl Archive {
         let Some(id) = &self.published_run_id else {
             return Ok((None, Vec::new()));
         };
+        let id = self.storage_id(id);
         let token =
             self.db
                 .query_row("SELECT sync_token FROM runs WHERE id = ?1", [id], |row| {
@@ -492,6 +600,10 @@ impl Archive {
                 run.full_scan == full_scan,
                 "rerun with the original --full setting to resume"
             );
+            ensure!(
+                !self.managed || run.full_scan || run.base_run_id == self.published_run_id,
+                "pending sync belongs to a different archive revision"
+            );
             return Ok(run);
         }
         let run = Run {
@@ -506,6 +618,7 @@ impl Archive {
             full_scan,
             sync_token: sync.as_ref().map(|sync| sync.token.to_owned()),
         };
+        let base = run.base_run_id.as_deref().map(|id| self.storage_id(id));
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -520,7 +633,7 @@ impl Archive {
                     || !tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM rooms WHERE run_id = ?1 AND room_id = ?2
                       AND done = 1 AND error IS NULL AND json_extract(info, '$.membership') = ?3)",
-                        params![run.base_run_id, room.id.as_str(), room.membership.as_str()],
+                        params![base, room.id.as_str(), room.membership.as_str()],
                         |row| row.get::<_, bool>(0),
                     )?
             } else {
@@ -540,10 +653,12 @@ impl Archive {
                 ],
             )?;
         }
-        seed_history(&tx, &run, None)?;
+        if !self.managed {
+            seed_history(&tx, &run, None)?;
+        }
         if let Some(changes) = changes {
             for (room, events) in changes {
-                store_events(&tx, &run.id, room.as_str(), events)?;
+                Self::stage_events(self.managed, &tx, &run, room.as_str(), events)?;
             }
         }
         tx.commit()?;
@@ -587,6 +702,7 @@ impl Archive {
         let Some(base) = &run.base_run_id else {
             return Ok(None);
         };
+        let base = self.storage_id(base);
         self.db
             .query_row(
                 "SELECT e.event_id FROM events e
@@ -621,14 +737,16 @@ impl Archive {
             values,
         )?;
         tx.execute("UPDATE rooms SET cursor = NULL, done = 0, restarted = 1 WHERE run_id = ?1 AND room_id = ?2", values)?;
-        seed_history(&tx, run, Some(id.as_str()))?;
+        if !self.managed {
+            seed_history(&tx, run, Some(id.as_str()))?;
+        }
         let events: String = tx.query_row(
             "SELECT sync_events FROM rooms WHERE run_id = ?1 AND room_id = ?2",
             values,
             |row| row.get(0),
         )?;
         let events: Vec<Event> = serde_json::from_str(&events)?;
-        store_events(&tx, &run.id, id.as_str(), &events)?;
+        Self::stage_events(self.managed, &tx, run, id.as_str(), &events)?;
         tx.commit()?;
         Ok(())
     }
@@ -650,7 +768,7 @@ impl Archive {
                 return Ok(false);
             }
         }
-        store_events(&tx, &run.id, id.as_str(), events)?;
+        Self::stage_events(self.managed, &tx, run, id.as_str(), events)?;
         tx.execute(
             "UPDATE rooms SET cursor = ?3, done = ?4 WHERE run_id = ?1 AND room_id = ?2",
             params![run.id, id.as_str(), end, end.is_none()],
@@ -664,18 +782,19 @@ impl Archive {
         run: &Run,
         id: &OwnedRoomId,
     ) -> Result<Vec<matrix_sdk::ruma::OwnedEventId>> {
-        let mut query = self.db.prepare(
+        let table = self.event_table();
+        let mut query = self.db.prepare(&format!(
             r#"WITH replies AS (
                 SELECT json_extract(record, '$.raw.content."m.relates_to".event_id') AS root, COUNT(*) AS total
-                FROM events WHERE run_id = ?1 AND room_id = ?2
+                FROM {table} WHERE run_id = ?1 AND room_id = ?2
                 AND json_extract(record, '$.raw.content."m.relates_to".rel_type') = 'm.thread'
                 GROUP BY root
              )
-             SELECT e.event_id FROM events e LEFT JOIN replies r ON e.event_id = r.root
+             SELECT e.event_id FROM {table} e LEFT JOIN replies r ON e.event_id = r.root
              WHERE e.run_id = ?1 AND e.room_id = ?2
              AND json_extract(e.record, '$.raw.unsigned."m.relations"."m.thread".count') > COALESCE(r.total, 0)
              ORDER BY e.event_id"#,
-        )?;
+        ))?;
         let mut rows = query.query(params![run.id, id.as_str()])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {
@@ -686,19 +805,35 @@ impl Archive {
 
     pub fn commit_thread(&mut self, run: &Run, id: &OwnedRoomId, events: &[Event]) -> Result<()> {
         let tx = self.db.transaction()?;
-        store_events(&tx, &run.id, id.as_str(), events)?;
+        Self::stage_events(self.managed, &tx, run, id.as_str(), events)?;
         tx.commit()?;
         Ok(())
     }
 
+    fn stage_events(
+        managed: bool,
+        tx: &rusqlite::Transaction<'_>,
+        run: &Run,
+        room: &str,
+        events: &[Event],
+    ) -> Result<()> {
+        if managed {
+            delta::store(tx, run, room, events)
+        } else {
+            store_events(tx, &run.id, room, events)
+        }
+    }
+
     pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
         let (room, event) = after.unwrap_or(("", ""));
-        let mut query = self.db.prepare(
-            "SELECT e.record FROM events e LEFT JOIN media m USING (run_id, room_id, event_id)
+        let events = self.event_table();
+        let media = self.media_table();
+        let mut query = self.db.prepare(&format!(
+            "SELECT e.record FROM {events} e LEFT JOIN {media} m USING (run_id, room_id, event_id)
              WHERE e.run_id = ?1 AND e.rank = 1 AND m.event_id IS NULL
              AND (e.room_id, e.event_id) > (?2, ?3)
              ORDER BY e.room_id, e.event_id LIMIT 128",
-        )?;
+        ))?;
         let mut rows = query.query(params![run.id, room, event])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
@@ -721,6 +856,9 @@ impl Archive {
     }
 
     pub fn write_attachment(&self, run: &Run, bytes: &[u8]) -> Result<String> {
+        if self.managed {
+            return delta::object(&self.root, "media", None, |file| Ok(file.write_all(bytes)?));
+        }
         let relative = format!("runs/{}/media/{}", run.id, hash(bytes));
         let path = self.root.join(&relative);
         private_dir(path.parent().context("media directory missing")?)?;
@@ -731,7 +869,7 @@ impl Archive {
     }
 
     pub fn retain_failed_full_room_history(&mut self, run: &Run) -> Result<()> {
-        if !run.full_scan {
+        if !run.full_scan || self.managed {
             return Ok(());
         }
         let failed: BTreeSet<_> = self
@@ -781,23 +919,65 @@ impl Archive {
     }
 
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
+        let previous: Option<Manifest> = if self.managed && self.published_run_id.is_some() {
+            Some(serde_json::from_reader(File::open(
+                self.root.join("manifest.json"),
+            )?)?)
+        } else {
+            None
+        };
         let run_dir = self.root.join("runs").join(&run.id);
-        private_dir(&run_dir.join("rooms"))?;
+        if !self.managed {
+            private_dir(&run_dir.join("rooms"))?;
+        }
+        let events_table = self.event_table();
+        let media_table = self.media_table();
+        let old_rooms: BTreeMap<_, _> = previous
+            .iter()
+            .flat_map(|manifest| &manifest.rooms)
+            .map(|room| (&room.room.id, room))
+            .collect();
         let mut summaries = Vec::new();
         for progress in self.rooms(run)? {
             let info = progress.info;
             let key = params![run.id, info.id.as_str()];
-            let (events, messages, undecryptable, oldest, newest) = self.db.query_row(
-                "SELECT COUNT(*),
-                 COUNT(CASE WHEN json_extract(record, '$.type') IN ('m.room.message','m.sticker') THEN 1 END),
-                 COUNT(CASE WHEN rank = 0 THEN 1 END), MIN(timestamp), MAX(timestamp)
-                 FROM events WHERE run_id = ?1 AND room_id = ?2", key,
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )?;
-            let media_failures = self.db.query_row(
-                "SELECT COUNT(*) FROM media WHERE run_id = ?1 AND room_id = ?2 AND json_extract(record,'$.error') IS NOT NULL",
-                key, |r| r.get(0),
-            )?;
+            let old = old_rooms.get(&info.id).copied();
+            let reuse = if let Some(old) = old {
+                old.room.membership.accessible()
+                    && info.membership.accessible()
+                    && !delta::room_changed(&self.db, run, &info.id)?
+            } else {
+                false
+            };
+            let (events, messages, undecryptable, oldest, newest) = if let Some(old) =
+                old.filter(|_| reuse)
+            {
+                (
+                    old.events,
+                    old.messages,
+                    old.undecryptable,
+                    old.oldest_event_ts,
+                    old.newest_event_ts,
+                )
+            } else if self.managed && !info.membership.accessible() {
+                (0, 0, 0, None, None)
+            } else {
+                self.db.query_row(&format!(
+                    "SELECT COUNT(*),
+                     COUNT(CASE WHEN json_extract(record, '$.type') IN ('m.room.message','m.sticker') THEN 1 END),
+                     COUNT(CASE WHEN rank = 0 THEN 1 END), MIN(timestamp), MAX(timestamp)
+                     FROM {events_table} WHERE run_id = ?1 AND room_id = ?2"), key,
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?
+            };
+            let media_failures = if run.include_media {
+                self.db.query_row(&format!(
+                    "SELECT COUNT(*) FROM {media_table} WHERE run_id = ?1 AND room_id = ?2 AND json_extract(record,'$.error') IS NOT NULL"),
+                    key, |r| r.get(0),
+                )?
+            } else {
+                0
+            };
             let status = match (
                 info.membership.accessible(),
                 progress.error.as_ref(),
@@ -813,19 +993,33 @@ impl Archive {
                 _ => "complete",
             };
             let path = if info.membership.accessible() && (progress.done || events > 0) {
-                let relative = format!("runs/{}/rooms/{}.jsonl", run.id, hash(info.id.as_bytes()));
-                self.write_rows(
-                    &self.root.join(&relative),
-                    "SELECT record FROM events WHERE run_id = ?1 AND room_id = ?2 ORDER BY timestamp, event_id",
-                    key,
-                )?;
-                Some(relative)
+                let old_path = old.and_then(|room| room.path.as_deref());
+                if let Some(path) = old_path.filter(|_| reuse) {
+                    Some(path.to_owned())
+                } else {
+                    let statement = format!(
+                        "SELECT record FROM {events_table} WHERE run_id = ?1 AND room_id = ?2 ORDER BY timestamp, event_id"
+                    );
+                    let path = if self.managed {
+                        delta::object(&self.root, "rooms", old_path, |file| {
+                            self.write_rows(file, &statement, key)
+                        })?
+                    } else {
+                        let relative =
+                            format!("runs/{}/rooms/{}.jsonl", run.id, hash(info.id.as_bytes()));
+                        atomic_write(&self.root.join(&relative), |file| {
+                            self.write_rows(file, &statement, key)
+                        })?;
+                        relative
+                    };
+                    Some(path)
+                }
             } else {
                 None
             };
             summaries.push(RoomSummary {
                 room: info,
-                status,
+                status: status.into(),
                 events,
                 messages,
                 oldest_event_ts: oldest,
@@ -837,14 +1031,31 @@ impl Archive {
             });
         }
         let media_index = if run.include_media {
-            let relative = format!("runs/{}/media.jsonl", run.id);
-            self.write_rows(
-                &self.root.join(&relative),
-                "SELECT m.record FROM media m JOIN events e USING (run_id, room_id, event_id)
-                 WHERE m.run_id = ?1 AND e.rank = 1 ORDER BY m.room_id, m.event_id",
-                [&run.id],
-            )?;
-            Some(relative)
+            let statement = format!(
+                "SELECT m.record FROM {media_table} m JOIN {events_table} e USING (run_id, room_id, event_id)
+                 WHERE m.run_id = ?1 AND e.rank = 1 ORDER BY m.room_id, m.event_id");
+            let key = [&run.id];
+            let path = if self.managed {
+                let old_path = previous
+                    .as_ref()
+                    .and_then(|manifest| manifest.media_index.as_deref());
+                if let (Some(path), Some(old)) = (old_path, previous.as_ref())
+                    && !delta::media_may_change(&self.db, run, old)?
+                {
+                    path.to_owned()
+                } else {
+                    delta::object(&self.root, "media-index", old_path, |file| {
+                        self.write_rows(file, &statement, key)
+                    })?
+                }
+            } else {
+                let relative = format!("runs/{}/media.jsonl", run.id);
+                atomic_write(&self.root.join(&relative), |file| {
+                    self.write_rows(file, &statement, key)
+                })?;
+                relative
+            };
+            Some(path)
         } else {
             None
         };
@@ -861,6 +1072,9 @@ impl Archive {
             rooms: summaries,
             media_index,
         };
+        if self.managed {
+            return self.publish_delta(run, manifest, previous);
+        }
         File::open(&run_dir)?.sync_all()?;
         File::open(self.root.join("runs"))?.sync_all()?;
         atomic_write(&self.root.join("manifest.json"), |file| {
@@ -875,18 +1089,16 @@ impl Archive {
 
     fn write_rows(
         &self,
-        path: &Path,
+        file: &mut dyn Write,
         statement: &str,
         params: impl rusqlite::Params,
     ) -> Result<()> {
-        atomic_write(path, |file| {
-            let mut statement = self.db.prepare(statement)?;
-            let mut rows = statement.query(params)?;
-            while let Some(row) = rows.next()? {
-                writeln!(file, "{}", row.get::<_, String>(0)?)?;
-            }
-            Ok(())
-        })
+        let mut statement = self.db.prepare(statement)?;
+        let mut rows = statement.query(params)?;
+        while let Some(row) = rows.next()? {
+            writeln!(file, "{}", row.get::<_, String>(0)?)?;
+        }
+        Ok(())
     }
 }
 

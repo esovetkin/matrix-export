@@ -36,6 +36,7 @@ pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     if !args.full {
         require_staging_file(&args.output)?;
     }
+    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()))?;
     let auth = Auth::open(args)?;
     run_with_auth(args, &auth, interrupted).await
 }
@@ -274,10 +275,13 @@ async fn export(
         .context("published archive is missing")?;
     search::advance_to(&archive, previous.as_ref(), &current, Some(interrupted))
         .context("archive published, but Xapian indexing failed; rerun sync or ./matrix-export index rebuild")?;
+    archive
+        .collect_after_index(&current)
+        .context("archive and search index are current, but archive cleanup failed")?;
     let failed_rooms = manifest
         .rooms
         .iter()
-        .filter(|room| matches!(room.status, "inaccessible" | "partial"))
+        .filter(|room| matches!(room.status.as_str(), "inaccessible" | "partial"))
         .count();
     let skipped = manifest
         .rooms

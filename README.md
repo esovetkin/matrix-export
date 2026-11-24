@@ -28,15 +28,28 @@ If you replace the backup recovery key or the export reports missing room keys, 
 
 Use `--include-media` to download attachments through Matrix. Downloads run one at a time with a two-minute budget per attachment. The CLI skips attachments whose declared size exceeds 32 MiB and rejects oversized responses before saving them. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
-Rerun the same command and options after Ctrl+C to resume. With an existing archive, repeat exports are incremental by default. The exporter saves the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history, and earlier snapshots remain available.
-
-A copy with `manifest.json` and `runs/` supports offline search after `matrix-export index rebuild`. For incremental sync, keep the matching `.export/staging.sqlite3` with the copy. If the database or its published run is missing, sync exits before publishing.
+Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history.
 
 ```sh
 matrix-export --non-interactive
 ```
 
 Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails, its previously published history stays available in the archive and search index, and the manifest reports the failure. Completed room rescans can replace their history. The manifest records the base run ID for incremental exports.
+
+## Archive storage and maintenance
+
+New and migrated archives share unchanged room files across snapshots and store one committed event baseline in SQLite. A sync with no visible changes saves its checkpoint and keeps the current manifest and search revision. After a successful archive and index update, the exporter keeps the current and previous snapshots and collects files they no longer reference. An interrupted sync keeps its staged changes. If indexing fails, the exporter keeps the files for both snapshots until sync or `index rebuild` repairs the index.
+
+```sh
+matrix-export archive compact --dry-run
+matrix-export archive compact --apply
+```
+
+Both commands work offline. The dry run reports protected and reclaimable files and estimates SQLite savings. Apply compacts the database and removes obsolete managed files. For a legacy archive, it also migrates the published baseline to incremental storage. If a legacy sync is pending, apply compacts the old layout and preserves its checkpoint. Resume sync with the original options, then run apply again to migrate. Some legacy archives have room files from the previous run but only a manifest for the active run.
+
+Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
+
+Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room and media files it references, including attachments listed in the media index. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, incremental sync exits before publication.
 
 ## Search and browse locally
 

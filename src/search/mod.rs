@@ -162,11 +162,15 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 }
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
+    archive::maintenance::recover_prepared(root, account)?;
     require_snapshot(root, account)?;
     let path = writer_root(root)?;
     let _lock = archive::lock(&root.join(".export/writer.lock"))?;
     let snapshot = require_snapshot(root, account)?;
-    rebuild(root, &path, &snapshot, None)
+    let stats = rebuild(root, &path, &snapshot, None)?;
+    archive::maintenance::collect_after_rebuild(root, &snapshot)
+        .context("index rebuilt, but archive cleanup failed")?;
+    Ok(stats)
 }
 
 fn rebuild(
@@ -308,6 +312,14 @@ fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>
     Ok((catalog == Catalog::from(expected)).then_some(current))
 }
 
+pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
+    ensure!(
+        index_for(root, snapshot)?.is_some(),
+        "search index is missing or stale; run ./matrix-export index rebuild before archive compaction"
+    );
+    Ok(())
+}
+
 pub fn ensure_current(
     archive: &Archive,
     snapshot: &PublishedArchive,
@@ -326,12 +338,15 @@ pub fn advance_to(
     current: &PublishedArchive,
     interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
+    if previous.is_some_and(|previous| previous.same_source(current)) {
+        return ensure_current(archive, current, interrupted);
+    }
     let root = archive.root();
     let path = writer_root(root)?;
     if let Some(previous) = previous
         && let Some(active) = index_for(root, previous)?
-        && archive.has_index_base(previous)?
-        && archive.has_index_base(current)?
+        && (archive.managed()
+            || (archive.has_index_base(previous)? && archive.has_index_base(current)?))
     {
         let changed = archive.index_changes(previous, current)?;
         let old: BTreeMap<_, _> = previous
