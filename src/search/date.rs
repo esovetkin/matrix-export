@@ -81,7 +81,7 @@ fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> 
         )
     };
     if precision < Precision::Hour {
-        return resolve(boundary, end).or_else(|| {
+        return resolve(boundary, false).or_else(|| {
             // Chrono's UTC offsets are strictly within one day in either direction.
             (1..TimeDelta::days(2).num_seconds()).find_map(|seconds| {
                 resolve(

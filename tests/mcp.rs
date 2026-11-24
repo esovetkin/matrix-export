@@ -362,6 +362,25 @@ fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
 }
 
 #[test]
+fn keeps_both_occurrences_after_a_repeated_midnight_in_the_same_day() {
+    assert_local_date_searches(
+        "America/Havana",
+        &[
+            ("$prior", "2025-11-01T23:50:00-04:00"),
+            ("$first", "2025-11-02T00:10:00-04:00"),
+            ("$second", "2025-11-02T00:10:00-05:00"),
+        ],
+        &[
+            ("2025-11-01", &["$prior"]),
+            ("2025-11-02", &["$second", "$first"]),
+            ("..2025-11-01", &["$prior"]),
+            ("2025-11-02..", &["$second", "$first"]),
+            ("2025-11-02 00:10", &["$second", "$first"]),
+        ],
+    );
+}
+
+#[test]
 fn searches_both_occurrences_of_a_repeated_local_minute() {
     assert_local_date_searches(
         "Europe/Amsterdam",
