@@ -89,7 +89,7 @@ impl<'a> SearchQuery<'a> {
                         };
                         senders.push(filter);
                     }
-                    "room" if value.starts_with('!') => {
+                    "room" if value.starts_with('!') && !value.contains(char::is_whitespace) => {
                         rooms.push(RoomFilter::Id(value.to_owned()))
                     }
                     _ => {

@@ -254,7 +254,7 @@ fn publish(root: &Path, include_new: bool) {
         ),
         (
             OTHER,
-            json!({"id": OTHER, "name": "Former Project", "membership": "left"}),
+            json!({"id": OTHER, "name": "! Release Planning Project", "membership": "left"}),
             other,
             "complete",
         ),
@@ -522,6 +522,25 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     assert_eq!(fourth["messages"][0]["room"], "Engineering/Main Project");
     assert_eq!(fourth["messages"][0]["edited"], true);
     assert_eq!(fourth["messages"][0]["snippet"], "review plan edited");
+
+    for filter in [
+        r#"room:"! Release Planning""#,
+        r#"room:"Release Planning""#,
+        "room:!other:example.test",
+        r#"room:"!other:example.test""#,
+    ] {
+        let query = format!(r#"{filter} "review plan" date:@10"#);
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli(&config, &["search", "--query", &query])).unwrap();
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0]["room_id"], OTHER, "{query}");
+        assert_eq!(rows[0]["event_id"], "$tie", "{query}");
+        assert_eq!(
+            ids(&client.search(&query, 10, None)),
+            [(OTHER, "$tie")],
+            "{query}"
+        );
+    }
 
     let date_query = r#"room:!main:example.test from:"Alice Chen" date:@10 "review plan""#;
     let found = client.search(date_query, 50, None);
