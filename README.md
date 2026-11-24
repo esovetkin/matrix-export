@@ -76,6 +76,8 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 |---|---|
 | `from:"alice"` | A case-insensitive substring of the sender's display name or Matrix ID |
 | `from:"@alice:example.org"` | Messages from that Matrix ID |
+| `room:"release planning"` | Rooms whose name contains that phrase, ignoring case |
+| `room:!room:example.org` | The room with that exact Matrix room ID |
 | `date:"2026-11-24"` | Messages on November 24 in your local time zone |
 | `date:"yesterday..today"` | Messages on either of those two days |
 | `date:"last week"` | Messages during the previous calendar week |
@@ -85,7 +87,7 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 
 `date:` uses the Matrix event timestamp. A single expression covers the time it describes. Range bounds include the full named day, month, year, or other time unit, and either bound may be omitted. ISO timestamps with an offset and Unix timestamps such as `date:@1700000000` are also accepted. [Notmuch date and time search](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html#date-and-time-search)
 
-`from:` and `date:` are top-level filters. Combine them with spaces or `AND`. Body expressions can still use grouping, such as `(agenda OR minutes) from:"alice"`. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
+`from:`, `date:`, and `room:` are top-level filters. Combine them with spaces or `AND`. Body expressions can still use grouping, such as `(agenda OR minutes) from:"alice" room:"release planning"`. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
 
 ## Read the archive
 

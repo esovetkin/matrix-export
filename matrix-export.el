@@ -469,7 +469,7 @@
   (matrix-export-refresh))
 
 (defun matrix-export-search ()
-  "Search message text with optional from: and date: filters.
+  "Search message text with optional from:, date:, and room: filters.
 An empty query shows all messages."
   (interactive)
   (setq matrix-export--query

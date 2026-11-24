@@ -113,12 +113,12 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
     let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
-    let mut main = room(&ROOM_ID, "Main", Membership::Joined);
+    let mut main = room(&ROOM_ID, "Main Project", Membership::Joined);
     main.member_names
         .insert(ACCOUNT.try_into().unwrap(), "Resident Álïce".into());
     let run = archive
         .start(
-            &[main, room(&LEFT, "Former", Membership::Left)],
+            &[main, room(&LEFT, "Former Project", Membership::Left)],
             false,
             false,
             None,
@@ -162,6 +162,16 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
         530
     );
     assert_eq!(search_count(&reader, r#"from:"ÁLÏ" date:"@20..""#), 0);
+    assert_eq!(search_count(&reader, r#"room:"MAIN proj""#), 60);
+    assert_eq!(search_count(&reader, "room:project"), 590);
+    assert_eq!(search_count(&reader, "room:!left:example.test"), 530);
+    assert_eq!(search_count(&reader, "room:!LEFT:example.test"), 0);
+    assert_eq!(search_count(&reader, "room:nonexistent"), 0);
+    assert_eq!(
+        search_count(&reader, r#"room:main AND from:"álï" date:@10 review"#),
+        10
+    );
+    assert!(search_rows(&reader, r#"room:"""#).is_err());
     assert!(search_rows(&reader, r#"date:"incorrect""#).is_err());
     assert!(search_rows(&reader, r#"from:"unterminated"#).is_err());
 }

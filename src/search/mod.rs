@@ -517,13 +517,24 @@ impl Reader {
         mut visit: impl FnMut(Message) -> Result<()>,
     ) -> Result<()> {
         let query = SearchQuery::parse(text)?;
-        let rooms = self.sender_rooms(&query)?;
+        let rooms = self.query_rooms(&query)?;
+        let room_filter = query.has_room_filter();
+        if room_filter && rooms.is_empty() {
+            return Ok(());
+        }
+        let room_term = if room_filter && rooms.len() == 1 {
+            rooms.keys().next().map(|id| room_key(id))
+        } else {
+            None
+        };
+        let mut terms = vec![MESSAGE];
+        terms.extend(room_term.as_deref());
         const BATCH: u32 = 512;
         let mut upper = query.upper.map_or_else(Vec::new, |key| key.to_vec());
         loop {
             let batch = self.query::<Message>(Query {
                 text: &query.text,
-                terms: &[MESSAGE],
+                terms: &terms,
                 lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
                 upper: &upper,
                 order: Order::Newest,
@@ -535,7 +546,9 @@ impl Reader {
                 let key = message.sort_key();
                 if key != upper {
                     upper = key;
-                    if query.matches_sender(&message, &rooms) {
+                    if (!room_filter || rooms.contains_key(&message.room_id))
+                        && query.matches_sender(&message, &rooms)
+                    {
                         visit(message)?;
                     }
                 }
@@ -546,13 +559,14 @@ impl Reader {
         }
     }
 
-    fn sender_rooms(&self, query: &SearchQuery<'_>) -> Result<BTreeMap<OwnedRoomId, Room>> {
-        if !query.has_sender_filter() {
+    fn query_rooms(&self, query: &SearchQuery<'_>) -> Result<BTreeMap<OwnedRoomId, Room>> {
+        if !query.has_sender_filter() && !query.has_room_filter() {
             return Ok(BTreeMap::new());
         }
         Ok(self
             .rooms()?
             .into_iter()
+            .filter(|room| query.matches_room(room))
             .map(|room| (room.info.id.clone(), room))
             .collect())
     }

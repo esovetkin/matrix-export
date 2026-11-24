@@ -16,6 +16,12 @@ pub(super) struct SearchQuery<'a> {
     pub lower: Option<[u8; 8]>,
     pub upper: Option<[u8; 8]>,
     senders: Vec<String>,
+    rooms: Vec<RoomFilter>,
+}
+
+enum RoomFilter {
+    Id(String),
+    Name(String),
 }
 
 impl<'a> SearchQuery<'a> {
@@ -25,6 +31,7 @@ impl<'a> SearchQuery<'a> {
             "search query is too long (limit 4096 bytes)"
         );
         let mut senders = Vec::new();
+        let mut rooms = Vec::new();
         let mut dates = DateRange::default();
         let mut words = Vec::new();
         let mut rest = text;
@@ -36,9 +43,8 @@ impl<'a> SearchQuery<'a> {
             rest = remaining;
             let head = word.trim_start_matches(['-', '+']);
             let field = head
-                .strip_prefix("from:")
-                .map(|value| ("from", value))
-                .or_else(|| head.strip_prefix("date:").map(|value| ("date", value)));
+                .split_once(':')
+                .filter(|(prefix, _)| matches!(*prefix, "from" | "date" | "room"));
             if let Some((prefix, value)) = field {
                 ensure!(
                     depth == 0 && head == word,
@@ -51,12 +57,21 @@ impl<'a> SearchQuery<'a> {
                 };
                 let value = value.trim();
                 ensure!(!value.is_empty(), "{prefix}: needs a value");
-                if prefix == "from" {
-                    let value = normalize_name(value);
-                    ensure!(!value.is_empty(), "from: needs a visible value");
-                    senders.push(value);
-                } else {
-                    dates.intersect(DateRange::parse(value, now.get_or_insert_with(Local::now))?);
+                match prefix {
+                    "date" => dates
+                        .intersect(DateRange::parse(value, now.get_or_insert_with(Local::now))?),
+                    "room" if value.starts_with('!') => {
+                        rooms.push(RoomFilter::Id(value.to_owned()))
+                    }
+                    _ => {
+                        let value = normalize_name(value);
+                        ensure!(!value.is_empty(), "{prefix}: needs a visible value");
+                        if prefix == "from" {
+                            senders.push(value);
+                        } else {
+                            rooms.push(RoomFilter::Name(value));
+                        }
+                    }
                 }
                 words.push(None);
             } else {
@@ -74,7 +89,7 @@ impl<'a> SearchQuery<'a> {
                     continue;
                 }
                 if joins_filter && matches!(word, "OR" | "NOT" | "XOR") {
-                    bail!("combine from: and date: filters with AND");
+                    bail!("combine from:, date:, and room: filters with AND");
                 }
                 body.push(word);
             }
@@ -87,11 +102,23 @@ impl<'a> SearchQuery<'a> {
             lower: dates.start.map(timestamp_key),
             upper: dates.end.map(timestamp_key),
             senders,
+            rooms,
         })
     }
 
     pub fn has_sender_filter(&self) -> bool {
         !self.senders.is_empty()
+    }
+
+    pub fn has_room_filter(&self) -> bool {
+        !self.rooms.is_empty()
+    }
+
+    pub fn matches_room(&self, room: &Room) -> bool {
+        self.rooms.iter().all(|filter| match filter {
+            RoomFilter::Id(id) => room.info.id.as_str() == id,
+            RoomFilter::Name(name) => normalize_name(room.label()).contains(name),
+        })
     }
 
     pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<OwnedRoomId, Room>) -> bool {
