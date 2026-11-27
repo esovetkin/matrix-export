@@ -65,6 +65,8 @@ These commands work offline using `--config` and `--output`. With an explicit ou
 
 The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
+Search requires index format v2. If you still have a v1 index, run `matrix-export index rebuild` to upgrade it offline, or let the next sync rebuild it.
+
 ## Search from an agent with MCP
 
 Register `matrix-export mcp` as a local stdio MCP server. Use absolute paths so the host can start it from any directory. For hosts that use an `mcpServers` configuration, add this entry.

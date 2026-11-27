@@ -109,6 +109,60 @@ fn search_rows(reader: &Reader, text: &str) -> Result<Vec<Message>> {
 }
 
 #[test]
+fn version_one_index_requires_a_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let run = archive
+        .start(
+            &[room(&ROOM_ID, "Main", Membership::Joined)],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    let file = event(
+        &ROOM_ID,
+        "$file",
+        1,
+        "m.room.message",
+        json!({
+            "msgtype": "m.file", "body": "caption", "filename": "agenda.pdf",
+            "url": "mxc://example.test/file"
+        }),
+    );
+    archive.commit_page(&run, &ROOM_ID, &[file], None).unwrap();
+    archive.publish(&run, None).unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    let path = index_root(&root);
+    ensure_current(&archive, &snapshot, None).unwrap();
+    let active = pointer(&path).unwrap().unwrap();
+    let directory = generation(&path, active.generation);
+    let mut catalog = Catalog::from(&snapshot);
+    catalog.version = 1;
+    let mut writer = xapian::Writer::open(&directory.join("db"), false).unwrap();
+    let transaction = writer.begin().unwrap();
+    transaction
+        .metadata(METADATA, &serde_json::to_vec(&catalog).unwrap())
+        .unwrap();
+    transaction.commit().unwrap();
+    drop(writer);
+
+    let Err(error) = Reader::open(&root, None) else {
+        panic!("version 1 index opened");
+    };
+    assert!(error.to_string().contains("index rebuild"));
+    assert!(verify_current_for_maintenance(&root, &snapshot).is_err());
+
+    ensure_current(&archive, &snapshot, None).unwrap();
+    assert!(!directory.exists());
+    let reader = Reader::open(&root, None).unwrap();
+    let rows = search_rows(&reader, "attachment:agenda.pdf").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event_id.as_str(), "$file");
+}
+
+#[test]
 fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
