@@ -19,6 +19,10 @@ using mx_output = void (*)(void*, const char*, size_t);
 
 namespace {
 struct WildcardTooBroad {};
+struct UnsupportedNgramWildcard {};
+
+constexpr unsigned prefix_flags =
+    Xapian::QueryParser::FLAG_CJK_NGRAM | Xapian::QueryParser::FLAG_WILDCARD;
 
 std::string get(mx_slice input) {
     if (input.length != 0 && input.data == nullptr) throw std::invalid_argument("null input");
@@ -40,6 +44,8 @@ int guarded(mx_output error, void* context, Operation operation) noexcept {
         return 3;
     } catch (const WildcardTooBroad&) {
         return 4;
+    } catch (const UnsupportedNgramWildcard&) {
+        return 5;
     } catch (const Xapian::Error& failure) {
         error(context, failure.get_type(), std::char_traits<char>::length(failure.get_type()));
         return 1;
@@ -49,6 +55,28 @@ int guarded(mx_output error, void* context, Operation operation) noexcept {
     } catch (...) {
         emit(error, context, "unknown native error");
         return 1;
+    }
+}
+
+void validate_ngram_wildcards(std::string_view body) {
+    Xapian::QueryParser probe;
+    bool quoted = false;
+    unsigned previous = 0;
+    for (Xapian::Utf8Iterator it(body.data(), body.size()), end; it != end; ++it) {
+        const auto ch = *it;
+        if (ch == '"' || ch == 0x201c || ch == 0x201d) {
+            quoted = !quoted;
+        } else if (ch == '*' && !quoted && previous >= 128 &&
+                   Xapian::Unicode::is_wordchar(previous)) {
+            // Let the linked Xapian version determine which scripts use n-grams.
+            std::string term;
+            Xapian::Unicode::append_utf8(term, previous);
+            term += '*';
+            if (probe.parse_query(term, prefix_flags).get_type() != Xapian::Query::OP_WILDCARD) {
+                throw UnsupportedNgramWildcard{};
+            }
+        }
+        previous = ch;
     }
 }
 
@@ -179,12 +207,13 @@ int mx_prepare_query(void* db, mx_slice text, size_t max_expansion, void** out,
         parser.set_database(reader);
         parser.set_default_op(Xapian::Query::OP_AND);
         const auto body = get(text);
+        const bool has_asterisk = body.find('*') != std::string::npos;
+        if (has_asterisk) validate_ngram_wildcards(body);
         auto query = parser.parse_query(body,
             Xapian::QueryParser::FLAG_PHRASE | Xapian::QueryParser::FLAG_BOOLEAN |
-            Xapian::QueryParser::FLAG_BOOLEAN_ANY_CASE | Xapian::QueryParser::FLAG_CJK_NGRAM |
-            Xapian::QueryParser::FLAG_WILDCARD);
+            Xapian::QueryParser::FLAG_BOOLEAN_ANY_CASE | prefix_flags);
         if (out != nullptr) {
-            if (body.find('*') != std::string::npos) {
+            if (has_asterisk) {
                 bool changed = false;
                 query = expand_wildcards(reader, query, max_expansion, changed);
             }

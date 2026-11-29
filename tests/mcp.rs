@@ -411,6 +411,81 @@ fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
 }
 
 #[test]
+fn rejects_ngram_wildcards_in_cli_and_mcp_searches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let events = [
+        event(MAIN, "$contiguous", ACCOUNT, 1, "東京都庁 cafés 2026FL001"),
+        event(MAIN, "$separated", ACCOUNT, 2, "東京 京都"),
+    ];
+    let file = room_object(&root, &events);
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "東京都*", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let mut client = Client::start(matrix_export(&config));
+    for query in [
+        "東京都*",
+        "(2026FL* OR 東京都*)",
+        "東京都* AND room:missing",
+        "한*",
+    ] {
+        let output = matrix_export(&config)
+            .args(["search", "--threads", "--stream", "--query", query])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{query}");
+        assert!(output.stdout.is_empty(), "{query}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Use a quoted phrase"));
+        let result = client.call("search_messages", json!({"query": query}));
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Use a quoted phrase")
+        );
+        failure(result, "invalid_query");
+    }
+    for (query, expected) in [
+        ("東京都", &["$separated", "$contiguous"][..]),
+        (r#""東京都""#, &["$contiguous"][..]),
+        (r#""東京都*" AND café*"#, &["$contiguous"][..]),
+        ("“東京都*” AND 2026FL*", &["$contiguous"][..]),
+        (r#"room:"東京都*""#, &["$separated", "$contiguous"][..]),
+    ] {
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{query}"
+        );
+        assert_eq!(
+            ids(&client.search(query, 10, None)),
+            expected.iter().map(|id| (MAIN, *id)).collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+    client.finish();
+}
+
+#[test]
 fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
     assert_local_date_searches(
         "America/Santiago",

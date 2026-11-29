@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 use crate::{
     matrix::EventStatus,
     search::{
-        Message, Reader, Revision, Room, SearchQuery,
+        Message, Reader, Revision, Room, SearchQuery, UnsupportedNgramWildcard,
         presentation::{RoomLabels, message_preview, room_labels, sender_display_name},
     },
 };
@@ -157,6 +157,7 @@ enum ToolError {
     InvalidArguments,
     InvalidQuery,
     WildcardTooBroad,
+    UnsupportedNgramWildcard,
     InvalidCursor,
     StaleCursor,
     IndexUnavailable,
@@ -179,6 +180,7 @@ impl ToolError {
                 "wildcard_too_broad",
                 "The wildcard expansion limit was exceeded. Use longer prefixes or fewer wildcards.",
             ),
+            Self::UnsupportedNgramWildcard => ("invalid_query", UnsupportedNgramWildcard::MESSAGE),
             Self::InvalidCursor => (
                 "invalid_cursor",
                 "Start a new search or use the cursor with its original query.",
@@ -214,6 +216,9 @@ impl ToolError {
     fn from_worker(error: &anyhow::Error) -> Self {
         if Reader::is_wildcard_too_broad(error) {
             return Self::WildcardTooBroad;
+        }
+        if error.is::<UnsupportedNgramWildcard>() {
+            return Self::UnsupportedNgramWildcard;
         }
         if Reader::is_invalid_query(error) {
             return Self::InvalidQuery;

@@ -152,6 +152,8 @@ Adjacent calendar periods meet at midnight. If midnight repeats, they meet at it
 
 Add a trailing `*` to an unquoted body term for prefix matching. For example, `2026FL* room:planning` combines a wildcard with a room filter. Each query can expand its wildcards to at most 256 indexed terms in total. Use longer prefixes or fewer wildcards if the query exceeds that limit.
 
+Trailing wildcards on CJK and other text indexed as character n-grams return an error. Use a quoted phrase such as `"東京都"` to match contiguous characters.
+
 A quoted room filter such as `room:"!alerts"` searches room names when the index has no room with that exact ID.
 
 ## Read the archive

@@ -28,6 +28,7 @@ use crate::{
 use project::{MESSAGE, REPLY, ROOM, key, message_key, room_key, thread_key};
 pub use project::{Message, Room};
 pub(crate) use query::SearchQuery;
+pub(crate) use xapian::UnsupportedNgramWildcard;
 use xapian::{Order, Query, Transaction};
 
 const VERSION: u32 = 3;

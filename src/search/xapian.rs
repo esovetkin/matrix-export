@@ -54,6 +54,21 @@ impl std::fmt::Display for WildcardTooBroad {
 
 impl std::error::Error for WildcardTooBroad {}
 
+#[derive(Debug)]
+pub struct UnsupportedNgramWildcard;
+
+impl UnsupportedNgramWildcard {
+    pub const MESSAGE: &str = "Trailing wildcards are unsupported for CJK and other n-gram text. Use a quoted phrase to match contiguous characters.";
+}
+
+impl std::fmt::Display for UnsupportedNgramWildcard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for UnsupportedNgramWildcard {}
+
 #[repr(C)]
 struct Input<'a> {
     data: *const u8,
@@ -168,6 +183,7 @@ fn native(operation: impl FnOnce(Output, *mut c_void) -> i32) -> Result<()> {
         2 => Err(Modified.into()),
         3 => Err(InvalidQuery.into()),
         4 => Err(WildcardTooBroad.into()),
+        5 => Err(UnsupportedNgramWildcard.into()),
         _ => bail!(
             "Xapian operation failed ({})",
             String::from_utf8_lossy(&error)
