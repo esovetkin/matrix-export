@@ -810,10 +810,13 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     );
     let mut hits = Vec::new();
     index
-        .visit_newest("original", |message| {
-            hits.push(message.room_id);
-            Ok(())
-        })
+        .visit_newest(
+            &crate::search::SearchQuery::parse("original").unwrap(),
+            |message| {
+                hits.push(message.room_id);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(hits, [rooms[0].id.clone()]);
 }

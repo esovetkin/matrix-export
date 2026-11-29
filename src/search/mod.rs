@@ -575,12 +575,11 @@ impl Reader {
 
     pub fn visit_newest(
         &self,
-        text: &str,
+        query: &SearchQuery<'_>,
         mut visit: impl FnMut(Message) -> Result<()>,
     ) -> Result<()> {
-        let query = SearchQuery::parse(text)?;
         self.scan_newest(
-            &query,
+            query,
             None,
             || Ok(()),
             |message| {

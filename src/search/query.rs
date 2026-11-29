@@ -181,6 +181,15 @@ impl<'a> SearchQuery<'a> {
         !self.rooms.is_empty()
     }
 
+    pub fn is_room_id_only(&self) -> bool {
+        matches!(self.rooms.as_slice(), [RoomFilter::Id { .. }])
+            && self.text.is_empty()
+            && self.lower.is_none()
+            && self.upper.is_none()
+            && self.senders.is_empty()
+            && !self.attachments_only
+    }
+
     pub fn matches_attachment_name(&self, name: Option<&str>) -> bool {
         self.attachment_names.is_empty()
             || name.is_some_and(|name| {

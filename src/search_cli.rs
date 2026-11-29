@@ -9,7 +9,7 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::Serialize;
 
 use crate::search::{
-    Message, Reader, Room,
+    Message, Reader, Room, SearchQuery,
     presentation::{RoomLabels, message_preview, room_labels, sender_display_name, single_line},
 };
 
@@ -258,13 +258,15 @@ fn collect_rows(reader: &Reader, query: &str, threads: bool) -> Result<Vec<Row>>
 
 fn visit_rows(
     reader: &Reader,
-    query: &str,
+    text: &str,
     threads: bool,
     mut emit: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
+    let query = SearchQuery::parse(text)?;
+    let collect_matches = !(text.is_empty() || threads && query.is_room_id_only());
     let mut matched = BTreeMap::new();
-    if !query.is_empty() {
-        reader.visit_newest(query, |message| {
+    if collect_matches {
+        reader.visit_newest(&query, |message| {
             matched
                 .entry(thread_key(&message))
                 .or_insert((message.timestamp, message.thread.is_some()));
@@ -278,7 +280,7 @@ fn visit_rows(
     let rooms = reader.rooms()?;
     let labels = room_labels(&rooms);
     let rooms: RoomsById<'_> = rooms.iter().map(|room| (&*room.info.id, room)).collect();
-    if !threads && !query.is_empty() && matched.len() <= FIRST_BATCH {
+    if !threads && collect_matches && matched.len() <= FIRST_BATCH {
         let mut rows = Vec::with_capacity(matched.len());
         for ((room, root), (when, _)) in matched {
             let summary = reader
@@ -350,7 +352,7 @@ fn visit_rows(
         };
 
     if threads
-        && !query.is_empty()
+        && collect_matches
         && matched.len() as u64 <= reader.message_count()? / THREAD_LOOKUP_RATIO
     {
         let mut ordered = Vec::with_capacity(matched.len());
@@ -388,7 +390,13 @@ fn visit_rows(
         Ok(())
     };
 
-    reader.visit_newest("", |message| {
+    let all_messages = SearchQuery::parse("")?;
+    let scan_query = if collect_matches {
+        &all_messages
+    } else {
+        &query
+    };
+    reader.visit_newest(scan_query, |message| {
         if when != Some(message.timestamp)
             && let Some(previous) = when.replace(message.timestamp)
         {
@@ -396,7 +404,7 @@ fn visit_rows(
         }
         let key = thread_key(&message);
         let latest_match = matched.get(&key);
-        if !query.is_empty() && latest_match.is_none() {
+        if collect_matches && latest_match.is_none() {
             return Ok(());
         }
         if threads {
@@ -491,6 +499,14 @@ mod tests {
             assert_eq!(rows[count - 2].event_id, "$a", "{query}");
             assert_eq!(rows[count - 1].event_id, "$z", "{query}");
         }
+
+        let focused = collect_rows(&reader, r#"room:"!main:example.test""#, true).unwrap();
+        let all = collect_rows(&reader, "", true).unwrap();
+        let expected: Vec<_> = all.iter().filter(|row| &row.room_id == main).collect();
+        assert_eq!(
+            serde_json::to_value(&focused).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -578,6 +594,17 @@ mod tests {
 
         let expanded = collect_rows(&reader, "", true).unwrap();
         assert_eq!(expanded.len(), 525);
+        let focused = collect_rows(&reader, r#"room:"!room:example.test""#, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&focused).unwrap(),
+            serde_json::to_value(&expanded).unwrap()
+        );
+        assert!(
+            collect_rows(&reader, "room:!missing:example.test", true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(collect_rows(&reader, "room:!missing:example.test AND", true).is_err());
         let first = expanded
             .iter()
             .take(6)
@@ -614,6 +641,12 @@ mod tests {
             ]
         );
         let expanded_hits = collect_rows(&reader, "needle", true).unwrap();
+        let focused_hits =
+            collect_rows(&reader, "needle AND room:!room:example.test", true).unwrap();
+        assert_eq!(
+            serde_json::to_value(&focused_hits).unwrap(),
+            serde_json::to_value(&expanded_hits).unwrap()
+        );
         assert_eq!(
             expanded_hits
                 .iter()

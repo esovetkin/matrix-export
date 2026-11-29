@@ -578,10 +578,13 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         let reader = search::Reader::open(&root, None).unwrap();
         let mut hits = Vec::new();
         reader
-            .visit_newest("original", |message| {
-                hits.push(message.event_id.to_string());
-                Ok(())
-            })
+            .visit_newest(
+                &search::SearchQuery::parse("original").unwrap(),
+                |message| {
+                    hits.push(message.event_id.to_string());
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(hits, ["$original"]);
     }

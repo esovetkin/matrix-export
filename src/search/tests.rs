@@ -101,7 +101,7 @@ fn search_count(reader: &Reader, text: &str) -> usize {
 
 fn search_rows(reader: &Reader, text: &str) -> Result<Vec<Message>> {
     let mut rows = Vec::new();
-    reader.visit_newest(text, |message| {
+    reader.visit_newest(&SearchQuery::parse(text)?, |message| {
         rows.push(message);
         Ok(())
     })?;
@@ -194,7 +194,7 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let mut candidates = Vec::new();
     reader
         .visit_newest(
-            r#"from:"ÁLÏ" date:"@10..@11" (review OR absent)"#,
+            &SearchQuery::parse(r#"from:"ÁLÏ" date:"@10..@11" (review OR absent)"#).unwrap(),
             |message| {
                 candidates.push(message.timestamp);
                 Ok(())
