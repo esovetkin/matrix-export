@@ -89,7 +89,7 @@ fn unsupported_staging_versions_leave_published_data_intact() {
             let error = maintenance::compact(&root, None, apply).unwrap_err();
             assert!(error.to_string().contains(&expected));
         }
-        assert!(maintenance::recover_prepared(&root, None, true).is_err());
+        assert!(maintenance::recover_prepared(&root, None).is_err());
         assert_eq!(search::rebuild_local(&root, None).unwrap().messages, 1);
         assert_eq!(fs::read(&staging).unwrap(), before);
         assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
@@ -258,6 +258,11 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
     assert!(root.join(room_path(&second, &rooms[0])).exists());
     drop(archive);
     search::rebuild_local(root, None).unwrap();
+    assert!(root.join(room_path(&second, &rooms[0])).exists());
+    Archive::open(root, ACCOUNT, SERVER)
+        .unwrap()
+        .collect_after_index(&fourth)
+        .unwrap();
     assert!(!root.join(room_path(&second, &rooms[0])).exists());
     assert!(root.join(room_path(&third, &rooms[0])).exists());
     assert_eq!(object_count(), 3);
@@ -364,9 +369,15 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
             );
         }
         drop(archive);
-        if installed {
-            search::rebuild_local(root, None).unwrap();
-        }
+        let manifest = fs::read(root.join("manifest.json")).unwrap();
+        let staging = fs::read(root.join(STAGING_DB)).unwrap();
+        let messages = if installed { 2 } else { 1 };
+        assert_eq!(
+            search::rebuild_local(root, None).unwrap().messages,
+            messages
+        );
+        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
+        assert_eq!(fs::read(root.join(STAGING_DB)).unwrap(), staging);
         let archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
         assert_eq!(count(&archive.db, "prepared"), 0);
         assert_eq!(count(&archive.db, "events"), 2);

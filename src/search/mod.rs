@@ -171,15 +171,11 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 }
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
-    archive::maintenance::recover_prepared(root, account, false)?;
     require_snapshot(root, account)?;
     let path = writer_root(root)?;
     let _lock = archive::lock(&root.join(".export/writer.lock"))?;
     let snapshot = require_snapshot(root, account)?;
-    let stats = rebuild(root, &path, &snapshot, None)?;
-    archive::maintenance::collect_after_rebuild(root, &snapshot)
-        .context("index rebuilt, but archive cleanup failed")?;
-    Ok(stats)
+    rebuild(root, &path, &snapshot, None)
 }
 
 fn rebuild(

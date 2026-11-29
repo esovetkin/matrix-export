@@ -22,7 +22,7 @@ use crate::{
 pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
     require_staging_file(&args.output)?;
-    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()), true)?;
+    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()))?;
     let auth = Auth::open(args)?;
     run_with_auth(args, &auth, interrupted).await
 }

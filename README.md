@@ -53,7 +53,7 @@ Sync and compaction require SQLite staging schema v5. Published manifests requir
 
 Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
 
-Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. The room files live under `objects/rooms/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
+Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. The room files live under `objects/rooms/`. Rebuild search on the copy with `matrix-export index rebuild`. Rebuild uses the published snapshot and works with missing or unreadable staging. Sync handles prepared publications, and sync or archive compaction handles archive cleanup. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
 
 ## Search and browse locally
 

@@ -317,6 +317,20 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     archive.require_incremental_base(&snapshot).unwrap();
     assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
 
+    let staging = copy.join(".export/staging.sqlite3");
+    let corrupt = [b'x'; 128];
+    fs::write(&staging, corrupt).unwrap();
+    fs::remove_file(index_root(&copy).join("current.json")).unwrap();
+    assert_eq!(
+        rebuild_local(&copy, None).unwrap(),
+        Stats {
+            rooms: 3,
+            messages: 6
+        }
+    );
+    assert_eq!(fs::read(&staging).unwrap(), corrupt);
+    assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
+
     let reader = Reader::open(&copy, None).unwrap();
     assert_eq!(
         ids(&reader, &ROOM_ID),

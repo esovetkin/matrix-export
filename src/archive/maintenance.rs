@@ -336,28 +336,14 @@ fn report(
     Ok(())
 }
 
-pub(crate) fn collect_after_rebuild(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
-    if !root.join(STAGING_DB).try_exists()? {
-        return Ok(());
-    }
-    let db = readonly(&root.join(STAGING_DB))?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == STAGING_VERSION
-        && super::delta::checkpoint(&db)?.revision.as_deref() == Some(&snapshot.run_id.to_string())
-    {
-        super::delta::live_files(&db, root, snapshot)?.collect(root)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn recover_prepared(root: &Path, account: Option<&str>, for_sync: bool) -> Result<()> {
+pub(crate) fn recover_prepared(root: &Path, account: Option<&str>) -> Result<()> {
     if !root.join(STAGING_DB).try_exists()? {
         return Ok(());
     }
     let db = readonly(&root.join(STAGING_DB))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != STAGING_VERSION {
-        if for_sync && (version != 0 || root.join("manifest.json").try_exists()?) {
+        if version != 0 || root.join("manifest.json").try_exists()? {
             require_staging_version(version)?;
         }
         return Ok(());
