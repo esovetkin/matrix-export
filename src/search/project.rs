@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    archive::{Attachment, PublishedRoom, hash},
+    archive::{PublishedRoom, hash},
     matrix::{Event, EventStatus, RoomInfo},
 };
 
@@ -249,7 +249,7 @@ impl RoomRelations {
             let text = sanitize(body(replacement));
             let attachment = is_attachment(&event.event_type, replacement);
             let attachment_name = attachment
-                .then(|| Attachment::display_name(replacement))
+                .then(|| crate::attachment::display_name(replacement))
                 .flatten()
                 .map(str::to_owned);
             let offset = spool.stream_position()?;
@@ -344,7 +344,7 @@ pub fn visit(
                 text = sanitize(body(content));
                 attachment = is_attachment(&event.event_type, content);
                 if attachment {
-                    attachment_name = Attachment::display_name(content).map(str::to_owned);
+                    attachment_name = crate::attachment::display_name(content).map(str::to_owned);
                 }
             }
         }

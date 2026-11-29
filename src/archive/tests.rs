@@ -63,7 +63,7 @@ fn unsupported_staging_versions_leave_published_data_intact() {
     let room = info("!main:example.test");
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
     let run = archive
-        .start(std::slice::from_ref(&room), false, false, None)
+        .start(std::slice::from_ref(&room), false, None)
         .unwrap();
     archive
         .commit_page(&run, &room.id, &[message(&room, "$original", 1)], None)
@@ -105,7 +105,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let mut rooms = [info("!one:example.test"), info("!two:example.test")];
     let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     for room in &rooms {
         let history = (0..200)
             .map(|i| message(room, &format!("$history{i}"), i))
@@ -127,7 +127,6 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         let run = archive
             .start(
                 &rooms,
-                false,
                 false,
                 Some(SyncCheckpoint {
                     token: &token,
@@ -170,7 +169,6 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         .start(
             &rooms,
             false,
-            false,
             Some(SyncCheckpoint {
                 token: "rename",
                 changes: Some(&changes),
@@ -185,7 +183,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         assert_eq!(room_path(&first, room), room_path(&second, room));
     }
 
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(&run, &rooms[0].id, &[message(&rooms[0], "$new", 501)], None)
         .unwrap();
@@ -201,7 +199,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
             .exists()
     );
 
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(
             &run,
@@ -255,29 +253,18 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
 
 #[tokio::test]
 async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
-    use std::future::ready;
-
-    for (installed, with_media) in [(false, false), (true, false), (false, true), (true, true)] {
+    for installed in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let room = info("!main:example.test");
         let rooms = [room.clone()];
         let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-        let run = archive.start(&rooms, with_media, false, None).unwrap();
-        let original = if with_media {
-            attachment_event(
-                &room,
-                "$original",
-                json!({"url": "mxc://example.test/asset"}),
-            )
-        } else {
-            message(&room, "$original", 1)
-        };
+        let run = archive.start(&rooms, false, None).unwrap();
+        let original = message(&room, "$original", 1);
         archive
             .commit_page(&run, &room.id, std::slice::from_ref(&original), None)
             .unwrap();
-        let attachment = with_media.then(|| root.join(cache_attachment(&archive, &run, &original)));
         let first = finish(&mut archive, &run);
         let previous_bytes = fs::read(root.join("manifest.json")).unwrap();
         private_dir(&root.join("snapshots")).unwrap();
@@ -290,7 +277,6 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
         let run = archive
             .start(
                 &rooms,
-                with_media,
                 false,
                 Some(SyncCheckpoint {
                     token: "prepared-token",
@@ -308,7 +294,7 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
         target.rooms[0].messages = 2;
         target.rooms[0].newest_event_ts = Some(2);
         target.rooms[0].path = Some(
-            delta::object(root, "rooms", None, |file| {
+            delta::room_object(root, None, |file| {
                 archive.write_rows(
                     file,
                     "SELECT record FROM effective_events WHERE run_id = ?1 ORDER BY timestamp",
@@ -337,13 +323,10 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
             );
         }
         drop(archive);
-        if let Some(path) = &attachment {
-            fs::remove_file(path).unwrap();
-        }
-        if installed || with_media {
+        if installed {
             search::rebuild_local(root, None).unwrap();
         }
-        let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
+        let archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
         assert_eq!(count(&archive.db, "prepared"), 0);
         assert_eq!(count(&archive.db, "events"), 2);
         assert_eq!(
@@ -363,22 +346,6 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
                 .is_some()
         );
         assert!(root.join(room_path(&first, &room)).exists());
-        if let Some(path) = attachment {
-            assert!(!path.exists());
-            drop(reader);
-            let run = archive.start(&rooms, true, false, None).unwrap();
-            archive.commit_page(&run, &room.id, &[], None).unwrap();
-            let mut requests = 0;
-            crate::export::download_media(&mut archive, &run, |_| {
-                requests += 1;
-                ready(Ok(original.event_id.as_bytes().to_vec()))
-            })
-            .await
-            .unwrap();
-            assert_eq!(requests, 1);
-            assert!(recovered.same_source(&finish(&mut archive, &run)));
-            assert_eq!(fs::read(path).unwrap(), original.event_id.as_bytes());
-        }
     }
 }
 
@@ -398,7 +365,7 @@ fn redaction_target_arriving_after_its_tombstone_is_never_published_readable() {
     )
     .unwrap()
     .unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(&run, &room.id, &[redaction], None)
         .unwrap();
@@ -406,7 +373,7 @@ fn redaction_target_arriving_after_its_tombstone_is_never_published_readable() {
     drop(archive);
 
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(&run, &room.id, &[message(room, "$target", 2)], None)
         .unwrap();
@@ -428,7 +395,7 @@ fn compaction_pruning_can_be_retried_after_interruption() {
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
     let mut old = Vec::new();
     for i in 0..3 {
-        let run = archive.start(&rooms, false, false, None).unwrap();
+        let run = archive.start(&rooms, false, None).unwrap();
         archive
             .commit_page(
                 &run,
@@ -480,179 +447,6 @@ fn compaction_pruning_can_be_retried_after_interruption() {
     assert_eq!(count(&db, "events"), 3);
 }
 
-fn attachment_event(room: &RoomInfo, id: &str, source: serde_json::Value) -> Event {
-    let mut raw = message(room, id, 1).raw;
-    raw["content"] = source;
-    raw["content"]["msgtype"] = json!("m.file");
-    raw["content"]["body"] = json!(id);
-    Event::from_raw(&room.id, raw).unwrap().unwrap()
-}
-
-fn cache_attachment(archive: &Archive, run: &Run, event: &Event) -> String {
-    let mut attachment = Attachment::from_event(event).unwrap();
-    let path = archive.write_attachment(event.event_id.as_bytes()).unwrap();
-    attachment.path = Some(path.clone());
-    archive.save_attachment(run, &attachment).unwrap();
-    path
-}
-
-#[test]
-fn retained_attachment_survives_text_only_publications() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let room = info("!media:example.test");
-    let rooms = std::slice::from_ref(&room);
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let event = attachment_event(
-        &room,
-        "$file",
-        json!({"url": "mxc://example.test/original"}),
-    );
-    let wanted = Attachment::from_event(&event).unwrap();
-    let original = archive.start(rooms, true, false, None).unwrap();
-    archive
-        .commit_page(&original, &room.id, std::slice::from_ref(&event), None)
-        .unwrap();
-    let path = cache_attachment(&archive, &original, &event);
-    finish(&mut archive, &original);
-
-    let text = archive.start(rooms, false, false, None).unwrap();
-    archive.commit_page(&text, &room.id, &[], None).unwrap();
-    let current = finish(&mut archive, &text);
-    assert!(current.media_index.is_none());
-    assert_eq!(
-        current.retained_attachment(&root, &wanted).as_deref(),
-        Some(&b"$file"[..])
-    );
-    archive
-        .db
-        .execute("DELETE FROM media WHERE run_id = 'current'", [])
-        .unwrap();
-    assert_eq!(
-        current.retained_attachment(&root, &wanted).as_deref(),
-        Some(&b"$file"[..])
-    );
-    let mut mismatched = wanted;
-    mismatched.source = "mxc://example.test/replacement".into();
-    assert!(current.retained_attachment(&root, &mismatched).is_none());
-    mismatched.source = "mxc://example.test/original".into();
-    fs::write(root.join(path), b"wrong").unwrap();
-    assert!(current.retained_attachment(&root, &mismatched).is_none());
-}
-
-#[tokio::test]
-async fn media_sync_backfills_replacement_attachments_in_existing_archives() {
-    use std::future::ready;
-
-    use matrix_sdk::ruma::{event_id, events::room::MediaSource};
-
-    for fallback in ["m.text", "m.file"] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("archive");
-        let room = info("!media:example.test");
-        let rooms = std::slice::from_ref(&room);
-        let original = attachment_event(
-            &room,
-            "$original",
-            json!({"url": "mxc://example.test/original"}),
-        );
-        let fallback_file = attachment_event(
-            &room,
-            "$edit",
-            json!({"url": "mxc://example.test/fallback"}),
-        );
-        let mut raw = message(&room, "$edit", 2).raw;
-        raw["content"] = json!({
-            "msgtype": fallback, "body": "* replacement.txt",
-            "info": {"size": 100000000},
-            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
-            "m.new_content": {
-                "msgtype": "m.file", "body": "replacement.txt",
-                "url": "mxc://example.test/replacement", "info": {"size": 11}
-            }
-        });
-        if fallback == "m.file" {
-            raw["content"]["url"] = json!("mxc://example.test/fallback");
-        }
-        let edit = Event::from_raw(&room.id, raw).unwrap().unwrap();
-        let events = [original, edit];
-        let original_path = {
-            let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-            let run = archive.start(rooms, true, false, None).unwrap();
-            archive.commit_page(&run, &room.id, &events, None).unwrap();
-            let path = cache_attachment(&archive, &run, &events[0]);
-            if fallback == "m.file" {
-                cache_attachment(&archive, &run, &fallback_file);
-            }
-            finish(&mut archive, &run);
-            archive.db.execute_batch(
-                "DROP INDEX event_attachments_v2;
-                 CREATE INDEX event_attachments ON events(run_id, room_id, event_id)
-                 WHERE rank = 1 AND (json_extract(record, '$.type') = 'm.sticker'
-                     OR (json_extract(record, '$.type') = 'm.room.message'
-                         AND json_extract(record, '$.raw.content.msgtype') IN ('m.image', 'm.video', 'm.audio', 'm.file')));",
-            ).unwrap();
-            path
-        };
-
-        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-        let run = archive.start(rooms, true, false, None).unwrap();
-        archive.commit_page(&run, &room.id, &[], None).unwrap();
-        let mut requests = Vec::new();
-        crate::export::download_media(&mut archive, &run, |request| {
-            let MediaSource::Plain(url) = request.source else {
-                panic!("expected plain attachment")
-            };
-            requests.push(url.to_string());
-            ready(Ok(b"replacement".to_vec()))
-        })
-        .await
-        .unwrap();
-        assert_eq!(requests, ["mxc://example.test/replacement"]);
-        let published = finish(&mut archive, &run);
-        let index = published.media_index.unwrap();
-        let records = fs::read_to_string(root.join(&index)).unwrap();
-        let attachments: BTreeMap<_, Attachment> = records
-            .lines()
-            .map(|line| {
-                let attachment: Attachment = serde_json::from_str(line).unwrap();
-                (attachment.event_id.clone(), attachment)
-            })
-            .collect();
-        assert_eq!(attachments.len(), 2);
-        assert_eq!(
-            attachments["$original"].path.as_deref(),
-            Some(original_path.as_str())
-        );
-        let replacement = &attachments["$edit"];
-        assert_eq!(replacement.source, "mxc://example.test/replacement");
-        assert_eq!(replacement.display_name.as_deref(), Some("replacement.txt"));
-        assert_eq!(
-            fs::read(root.join(replacement.path.as_ref().unwrap())).unwrap(),
-            b"replacement"
-        );
-        assert_eq!(fs::read(root.join(&original_path)).unwrap(), b"$original");
-        let reader = search::Reader::open(&root, None).unwrap();
-        assert_eq!(
-            reader
-                .message(&room.id, event_id!("$original"))
-                .unwrap()
-                .unwrap()
-                .body,
-            "replacement.txt"
-        );
-        drop(reader);
-
-        let text = archive.start(rooms, false, true, None).unwrap();
-        archive.commit_page(&text, &room.id, &events, None).unwrap();
-        finish(&mut archive, &text);
-        let media = archive.start(rooms, true, false, None).unwrap();
-        archive.commit_page(&media, &room.id, &[], None).unwrap();
-        assert!(archive.media_candidates(&media, None).unwrap().is_empty());
-        assert_eq!(finish(&mut archive, &media).media_index, Some(index));
-    }
-}
-
 #[test]
 fn invited_rooms_keep_archived_history_after_cleanup() {
     use crate::export::select_rooms;
@@ -662,14 +456,12 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
     let joined = info("!reinvited:example.test");
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
     let run = archive
-        .start(std::slice::from_ref(&joined), true, false, None)
+        .start(std::slice::from_ref(&joined), false, None)
         .unwrap();
-    let attachment = attachment_event(&joined, "$file", json!({"url": "mxc://example.test/file"}));
-    let events = [message(&joined, "$original", 1), attachment];
+    let events = [message(&joined, "$original", 1)];
     archive
         .commit_page(&run, &joined.id, &events, None)
         .unwrap();
-    let file = cache_attachment(&archive, &run, &events[1]);
     let before = finish(&mut archive, &run);
     let original_path = room_path(&before, &joined);
     let mut invited = joined.clone();
@@ -677,12 +469,16 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
     invited.name = None;
     let mut new_invite = info("!new:example.test");
     new_invite.membership = Membership::Invited;
-    let mut previous = before.run_id;
 
-    for (full, include_media, reported) in [
-        (false, false, vec![invited.clone(), new_invite.clone()]),
-        (false, true, vec![]),
-        (true, true, vec![invited.clone(), new_invite.clone()]),
+    let mut another_invite = info("!another:example.test");
+    another_invite.membership = Membership::Invited;
+    for (full, reported) in [
+        (false, vec![invited.clone(), new_invite.clone()]),
+        (false, vec![]),
+        (
+            true,
+            vec![invited.clone(), new_invite.clone(), another_invite],
+        ),
     ] {
         let snapshot = archive.published_snapshot().unwrap().unwrap();
         let selection = select_rooms(
@@ -696,7 +492,6 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         let run = archive
             .start(
                 &rooms,
-                include_media,
                 full,
                 Some(SyncCheckpoint {
                     token: "invite-test",
@@ -708,9 +503,6 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         assert!(archive.rooms(&run).unwrap().iter().all(|room| {
             !room.info.membership.accessible() && !room.check_history && room.error.is_none()
         }));
-        if include_media {
-            assert!(archive.media_candidates(&run, None).unwrap().is_empty());
-        }
         let published = finish(&mut archive, &run);
         let retained = published
             .rooms
@@ -720,7 +512,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         assert_eq!(retained.room.membership, Membership::Invited);
         assert_eq!(retained.room.name, joined.name);
         assert_eq!(retained.status, "skipped");
-        assert_eq!(retained.events, 2);
+        assert_eq!(retained.events, 1);
         assert!(root.join(retained.path.as_ref().unwrap()).is_file());
         assert_eq!(retained.path.as_deref(), Some(original_path));
         let unseen = published
@@ -731,10 +523,6 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         assert_eq!(unseen.status, "skipped");
         assert_eq!(unseen.events, 0);
         assert!(unseen.path.is_none());
-        if !full {
-            assert_ne!(published.run_id, previous);
-        }
-        previous = published.run_id;
         let reader = search::Reader::open(&root, None).unwrap();
         let mut hits = Vec::new();
         reader
@@ -744,352 +532,10 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
             })
             .unwrap();
         assert_eq!(hits, ["$original"]);
-        assert_eq!(fs::read(root.join(&file)).unwrap(), b"$file");
     }
     assert!(
         !root
             .join(format!("snapshots/{}.json", before.run_id))
             .exists()
     );
-}
-
-#[test]
-fn text_only_full_rescan_keeps_cached_attachment_without_republishing() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let rooms = [info("!media:example.test")];
-    let room = &rooms[0];
-    let event = attachment_event(room, "$file", json!({"url": "mxc://example.test/file"}));
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let original = archive.start(&rooms, true, false, None).unwrap();
-    archive
-        .commit_page(&original, &room.id, std::slice::from_ref(&event), None)
-        .unwrap();
-    let path = cache_attachment(&archive, &original, &event);
-    let first = finish(&mut archive, &original);
-    let media_index = first.media_index.unwrap();
-
-    let text = archive.start(&rooms, false, false, None).unwrap();
-    archive.commit_page(&text, &room.id, &[], None).unwrap();
-    let before = finish(&mut archive, &text);
-    let revision = search::Reader::open(&root, None).unwrap().revision;
-    let manifest = fs::read(root.join("manifest.json")).unwrap();
-
-    let full = archive.start(&rooms, false, true, None).unwrap();
-    archive
-        .commit_page(&full, &room.id, std::slice::from_ref(&event), None)
-        .unwrap();
-    let after = finish(&mut archive, &full);
-    assert!(before.same_source(&after));
-    assert_eq!(
-        revision,
-        search::Reader::open(&root, None).unwrap().revision
-    );
-    assert_eq!(manifest, fs::read(root.join("manifest.json")).unwrap());
-
-    drop(archive);
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let media = archive.start(&rooms, true, false, None).unwrap();
-    archive.commit_page(&media, &room.id, &[], None).unwrap();
-    assert!(archive.media_candidates(&media, None).unwrap().is_empty());
-    let after_media = finish(&mut archive, &media);
-    assert_eq!(
-        after_media.media_index.as_deref(),
-        Some(media_index.as_path())
-    );
-    assert_eq!(
-        fs::read(root.join(&path)).unwrap(),
-        event.event_id.as_bytes()
-    );
-
-    let full = archive.start(&rooms, true, true, None).unwrap();
-    archive
-        .commit_page(&full, &room.id, &[event], None)
-        .unwrap();
-    archive.retain_rescanned_media(&full).unwrap();
-    assert!(archive.media_candidates(&full, None).unwrap().is_empty());
-    assert!(after_media.same_source(&finish(&mut archive, &full)));
-}
-
-#[test]
-fn text_only_full_rescan_drops_unusable_cached_attachments() {
-    fn encrypted(iv: &str) -> serde_json::Value {
-        json!({"file": {
-            "url": "mxc://example.test/encrypted",
-            "key": {"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR", "k": "AA", "ext": true},
-            "iv": iv, "hashes": {"sha256": "AA"}, "v": "v2"
-        }})
-    }
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let rooms = [info("!media:example.test")];
-    let room = &rooms[0];
-    let plain = |id, file: &str| {
-        attachment_event(
-            room,
-            id,
-            json!({"url": format!("mxc://example.test/{file}")}),
-        )
-    };
-    let missing = plain("$missing", "missing");
-    let redacted = plain("$redacted", "redacted");
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let original = archive.start(&rooms, true, false, None).unwrap();
-    let old = [
-        plain("$changed", "old"),
-        attachment_event(room, "$encrypted", encrypted("AA")),
-        plain("$missing", "missing"),
-        plain("$redacted", "redacted"),
-        plain("$removed", "removed"),
-    ];
-    archive
-        .commit_page(&original, &room.id, &old, None)
-        .unwrap();
-    for event in &old {
-        cache_attachment(&archive, &original, event);
-    }
-    finish(&mut archive, &original);
-    let text = archive.start(&rooms, false, false, None).unwrap();
-    archive.commit_page(&text, &room.id, &[], None).unwrap();
-    finish(&mut archive, &text);
-    fs::remove_file(
-        root.join("objects/media")
-            .join(hash(missing.event_id.as_bytes())),
-    )
-    .unwrap();
-
-    let redaction = Event::from_raw(
-        &room.id,
-        json!({
-            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 2,
-            "type": "m.room.redaction", "content": {"redacts": "$redacted"}
-        }),
-    )
-    .unwrap()
-    .unwrap();
-    let full = archive.start(&rooms, false, true, None).unwrap();
-    archive
-        .commit_page(
-            &full,
-            &room.id,
-            &[
-                plain("$changed", "new"),
-                attachment_event(room, "$encrypted", encrypted("AQ")),
-                missing,
-                redacted,
-                redaction,
-            ],
-            None,
-        )
-        .unwrap();
-    finish(&mut archive, &full);
-    assert_eq!(count(&archive.db, "media"), 0);
-
-    let media = archive.start(&rooms, true, false, None).unwrap();
-    let candidates = archive
-        .media_candidates(&media, None)
-        .unwrap()
-        .into_iter()
-        .filter_map(|event| Attachment::from_event(&event).map(|record| record.event_id))
-        .collect::<Vec<_>>();
-    assert_eq!(candidates, ["$changed", "$encrypted", "$missing"]);
-}
-
-#[tokio::test]
-async fn unchanged_sync_repairs_damaged_attachments_past_cached_results() {
-    use std::future::ready;
-
-    use matrix_sdk::ruma::events::room::MediaSource;
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let rooms = [info("!media:example.test")];
-    let room = &rooms[0];
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let original = archive.start(&rooms, true, false, None).unwrap();
-    let cached = (0..128)
-        .map(|i| {
-            attachment_event(
-                room,
-                &format!("$cached{i:03}"),
-                json!({"url": "mxc://example.test/cached"}),
-            )
-        })
-        .collect::<Vec<_>>();
-    let missing = attachment_event(
-        room,
-        "$missing",
-        json!({"url": "mxc://example.test/missing"}),
-    );
-    archive
-        .commit_page(&original, &room.id, &cached, Some("more"))
-        .unwrap();
-    archive
-        .commit_page(&original, &room.id, std::slice::from_ref(&missing), None)
-        .unwrap();
-    let shared = archive.write_attachment(b"cached").unwrap();
-    for event in &cached {
-        let mut attachment = Attachment::from_event(event).unwrap();
-        attachment.path = Some(shared.clone());
-        archive.save_attachment(&original, &attachment).unwrap();
-    }
-    let missing_path = root.join(cache_attachment(&archive, &original, &missing));
-    let baseline = finish(&mut archive, &original);
-    let revision = search::Reader::open(&root, None).unwrap().revision;
-    drop(archive);
-
-    for (staged, corrupt) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-        let run = archive.start(&rooms, true, false, None).unwrap();
-        archive.commit_page(&run, &room.id, &[], None).unwrap();
-        if staged {
-            cache_attachment(&archive, &run, &missing);
-            drop(archive);
-            archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-        }
-        if corrupt {
-            fs::write(&missing_path, b"damaged!").unwrap();
-            assert_eq!(
-                fs::metadata(&missing_path).unwrap().len(),
-                missing.event_id.as_bytes().len() as u64
-            );
-            drop(archive);
-            let error = maintenance::compact(&root, Some(ACCOUNT), false).unwrap_err();
-            assert!(error.to_string().contains("attachment digest mismatch"));
-            archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-        } else {
-            fs::remove_file(&missing_path).unwrap();
-        }
-        let mut requests = 0;
-        crate::export::download_media(&mut archive, &run, |request| {
-            assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/missing"));
-            requests += 1;
-            ready(Ok(missing.event_id.as_bytes().to_vec()))
-        }).await.unwrap();
-        assert_eq!(requests, 1);
-        assert_eq!(
-            fs::read(&missing_path).unwrap(),
-            missing.event_id.as_bytes()
-        );
-        assert!(baseline.same_source(&finish(&mut archive, &run)));
-        assert_eq!(
-            search::Reader::open(&root, None).unwrap().revision,
-            revision
-        );
-    }
-}
-
-#[test]
-fn attachment_pages_skip_text_without_scanning_or_sorting() {
-    use rusqlite::StatementStatus;
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let rooms = [info("!media:example.test")];
-    let room = &rooms[0];
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let baseline = archive.start(&rooms, true, false, None).unwrap();
-    archive.commit_page(&baseline, &room.id, &[], None).unwrap();
-    archive.publish(&baseline, None).unwrap();
-    archive
-        .db
-        .execute_batch("DROP INDEX event_attachments_v2")
-        .unwrap();
-    let record = serde_json::to_string(&message(room, "$text", 1)).unwrap();
-    let fill = |archive: &Archive, first, last| {
-        archive.db.execute(
-            "WITH RECURSIVE numbers(n) AS (
-                 SELECT ?1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?2
-             )
-             INSERT INTO events SELECT 'current', ?3, printf('$text%05d', n), n, 1, ?4 FROM numbers",
-            params![first, last, room.id.as_str(), record],
-        ).unwrap();
-    };
-    fill(&archive, 1, 8192);
-    drop(archive);
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let run = archive.start(&rooms, true, false, None).unwrap();
-
-    for size in [8192, 32768] {
-        if size == 32768 {
-            fill(&archive, 8193, size);
-        }
-        let start = Instant::now();
-        assert!(archive.media_candidates(&run, None).unwrap().is_empty());
-        let elapsed = start.elapsed();
-        let mut page = archive.db.prepare(&attachment_page_sql()).unwrap();
-        assert!(
-            page.query(params![run.id, "", "", delta::CURRENT])
-                .unwrap()
-                .next()
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(page.get_status(StatementStatus::FullscanStep), 0);
-        assert_eq!(page.get_status(StatementStatus::Sort), 0);
-        let steps = page.get_status(StatementStatus::VmStep);
-        assert!(steps < 128, "{steps} VM steps for {size} text events");
-        eprintln!(
-            "{size} text events: media candidates in {elapsed:?}, {steps} SQLite VM steps in the page query"
-        );
-    }
-}
-
-#[test]
-fn attachment_pages_use_effective_events_and_deduplicate_staged_keys() {
-    let temp = tempfile::tempdir().unwrap();
-    let rooms = [info("!media:example.test")];
-    let room = &rooms[0];
-    let root = temp.path().join("archive");
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let file = |id| attachment_event(room, id, json!({"url": "mxc://example.test/file"}));
-    let baseline = archive.start(&rooms, true, false, None).unwrap();
-    archive
-        .commit_page(
-            &baseline,
-            &room.id,
-            &[file("$duplicate"), file("$changed"), file("$hidden")],
-            None,
-        )
-        .unwrap();
-    archive.publish(&baseline, None).unwrap();
-
-    let next = archive.start(&rooms, true, false, None).unwrap();
-    let mut updated = file("$duplicate");
-    updated.raw["unsigned"] = json!({"age": 12});
-    let redaction = Event::from_raw(
-        &room.id,
-        json!({
-            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 2,
-            "type": "m.room.redaction", "content": {"redacts": "$hidden"}
-        }),
-    )
-    .unwrap()
-    .unwrap();
-    let mut raw_sticker = message(room, "$sticker", 2).raw;
-    raw_sticker["type"] = json!("m.sticker");
-    raw_sticker["content"] = json!({"url": "mxc://example.test/sticker", "body": "Sticker"});
-    let sticker = Event::from_raw(&room.id, raw_sticker).unwrap().unwrap();
-    archive
-        .commit_page(
-            &next,
-            &room.id,
-            &[message(room, "$changed", 1), updated, redaction, sticker],
-            None,
-        )
-        .unwrap();
-
-    let candidates = archive.media_candidates(&next, None).unwrap();
-    let ids = candidates
-        .iter()
-        .map(|event| event.event_id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, ["$duplicate", "$sticker"]);
-    assert_eq!(candidates[0].raw["unsigned"]["age"], 12);
-    let next_page = archive
-        .media_candidates(&next, Some((room.id.as_str(), "$duplicate")))
-        .unwrap();
-    assert_eq!(next_page.len(), 1);
-    assert_eq!(next_page[0].event_id.as_str(), "$sticker");
 }

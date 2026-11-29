@@ -1,13 +1,9 @@
-use std::{
-    fs,
-    io::{Cursor, Read},
-    path::Path,
-};
+use std::{fs, io::Cursor, path::Path};
 
 use matrix_sdk::ruma::{api::client::error::ErrorKind, room_id, serde::Raw, user_id};
 use matrix_sdk_crypto::{
-    AttachmentDecryptor, AttachmentEncryptor, DecryptionSettings, OlmMachine, TrustRequirement,
-    decrypt_room_key_export, encrypt_room_key_export,
+    DecryptionSettings, OlmMachine, TrustRequirement, decrypt_room_key_export,
+    encrypt_room_key_export,
     olm::ExportedRoomKey,
     vodozemac::{
         megolm::{GroupSession, InboundGroupSession, SessionConfig},
@@ -89,7 +85,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     };
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     assert!(Archive::open(&root, USER, SERVER).is_err());
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     assert!(
         archive
             .commit_page(
@@ -110,8 +106,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     drop(archive);
 
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    assert!(archive.start(&[], true, false, None).is_err());
-    let resumed = archive.start(&[], false, false, None).unwrap();
+    let resumed = archive.start(&[], false, None).unwrap();
     assert_eq!(resumed.id, run.id);
     let progress = archive
         .rooms(&run)
@@ -163,7 +158,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
 
     drop(archive);
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    let fresh = archive.start(&rooms[..1], false, true, None).unwrap();
+    let fresh = archive.start(&rooms[..1], true, None).unwrap();
     assert_ne!(fresh.id, run.id);
     let mut redaction = raw_message("$redaction", 300, USER);
     redaction["type"] = json!("m.room.redaction");
@@ -238,7 +233,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
         member_names: Default::default(),
     }];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let initial = archive.start(&rooms, false, false, None).unwrap();
+    let initial = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(&initial, &room, &[placeholder], None)
         .unwrap();
@@ -272,7 +267,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
     assert_eq!(record.event_id.as_str(), "$encrypted");
     assert_eq!(record.status, EventStatus::Readable);
     assert_eq!(record.raw["content"]["body"], "old plaintext");
-    let next = archive.start(&rooms, false, false, None).unwrap();
+    let next = archive.start(&rooms, false, None).unwrap();
     archive.commit_page(&next, &room, &[record], None).unwrap();
     let new_manifest = archive.publish(&next, None).unwrap();
     assert!(!new_manifest.partial());
@@ -543,7 +538,7 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     let rooms = [room("!room:example.test", Membership::Joined)];
     let id = &rooms[0].id;
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     let stale = Event::from_raw(id, raw_message("$stale", 200, "@bob:example.test"))
         .unwrap()
         .unwrap();
@@ -612,129 +607,6 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     );
 }
 
-#[tokio::test]
-async fn archives_requested_media_and_reports_failures() {
-    use matrix_sdk::ruma::events::room::MediaSource;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("archive");
-    let rooms = [room("!media:example.test", Membership::Joined)];
-    let id = &rooms[0].id;
-    let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, true, false, None).unwrap();
-
-    let bytes = b"attachment contents";
-    let mut clear = Cursor::new(bytes);
-    let mut encryptor = AttachmentEncryptor::new(&mut clear);
-    let mut ciphertext = Vec::new();
-    encryptor.read_to_end(&mut ciphertext).unwrap();
-    let descriptor = encryptor.finish();
-    let mut file = serde_json::to_value(&descriptor).unwrap();
-    file["url"] = json!("mxc://example.test/encrypted");
-    let media = |event_id, content| {
-        let mut value = raw_message(event_id, 100, "@bob:example.test");
-        value["content"] = content;
-        Event::from_raw(id, value).unwrap().unwrap()
-    };
-    let staged = [
-        media(
-            "$plain",
-            json!({"msgtype":"m.file", "url":"mxc://example.test/plain", "body":"../escape"}),
-        ),
-        media(
-            "$encrypted",
-            json!({"msgtype":"m.file", "file":file, "body":"encrypted.txt"}),
-        ),
-        media(
-            "$large",
-            json!({"msgtype":"m.file", "url":"mxc://example.test/large", "info":{"size":100000000}}),
-        ),
-        media(
-            "$missing",
-            json!({"msgtype":"m.file", "url":"mxc://example.test/missing", "body":"missing.txt"}),
-        ),
-    ];
-    archive.commit_page(&run, id, &staged, None).unwrap();
-
-    let plain = crate::export::fetch_attachment(&staged[0], &archive, |request| async move {
-        assert!(matches!(request.source, MediaSource::Plain(_)));
-        Ok(bytes.to_vec())
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(plain.display_name.as_deref(), Some("../escape"));
-    assert_eq!(
-        fs::read(root.join(plain.path.as_ref().unwrap())).unwrap(),
-        bytes
-    );
-    archive.save_attachment(&run, &plain).unwrap();
-
-    let encrypted = crate::export::fetch_attachment(&staged[1], &archive, |request| async move {
-        assert!(matches!(request.source, MediaSource::Encrypted(_)));
-        let mut read = Cursor::new(ciphertext);
-        let mut decryptor = AttachmentDecryptor::new(&mut read, descriptor).unwrap();
-        let mut clear = Vec::new();
-        decryptor.read_to_end(&mut clear).unwrap();
-        Ok(clear)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(encrypted.path, plain.path);
-    archive.save_attachment(&run, &encrypted).unwrap();
-
-    let large = crate::export::fetch_attachment(&staged[2], &archive, |_| async {
-        panic!("oversized declared attachment should not be requested")
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(large.error.as_deref().unwrap().contains("32 MiB"));
-    archive.save_attachment(&run, &large).unwrap();
-
-    let missing = crate::export::fetch_attachment(&staged[3], &archive, |_| async {
-        Err(sdk_error(404, ErrorKind::NotFound))
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        missing.error.as_deref(),
-        Some("Matrix HTTP 404 (M_NOT_FOUND)")
-    );
-    archive.save_attachment(&run, &missing).unwrap();
-    assert!(archive.media_candidates(&run, None).unwrap().is_empty());
-
-    let manifest = archive.publish(&run, None).unwrap();
-    assert!(manifest.partial());
-    assert_eq!(manifest.rooms[0].media_failures, 2);
-    let index = manifest.media_index.unwrap();
-    assert_eq!(json_lines(&root.join(&index)).len(), 4);
-    let before = archive.published_snapshot().unwrap().unwrap();
-    let retry = archive.start(&rooms, true, false, None).unwrap();
-    archive.commit_page(&retry, id, &[], None).unwrap();
-    let retry_ids = archive
-        .media_candidates(&retry, None)
-        .unwrap()
-        .into_iter()
-        .map(|event| event.event_id.to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(retry_ids, ["$large", "$missing"]);
-    archive.save_attachment(&retry, &large).unwrap();
-    archive.save_attachment(&retry, &missing).unwrap();
-    let manifest = archive.publish(&retry, None).unwrap();
-    assert_eq!(manifest.media_index.as_deref(), Some(index.as_str()));
-    assert!(before.same_source(&archive.published_snapshot().unwrap().unwrap()));
-    assert_eq!(fs::read_dir(root.join("objects/media")).unwrap().count(), 1);
-    assert_eq!(
-        fs::read_dir(root.join("objects/media-index"))
-            .unwrap()
-            .count(),
-        1
-    );
-}
-
 #[test]
 fn detects_missing_thread_replies_and_deduplicates_backfill() {
     let dir = tempfile::tempdir().unwrap();
@@ -742,7 +614,7 @@ fn detects_missing_thread_replies_and_deduplicates_backfill() {
     let rooms = [room("!thread:example.test", Membership::Joined)];
     let id = &rooms[0].id;
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     let mut parent = raw_message("$root", 10, "@alice:example.test");
     parent["unsigned"] = json!({"m.relations":{"m.thread":{"count":2}}});
     let reply = |event_id, timestamp| {
@@ -778,7 +650,7 @@ async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
         room("!empty:example.test", Membership::Left),
     ];
     let mut archive = Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     let mut progress = archive.rooms(&run).unwrap().into_iter();
     let mut blocked = progress.next().unwrap();
     let mut empty = progress.next().unwrap();
@@ -820,7 +692,7 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     ];
     let root = temp.path().join("archive");
     let mut archive = Archive::open(&root, USER, "https://example.test/").unwrap();
-    let original = archive.start(&rooms, false, false, None).unwrap();
+    let original = archive.start(&rooms, false, None).unwrap();
     for info in &rooms {
         let event = Event::from_raw(&info.id, raw_message("$original", 10, USER))
             .unwrap()
@@ -833,7 +705,7 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     let previous = archive.published_snapshot().unwrap().unwrap();
     crate::search::advance_to(&archive, None, &previous, None).unwrap();
 
-    let rescan = archive.start(&rooms, false, true, None).unwrap();
+    let rescan = archive.start(&rooms, true, None).unwrap();
     let mut progress = archive.rooms(&rescan).unwrap().into_iter();
     let forbidden = || {
         let kind = serde_json::from_value(json!({"errcode": "M_FORBIDDEN"})).unwrap();
@@ -969,7 +841,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
     };
 
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    let original = archive.start(&rooms, false, false, None).unwrap();
+    let original = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(
             &original,
@@ -985,7 +857,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
             .as_str()
             .unwrap(),
     );
-    let incremental = archive.start(&rooms, false, false, None).unwrap();
+    let incremental = archive.start(&rooms, false, None).unwrap();
     assert_eq!(
         archive
             .previous_boundary(&incremental, &rooms[0])
@@ -999,7 +871,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
             .unwrap(),
         None
     );
-    assert!(archive.start(&rooms, false, true, None).is_err());
+    assert!(archive.start(&rooms, true, None).is_err());
     archive
         .commit_page(
             &incremental,
@@ -1011,7 +883,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
 
     drop(archive);
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
-    let resumed = archive.start(&rooms, false, false, None).unwrap();
+    let resumed = archive.start(&rooms, false, None).unwrap();
     assert_eq!(resumed.id, incremental.id);
     let mut progress = archive.rooms(&resumed).unwrap().remove(0);
     let mut redaction = raw("$redaction", 30);
@@ -1063,7 +935,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
     assert_eq!(lines[0]["status"], "redacted");
     assert_eq!(json_lines(&old_path)[0]["status"], "readable");
 
-    let full = archive.start(&rooms, false, true, None).unwrap();
+    let full = archive.start(&rooms, true, None).unwrap();
     assert_eq!(archive.previous_boundary(&full, &rooms[0]).unwrap(), None);
     archive
         .commit_page(&full, id, &[event("$new", 40)], None)
@@ -1097,7 +969,6 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
     let baseline = archive
         .start(
             &rooms,
-            false,
             false,
             Some(SyncCheckpoint {
                 token: "s1",
@@ -1135,7 +1006,6 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
         .start(
             &inventory,
             false,
-            false,
             Some(SyncCheckpoint {
                 token: "s2",
                 changes: Some(&changes),
@@ -1160,7 +1030,6 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
     let resumed = archive
         .start(
             &[],
-            false,
             false,
             Some(SyncCheckpoint {
                 token: "s3",
@@ -1229,7 +1098,6 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
             .start(
                 &original_rooms,
                 false,
-                false,
                 Some(SyncCheckpoint {
                     token: "saved",
                     changes: None,
@@ -1255,7 +1123,6 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
             archive
                 .start(
                     std::slice::from_ref(&a),
-                    false,
                     full,
                     Some(SyncCheckpoint {
                         token: "refreshed",
@@ -1300,7 +1167,6 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         let fallback = archive
             .start(
                 &rooms,
-                false,
                 full,
                 Some(SyncCheckpoint {
                     token: &refreshed.next_batch,
@@ -1355,7 +1221,6 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         let next = archive
             .start(
                 &rooms,
-                false,
                 false,
                 Some(SyncCheckpoint {
                     token: "next",

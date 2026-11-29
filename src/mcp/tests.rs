@@ -31,7 +31,6 @@ fn publish(archive: &mut Archive, messages: &[(&str, i64)]) {
                 member_names: Default::default(),
             }],
             false,
-            false,
             None,
         )
         .unwrap();

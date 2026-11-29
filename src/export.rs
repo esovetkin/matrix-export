@@ -4,17 +4,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-#[cfg(test)]
-use matrix_sdk::media::MediaRequestParameters;
 use matrix_sdk::{
     Client, Error as SdkError,
     deserialized_responses::TimelineEvent,
     room::{IncludeRelations, Messages, RelationsOptions, Room},
     ruma::{OwnedRoomId, api::MatrixVersion, events::relation::RelationType, uint},
 };
-
-#[cfg(test)]
-use crate::archive::Attachment;
 
 use crate::{
     Args,
@@ -113,7 +108,6 @@ async fn export(
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
         &rooms,
-        false,
         args.full,
         Some(SyncCheckpoint {
             token: &sync.next_batch,
@@ -262,7 +256,6 @@ async fn export(
         .filter(|room| room.status == "skipped")
         .count();
     let undecryptable: u64 = manifest.rooms.iter().map(|room| room.undecryptable).sum();
-    let media_failures: u64 = manifest.rooms.iter().map(|room| room.media_failures).sum();
     let messages: u64 = manifest.rooms.iter().map(|room| room.messages).sum();
     for entry in &manifest.rooms {
         if let Some(error) = &entry.error {
@@ -278,7 +271,7 @@ async fn export(
         );
     }
     println!(
-        "{} · {messages} messages across {} rooms, {failed_rooms} partial or inaccessible, {skipped} skipped, {undecryptable} undecryptable events, {media_failures} attachment failures",
+        "{} · {messages} messages across {} rooms, {failed_rooms} partial or inaccessible, {skipped} skipped, {undecryptable} undecryptable events",
         args.output.join("manifest.json").display(),
         manifest.rooms.len(),
     );
@@ -486,57 +479,4 @@ async fn complete_threads(
         )?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn download_media<F, Fut>(
-    archive: &mut Archive,
-    run: &Run,
-    mut fetch: F,
-) -> Result<()>
-where
-    F: FnMut(MediaRequestParameters) -> Fut,
-    Fut: Future<Output = Result<Vec<u8>, SdkError>>,
-{
-    archive.retain_rescanned_media(run)?;
-    let mut after = None;
-    loop {
-        let events = archive.media_candidates(
-            run,
-            after
-                .as_ref()
-                .map(|(room, event): &(String, String)| (room.as_str(), event.as_str())),
-        )?;
-        if events.is_empty() {
-            return Ok(());
-        }
-        for event in events {
-            after = Some((event.room_id.to_string(), event.event_id.to_string()));
-            if let Some(attachment) = fetch_attachment(&event, archive, &mut fetch).await? {
-                archive.save_attachment(run, &attachment)?;
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn fetch_attachment<F, Fut>(
-    event: &Event,
-    archive: &Archive,
-    fetch: F,
-) -> Result<Option<Attachment>>
-where
-    F: FnOnce(MediaRequestParameters) -> Fut,
-    Fut: Future<Output = Result<Vec<u8>, SdkError>>,
-{
-    let Some(mut attachment) = Attachment::from_event(event) else {
-        return Ok(None);
-    };
-    match crate::attachment::download(event, fetch).await {
-        Ok(bytes) => attachment.path = Some(archive.write_attachment(&bytes)?),
-        Err(error) if error.downcast_ref::<SdkError>().is_some() => return Err(error),
-        Err(error) => attachment.error = Some(error.to_string()),
-    }
-    Ok(Some(attachment))
 }

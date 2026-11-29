@@ -18,10 +18,12 @@ use url::Url;
 
 use crate::{
     Args, LocalArgs,
-    archive::{Attachment, MAX_MEDIA_BYTES, PublishedArchive, PublishedRoom, verify_private_dir},
+    archive::{PublishedArchive, PublishedRoom, verify_private_dir},
     auth::Auth,
     matrix::{self, Event, EventStatus},
 };
+
+const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn run(
     local: LocalArgs,
@@ -56,7 +58,7 @@ async fn run_with_auth(
     verify_private_dir(&root)?;
     let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
-    let mut attachment = resolve_attachment(&root, &snapshot, room, event)?;
+    let mut resolved = resolve_attachment(&root, &snapshot, room, event)?;
     let directory = match directory {
         Some(directory) => std::path::absolute(directory)?,
         None => dirs::download_dir()
@@ -69,14 +71,6 @@ async fn run_with_auth(
         !directory.starts_with(&root),
         "download directory must be outside the archive"
     );
-    if let Some(bytes) = attachment.retained_bytes(&root, &snapshot) {
-        return save(
-            &root,
-            &directory,
-            attachment.record.display_name.as_deref(),
-            &bytes,
-        );
-    }
     let account = snapshot
         .account
         .parse()
@@ -93,15 +87,7 @@ async fn run_with_auth(
     let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
         .context("no published Matrix archive")?;
     if !snapshot.same_source(&current) {
-        attachment = resolve_attachment(&root, &current, room, event)?;
-        if let Some(bytes) = attachment.retained_bytes(&root, &current) {
-            return save(
-                &root,
-                &directory,
-                attachment.record.display_name.as_deref(),
-                &bytes,
-            );
-        }
+        resolved = resolve_attachment(&root, &current, room, event)?;
     }
     let client = auth
         .connect(false)
@@ -112,7 +98,7 @@ async fn run_with_auth(
         "saved Matrix session uses a different homeserver"
     );
     let client = &client;
-    let bytes = download(&attachment.event, |request| async move {
+    let bytes = download(&resolved, |request| async move {
         matrix::retry(|| async { client.media().get_media_content(&request, false).await }).await
     })
     .await
@@ -123,26 +109,7 @@ async fn run_with_auth(
         ),
         None => error,
     })?;
-    save(
-        &root,
-        &directory,
-        attachment.record.display_name.as_deref(),
-        &bytes,
-    )
-}
-
-struct ResolvedAttachment {
-    event: Event,
-    record: Attachment,
-    previous_records: Vec<Attachment>,
-}
-
-impl ResolvedAttachment {
-    fn retained_bytes(&self, root: &Path, snapshot: &PublishedArchive) -> Option<Vec<u8>> {
-        std::iter::once(&self.record)
-            .chain(&self.previous_records)
-            .find_map(|record| snapshot.retained_attachment(root, record))
-    }
+    save(&root, &directory, display_name(content(&resolved)), &bytes)
 }
 
 fn resolve_attachment(
@@ -150,31 +117,26 @@ fn resolve_attachment(
     snapshot: &PublishedArchive,
     room: &RoomId,
     event: &EventId,
-) -> Result<ResolvedAttachment> {
+) -> Result<Event> {
     let room = snapshot
         .rooms
         .iter()
         .find(|entry| entry.room.id == room)
         .context("room is unavailable in the local archive")?;
-    let (event, previous) = attachment_event(root, room, event)?;
-    let record = Attachment::from_event(&event).context("no attachment on this message")?;
-    let previous_records = previous
-        .iter()
-        .filter(|earlier| Attachment::same_media_source(earlier, &event))
-        .filter_map(Attachment::from_event)
-        .collect();
-    Ok(ResolvedAttachment {
-        event,
-        record,
-        previous_records,
-    })
+    let event = attachment_event(root, room, event)?;
+    ensure!(
+        event.event_type == "m.sticker"
+            || (event.event_type == "m.room.message"
+                && matches!(
+                    content(&event)["msgtype"].as_str(),
+                    Some("m.image" | "m.video" | "m.audio" | "m.file")
+                )),
+        "no attachment on this message"
+    );
+    Ok(event)
 }
 
-fn attachment_event(
-    root: &Path,
-    room: &PublishedRoom,
-    id: &EventId,
-) -> Result<(Event, Vec<Event>)> {
+fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<Event> {
     let mut original = None;
     let mut edits = Vec::new();
     room.visit_events(root, |event| {
@@ -196,26 +158,44 @@ fn attachment_event(
         .and_then(serde_json::Value::as_str)
         == Some("m.replace")
     {
-        return Ok((original, Vec::new()));
+        return Ok(original);
     }
-    edits.retain(|edit| edit.sender == original.sender && edit.event_type == original.event_type);
-    edits.sort_unstable_by(|left, right| {
-        (left.origin_server_ts, &left.event_id).cmp(&(right.origin_server_ts, &right.event_id))
-    });
-    let Some(latest) = edits.pop() else {
-        return Ok((original, edits));
-    };
-    edits.reverse();
-    edits.push(original);
-    Ok((latest, edits))
+    Ok(edits
+        .into_iter()
+        .filter(|edit| edit.sender == original.sender && edit.event_type == original.event_type)
+        .max_by(|left, right| {
+            (left.origin_server_ts, &left.event_id).cmp(&(right.origin_server_ts, &right.event_id))
+        })
+        .unwrap_or(original))
 }
 
-pub(crate) async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
+fn content(event: &Event) -> &serde_json::Value {
+    let content = &event.raw["content"];
+    if event.event_type == "m.room.message"
+        && content
+            .pointer("/m.relates_to/rel_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("m.replace")
+    {
+        &content["m.new_content"]
+    } else {
+        content
+    }
+}
+
+pub(crate) fn display_name(content: &serde_json::Value) -> Option<&str> {
+    content
+        .get("filename")
+        .or_else(|| content.get("body"))
+        .and_then(serde_json::Value::as_str)
+}
+
+async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
 where
     F: FnOnce(MediaRequestParameters) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, SdkError>>,
 {
-    let content = Attachment::content(event);
+    let content = content(event);
     const TOO_LARGE: &str = "attachment exceeds the 32 MiB limit";
     ensure!(
         content
@@ -307,9 +287,14 @@ fn save(root: &Path, directory: &Path, name: Option<&str>, bytes: &[u8]) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, os::unix::fs::symlink};
+    use std::{
+        future::ready,
+        io::{Cursor, Read},
+        os::unix::fs::symlink,
+    };
 
-    use matrix_sdk::ruma::event_id;
+    use matrix_sdk::ruma::{event_id, room_id};
+    use matrix_sdk_crypto::{AttachmentDecryptor, AttachmentEncryptor};
     use serde_json::json;
 
     use super::*;
@@ -319,117 +304,49 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn renamed_attachment_reuses_verified_earlier_event_with_same_descriptor() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("archive");
-        let directory = temp.path().join("downloads");
-        let account = "@alice:example.test";
-        let room: RoomInfo = serde_json::from_value(json!({
-            "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
-        }))
-        .unwrap();
-        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
-        let run = archive
-            .start(std::slice::from_ref(&room), true, false, None)
-            .unwrap();
-        let plain = json!({"url": "mxc://example.test/plain"});
-        let old = json!({"url": "mxc://example.test/old"});
-        let encrypted = |iv| {
-            json!({"file": {
-                "url": "mxc://example.test/encrypted",
-                "key": {"kty": "oct", "key_ops": ["encrypt", "decrypt"], "alg": "A256CTR",
-                        "k": "AA", "ext": true},
-                "iv": iv, "hashes": {"sha256": "AA"}, "v": "v2",
-            }})
-        };
-        let cases = [
-            ("plain", plain.clone(), None, plain.clone(), true),
-            ("encrypted", encrypted("AA"), None, encrypted("AA"), true),
-            ("changed-iv", encrypted("AA"), None, encrypted("AQ"), false),
-            (
-                "earlier-edit",
-                old.clone(),
-                Some(plain.clone()),
-                plain,
-                true,
-            ),
-            (
-                "earlier-changed-iv",
-                old,
-                Some(encrypted("AA")),
-                encrypted("AQ"),
-                false,
-            ),
-        ];
-        let make_event = |id, timestamp, content| {
+    async fn downloads_encrypted_media_and_rejects_oversized_descriptors() {
+        let event = |content| {
             Event::from_raw(
-                &room.id,
+                &room_id!("!room:example.test").to_owned(),
                 json!({
-                    "event_id": id, "sender": account, "origin_server_ts": timestamp,
+                    "event_id": "$file", "sender": "@alice:example.test", "origin_server_ts": 1,
                     "type": "m.room.message", "content": content,
                 }),
             )
             .unwrap()
             .unwrap()
         };
-        let mut events = Vec::new();
-        for (name, original, earlier, edited, _) in &cases {
-            let id = format!("${name}");
-            let file = |mut source: serde_json::Value, filename: String| {
-                source["msgtype"] = json!("m.file");
-                source["body"] = json!(filename);
-                source
-            };
-            let original = make_event(id.clone(), 0, file(original.clone(), "original.pdf".into()));
-            let edit = |suffix, when, source, filename| {
-                make_event(
-                    format!("${name}-{suffix}"),
-                    when,
-                    json!({
-                        "msgtype": "m.text", "body": "* edited",
-                        "m.relates_to": {"rel_type": "m.replace", "event_id": id},
-                        "m.new_content": file(source, filename),
-                    }),
-                )
-            };
-            let earlier = earlier
-                .as_ref()
-                .map(|source| edit("earlier", 1, source.clone(), "replacement.pdf".into()));
-            let mut record = Attachment::from_event(earlier.as_ref().unwrap_or(&original)).unwrap();
-            record.path = Some(archive.write_attachment(name.as_bytes()).unwrap());
-            archive.save_attachment(&run, &record).unwrap();
-            events.push(original);
-            events.extend(earlier);
-            events.push(edit("latest", 2, edited.clone(), format!("{name}.pdf")));
-        }
-        archive.commit_page(&run, &room.id, &events, None).unwrap();
-        let manifest = archive.publish(&run, None).unwrap();
-        assert!(manifest.media_index.is_some());
-        drop(archive);
-        fs::remove_file(root.join(".export/staging.sqlite3")).unwrap();
-        for (name, _, _, _, reusable) in cases {
-            let event = EventId::parse(format!("${name}")).unwrap();
-            let result = run_with_auth(
-                LocalArgs {
-                    user: None,
-                    output: root.clone(),
-                },
-                None,
-                &room.id,
-                &event,
-                Some(&directory),
-                async |_| bail!("Matrix session required"),
-            )
-            .await;
-            if reusable {
-                let saved = result.unwrap();
-                assert_eq!(saved, directory.join(format!("{name}.pdf")));
-                assert_eq!(fs::read(saved).unwrap(), name.as_bytes());
-            } else {
-                assert_eq!(result.unwrap_err().to_string(), "Matrix session required");
-                assert!(!directory.join(format!("{name}.pdf")).exists());
-            }
-        }
+        let bytes = b"attachment contents";
+        let mut clear = Cursor::new(bytes);
+        let mut encryptor = AttachmentEncryptor::new(&mut clear);
+        let mut ciphertext = Vec::new();
+        encryptor.read_to_end(&mut ciphertext).unwrap();
+        let descriptor = encryptor.finish();
+        let mut file = serde_json::to_value(&descriptor).unwrap();
+        file["url"] = json!("mxc://example.test/encrypted");
+        let encrypted = event(json!({"msgtype": "m.file", "file": file}));
+        let downloaded = download(&encrypted, |request| async move {
+            assert!(matches!(request.source, MediaSource::Encrypted(_)));
+            let mut read = Cursor::new(ciphertext);
+            let mut decryptor = AttachmentDecryptor::new(&mut read, descriptor).unwrap();
+            let mut clear = Vec::new();
+            decryptor.read_to_end(&mut clear).unwrap();
+            Ok(clear)
+        })
+        .await
+        .unwrap();
+        assert_eq!(downloaded, bytes);
+
+        let too_large = event(json!({
+            "msgtype": "m.file", "url": "mxc://example.test/large",
+            "info": {"size": MAX_MEDIA_BYTES + 1}
+        }));
+        let error = download(&too_large, |_| async {
+            panic!("Oversized attachment must be rejected before downloading");
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("32 MiB"));
     }
 
     #[tokio::test]
@@ -447,7 +364,7 @@ mod tests {
         let mut archive = Archive::open(&root, account, homeserver.as_str()).unwrap();
         let publish = |archive: &mut Archive, id, timestamp, kind, content| {
             let run = archive
-                .start(std::slice::from_ref(&room), false, false, None)
+                .start(std::slice::from_ref(&room), false, None)
                 .unwrap();
             let event = Event::from_raw(
                 &room.id,
@@ -517,7 +434,7 @@ mod tests {
         .unwrap();
         let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
         let run = archive
-            .start(std::slice::from_ref(&room), false, false, None)
+            .start(std::slice::from_ref(&room), false, None)
             .unwrap();
         let plain = json!({"msgtype": "m.file", "body": "original.pdf", "url": "mxc://example.test/original"});
         let edit = |target: &str, url: &str| {
@@ -556,16 +473,14 @@ mod tests {
         archive.commit_page(&run, &room.id, &events, None).unwrap();
         archive.publish(&run, None).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
-        let (event, _) =
-            attachment_event(&root, &snapshot.rooms[0], event_id!("$original")).unwrap();
+        let event = resolve_attachment(&root, &snapshot, &room.id, event_id!("$original")).unwrap();
         assert_eq!(event.event_id, "$replacement");
-        let attachment = Attachment::from_event(&event).unwrap();
         let bytes = download(&event, |request| {
             assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/replacement"));
             ready(Ok(b"downloaded".to_vec()))
         }).await.unwrap();
         let directory = temp.path().join("Downloads/matrix-export");
-        let name = attachment.display_name.as_deref();
+        let name = display_name(content(&event));
         let saved = save(&root, &directory, name, &bytes).unwrap();
         assert_eq!(saved, directory.join("report.pdf"));
         assert_eq!(fs::read(saved).unwrap(), bytes);

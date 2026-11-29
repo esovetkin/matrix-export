@@ -446,7 +446,7 @@ mod tests {
         let rooms: [RoomInfo; 2] = ["!main:example.test", "!zzz:example.test"].map(|id| {
             serde_json::from_value(json!({"id": id, "membership": Membership::Joined})).unwrap()
         });
-        let run = archive.start(&rooms, false, false, None).unwrap();
+        let run = archive.start(&rooms, false, None).unwrap();
         let event = |room: &OwnedRoomId, id: &str, when, body: &str| {
             Event::from_raw(
                 room,
@@ -515,7 +515,6 @@ mod tests {
                         member_names: BTreeMap::new(),
                     },
                 ],
-                false,
                 false,
                 None,
             )
@@ -657,7 +656,7 @@ mod tests {
 
             let previous = archive.published_snapshot().unwrap().unwrap();
             let (_, rooms) = archive.published_inventory().unwrap();
-            let run = archive.start(&rooms, false, false, None).unwrap();
+            let run = archive.start(&rooms, false, None).unwrap();
             let mut info = rooms.into_iter().find(|info| info.id == room).unwrap();
             update_member_names(&store, &room, &mut info.member_names).await;
             archive.update_room_info(&run, &info).unwrap();

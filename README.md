@@ -26,9 +26,9 @@ Ordinary exports use the SDK's saved room keys and download available keys from 
 
 If you replace the backup recovery key or the export reports missing room keys, run `matrix-export --recover-keys --full`. Choose `b` to unlock the current backup or `i` to import a passphrase-protected room-key export from Element or another device. The SDK stores the recovered keys in its encrypted local store. `--full` retries old history after recovery. Use `--non-interactive` for unattended runs with a saved session.
 
-Sync exports message history and attachment references. Download individual attachments on demand in Emacs or with `matrix-export attachment --room='!room:example.org' --event='$event'`. The command uses a matching, verified copy from the archive when available and uses the saved Matrix session to fetch other attachments. Files go to `matrix-export` under the system Downloads directory, with `~/downloads` as the fallback. Use `--directory` to pick a different location outside the archive. Downloads have a two-minute budget and a 32 MiB size limit. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
+Sync exports message history and attachment references. Download individual attachments on demand in Emacs or with `matrix-export attachment --room='!room:example.org' --event='$event'`. The command fetches the attachment from the homeserver using the saved Matrix session. Files go to `matrix-export` under the system Downloads directory, with `~/downloads` as the fallback. Use `--directory` to pick a different location outside the archive. Downloads have a two-minute budget and a 32 MiB size limit. The SDK buffers response bodies in memory, so downloads with missing or inaccurate size metadata can temporarily exceed that amount.
 
-Network attachment requests wait up to three minutes for another download or sync using the same Matrix account profile. Verified local copies are available immediately.
+Network attachment requests wait up to three minutes for another download or sync using the same Matrix account profile.
 
 Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history.
 
@@ -53,7 +53,7 @@ Sync and compaction require SQLite staging schema v4. To migrate a v1–v3 archi
 
 Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
 
-Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room and media files it references, including attachments listed in the media index. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
+Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
 
 ## Search and browse locally
 
@@ -151,7 +151,7 @@ A quoted room filter such as `room:"!alerts"` searches room names when the index
 
 ## Read the archive
 
-Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event. Older snapshots may also have a media index linking to previously saved attachments.
+Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event.
 
 History depends on what your account can access and what the homeserver retains. Pending invites and knocks are reported as skipped. The session and crypto store are outside the archive under the user's application state directory. The exporter uses the system keyring when `secret-tool` is available and falls back to a private session file.
 

@@ -54,15 +54,6 @@ FROM (
     ) AS redacted
     FROM pending_room_events e
 );
-
-CREATE TEMP VIEW effective_media AS
-SELECT p.run_id, p.room_id, p.event_id, p.record FROM media p WHERE p.run_id <> 'current'
-UNION ALL
-SELECT r.run_id, m.room_id, m.event_id, m.record
-FROM inherited_rooms r JOIN media m ON m.run_id = 'current' AND m.room_id = r.room_id
-WHERE json_extract(m.record, '$.path') IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM media p WHERE p.run_id = r.run_id AND p.room_id = m.room_id AND p.event_id = m.event_id
-);
 ";
 
 pub(super) fn install_schema(db: &Connection) -> Result<()> {
@@ -182,13 +173,6 @@ pub(super) fn live_files(
             retained_snapshot(&mut live, root, &base, &active.account, &active.homeserver)?;
         }
     }
-    let mut media =
-        db.prepare("SELECT record FROM media WHERE json_extract(record, '$.path') IS NOT NULL")?;
-    for record in media.query_map([], |row| row.get::<_, String>(0))? {
-        if let Some(path) = serde_json::from_str::<Attachment>(&record?)?.path {
-            live.add_attachment(root, Path::new(&path))?;
-        }
-    }
     Ok(live)
 }
 
@@ -227,19 +211,6 @@ pub(super) fn room_changed(db: &Connection, run: &Run, room: &OwnedRoomId) -> Re
     )?)
 }
 
-pub(super) fn media_may_change(db: &Connection, run: &Run, previous: &Manifest) -> Result<bool> {
-    if !previous.include_media || run.full_scan {
-        return Ok(true);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM media WHERE run_id = ?1)
-           OR EXISTS(SELECT 1 FROM media m WHERE m.run_id = 'current' AND (
-                  NOT EXISTS(SELECT 1 FROM inherited_rooms i WHERE i.run_id = ?1 AND i.room_id = m.room_id)
-                  OR EXISTS(SELECT 1 FROM redactions t WHERE t.run_id = ?1 AND t.room_id = m.room_id AND t.target = m.event_id)
-                  OR EXISTS(SELECT 1 FROM events p WHERE p.run_id = ?1 AND p.room_id = m.room_id AND p.event_id = m.event_id)))",
-        [&run.id], |row| row.get(0))?)
-}
-
 struct HashWriter<W> {
     digest: Sha256,
     writer: W,
@@ -270,18 +241,17 @@ fn durable_dir(root: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn object(
+pub(super) fn room_object(
     root: &Path,
-    kind: &str,
     previous: Option<&str>,
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<String> {
-    let directory = Path::new("objects").join(kind);
-    durable_dir(root, &directory)?;
+    let directory = Path::new("objects/rooms");
+    durable_dir(root, directory)?;
     let mut temp = tempfile::Builder::new()
         .prefix(maintenance::TEMP_PREFIX)
         .rand_bytes(12)
-        .tempfile_in(root.join(&directory))?;
+        .tempfile_in(root.join(directory))?;
     let digest = {
         let mut output = HashWriter {
             digest: Sha256::new(),
@@ -299,83 +269,22 @@ pub(super) fn object(
     }
     let relative = directory.join(&digest);
     let path = root.join(&relative);
-    let exists = path.try_exists()?;
-    if exists {
+    if path.try_exists()? {
         maintenance::regular_path(root, &relative)?;
-        if file_hash(&path)? == digest {
-            return Ok(relative.to_str().context("invalid object path")?.to_owned());
-        }
         ensure!(
-            kind == "media",
+            file_hash(&path)? == digest,
             "archive object digest mismatch at {}",
             path.display()
         );
+        return Ok(relative.to_str().context("invalid object path")?.to_owned());
     }
     temp.as_file().sync_all()?;
-    if exists {
-        temp.persist(path)?;
-    } else {
-        temp.persist_noclobber(path)?;
-    }
+    temp.persist_noclobber(path)?;
     File::open(root.join(directory))?.sync_all()?;
     Ok(relative.to_str().context("invalid object path")?.to_owned())
 }
 
 impl Archive {
-    pub(crate) fn retain_rescanned_media(&mut self, run: &Run) -> Result<()> {
-        if !run.full_scan || self.published_run_id.is_none() {
-            return Ok(());
-        }
-        let tx = self.db.transaction()?;
-        let mut retained = Vec::new();
-        {
-            let mut select = tx.prepare(
-                "SELECT m.record, old.record, e.record
-                 FROM media m JOIN events old USING (run_id, room_id, event_id)
-                 JOIN effective_events e ON e.run_id = ?1 AND e.room_id = m.room_id AND e.event_id = m.event_id
-                 WHERE m.run_id = 'current' AND old.rank = 1 AND e.rank = 1
-                   AND json_type(m.record, '$.path') = 'text'
-                   AND json_extract(m.record, '$.error') IS NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM inherited_rooms i WHERE i.run_id = e.run_id AND i.room_id = e.room_id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM media p WHERE p.run_id = e.run_id AND p.room_id = e.room_id AND p.event_id = e.event_id
-                   )",
-            )?;
-            let mut rows = select.query([&run.id])?;
-            while let Some(row) = rows.next()? {
-                let saved: Attachment = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-                let old: Event = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
-                let event: Event = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-                let Some(mut attachment) = Attachment::from_event(&event) else {
-                    continue;
-                };
-                let Some(path) = saved.path else { continue };
-                if saved.source == attachment.source
-                    && Attachment::same_media_source(&old, &event)
-                    && maintenance::attachment_valid(&self.root, Path::new(&path))?
-                {
-                    attachment.path = Some(path);
-                    retained.push(attachment);
-                }
-            }
-        }
-        for attachment in retained {
-            tx.execute(
-                "INSERT INTO media VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    run.id,
-                    attachment.room_id.as_str(),
-                    attachment.event_id,
-                    serde_json::to_string(&attachment)?
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub(super) fn finish_prepared(&mut self, active: Option<&str>) -> Result<()> {
         let state = checkpoint(&self.db)?;
         if let Some(previous) = &state.previous {
@@ -500,7 +409,7 @@ impl Archive {
             WHERE e.run_id = ?1 AND e.room_id = c.room_id AND e.event_id = c.event_id",
             [run],
         )?;
-        for table in ["events", "redactions", "media"] {
+        for table in ["events", "redactions"] {
             tx.execute(
                 &format!(
                     "DELETE FROM {table} WHERE run_id = 'current'
@@ -520,26 +429,13 @@ impl Archive {
             WHERE t.run_id = ?1",
             [run],
         )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO media SELECT 'current', p.room_id, p.event_id, p.record
-            FROM media p JOIN events e ON e.run_id = 'current' AND e.room_id = p.room_id
-                AND e.event_id = p.event_id AND e.rank = 1
-            WHERE p.run_id = ?1",
-            [run],
-        )?;
-        tx.execute(
-            "DELETE FROM media WHERE run_id = 'current' AND (room_id, event_id) IN (
-            SELECT room_id, event_id FROM commit_events WHERE rank <> 1
-        )",
-            [],
-        )?;
         tx.execute("DELETE FROM rooms WHERE run_id = 'current'", [])?;
         tx.execute("UPDATE rooms SET run_id = 'current', cursor = NULL, sync_events = '[]' WHERE run_id = ?1", [run])?;
-        for table in ["events", "redactions", "media", "seen_cursors"] {
+        for table in ["events", "redactions", "seen_cursors"] {
             tx.execute(&format!("DELETE FROM {table} WHERE run_id = ?1"), [run])?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO runs SELECT 'current', account, homeserver, include_media,
+            "INSERT OR REPLACE INTO runs SELECT 'current', account, homeserver, 0,
             started, 1, NULL, 0, sync_token FROM runs WHERE id = ?1",
             [run],
         )?;

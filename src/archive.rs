@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use matrix_sdk::ruma::{OwnedRoomId, events::room::MediaSource};
+use matrix_sdk::ruma::OwnedRoomId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,31 +21,8 @@ pub mod maintenance;
 mod tests;
 
 const STAGING_DB: &str = ".export/staging.sqlite3";
-pub(crate) const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const MISSING_INCREMENTAL_BASE: &str = "sync requires the staging baseline for the published archive; restore the matching .export/staging.sqlite3 from the original archive";
 const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory";
-
-#[cfg(test)]
-const ATTACHMENT_EVENT: &str = "rank = 1 AND (
-    json_extract(record, '$.type') = 'm.sticker'
-    OR (json_extract(record, '$.type') = 'm.room.message'
-        AND CASE WHEN json_extract(record, '$.raw.content.\"m.relates_to\".rel_type') = 'm.replace'
-            THEN json_extract(record, '$.raw.content.\"m.new_content\".msgtype')
-            ELSE json_extract(record, '$.raw.content.msgtype')
-        END IN ('m.image', 'm.video', 'm.audio', 'm.file'))
-)";
-
-#[cfg(test)]
-fn attachment_page_sql() -> String {
-    format!(
-        "SELECT room_id, event_id FROM events INDEXED BY event_attachments_v2
-         WHERE run_id = ?1 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
-         UNION
-         SELECT room_id, event_id FROM events INDEXED BY event_attachments_v2
-         WHERE run_id = ?4 AND (room_id, event_id) > (?2, ?3) AND {ATTACHMENT_EVENT}
-         ORDER BY room_id, event_id LIMIT 128"
-    )
-}
 
 const SCHEMA: &str = "
 CREATE TABLE runs (
@@ -72,10 +49,6 @@ CREATE INDEX event_order ON events(run_id, room_id, timestamp, event_id);
 CREATE TABLE redactions (
     run_id TEXT NOT NULL, room_id TEXT NOT NULL, target TEXT NOT NULL,
     PRIMARY KEY(run_id, room_id, target)
-);
-CREATE TABLE media (
-    run_id TEXT NOT NULL, room_id TEXT NOT NULL, event_id TEXT NOT NULL, record TEXT NOT NULL,
-    PRIMARY KEY(run_id, room_id, event_id)
 );
 ";
 
@@ -173,7 +146,6 @@ fn now() -> Result<i64> {
 #[derive(Debug)]
 pub struct Run {
     pub id: String,
-    pub include_media: bool,
     started: i64,
     base_run_id: Option<String>,
     full_scan: bool,
@@ -195,77 +167,6 @@ pub struct SyncCheckpoint<'a> {
     pub omitted: &'a BTreeSet<OwnedRoomId>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Attachment {
-    pub room_id: OwnedRoomId,
-    pub event_id: String,
-    pub source: String,
-    pub display_name: Option<String>,
-    pub path: Option<String>,
-    pub error: Option<String>,
-}
-
-impl Attachment {
-    pub(crate) fn content(event: &Event) -> &serde_json::Value {
-        let content = &event.raw["content"];
-        if event.event_type == "m.room.message"
-            && content
-                .pointer("/m.relates_to/rel_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("m.replace")
-        {
-            &content["m.new_content"]
-        } else {
-            content
-        }
-    }
-
-    pub(crate) fn same_media_source(first: &Event, second: &Event) -> bool {
-        fn descriptor(event: &Event) -> Option<serde_json::Value> {
-            let source = MediaSource::deserialize(Attachment::content(event)).ok()?;
-            serde_json::to_value(source).ok()
-        }
-
-        descriptor(first).is_some_and(|source| descriptor(second).as_ref() == Some(&source))
-    }
-
-    fn source_url(content: &serde_json::Value) -> &str {
-        content
-            .pointer("/file/url")
-            .or_else(|| content.get("url"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn display_name(content: &serde_json::Value) -> Option<&str> {
-        content
-            .get("filename")
-            .or_else(|| content.get("body"))
-            .and_then(serde_json::Value::as_str)
-    }
-
-    pub fn from_event(event: &Event) -> Option<Self> {
-        let content = Self::content(event);
-        if event.event_type != "m.sticker"
-            && (event.event_type != "m.room.message"
-                || !matches!(
-                    content["msgtype"].as_str(),
-                    Some("m.image" | "m.video" | "m.audio" | "m.file")
-                ))
-        {
-            return None;
-        }
-        Some(Self {
-            room_id: event.room_id.clone(),
-            event_id: event.event_id.to_string(),
-            source: Self::source_url(content).into(),
-            display_name: Self::display_name(content).map(str::to_owned),
-            path: None,
-            error: None,
-        })
-    }
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Manifest {
     format_version: u32,
@@ -275,10 +176,8 @@ pub struct Manifest {
     homeserver: String,
     started_at_ms: i64,
     finished_at_ms: i64,
-    include_media: bool,
     pub recovery_error: Option<String>,
     pub rooms: Vec<RoomSummary>,
-    pub media_index: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -290,24 +189,21 @@ pub struct RoomSummary {
     oldest_event_ts: Option<i64>,
     newest_event_ts: Option<i64>,
     pub undecryptable: u64,
-    pub media_failures: u64,
     path: Option<String>,
     pub error: Option<String>,
 }
 
 impl Manifest {
     fn same_export(&self, old: &Self) -> bool {
-        self.include_media == old.include_media
-            && self.recovery_error == old.recovery_error
-            && self.rooms == old.rooms
-            && self.media_index == old.media_index
+        self.recovery_error == old.recovery_error && self.rooms == old.rooms
     }
 
     pub fn partial(&self) -> bool {
         self.recovery_error.is_some()
-            || self.rooms.iter().any(|room| {
-                room.error.is_some() || room.undecryptable > 0 || room.media_failures > 0
-            })
+            || self
+                .rooms
+                .iter()
+                .any(|room| room.error.is_some() || room.undecryptable > 0)
     }
 }
 
@@ -318,7 +214,6 @@ pub struct PublishedArchive {
     pub account: String,
     pub homeserver: String,
     pub rooms: Vec<PublishedRoom>,
-    media_index: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -382,10 +277,6 @@ impl PublishedArchive {
         self.run_id == other.run_id
             && self.account == other.account
             && self.homeserver == other.homeserver
-    }
-
-    pub fn retained_attachment(&self, root: &Path, attachment: &Attachment) -> Option<Vec<u8>> {
-        maintenance::retained_attachment(root, self, attachment)
     }
 }
 
@@ -489,16 +380,6 @@ impl Archive {
         };
         delta::open_views(&db)?;
         let published_run_id = delta::checkpoint(&db)?.revision;
-        #[cfg(test)]
-        db.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS event_attachments_v2 ON events(run_id, room_id, event_id)
-             WHERE {ATTACHMENT_EVENT};
-             DROP INDEX IF EXISTS event_attachments"
-        ))?;
-        #[cfg(not(test))]
-        db.execute_batch(
-            "DROP INDEX IF EXISTS event_attachments; DROP INDEX IF EXISTS event_attachments_v2",
-        )?;
         let mut archive = Self {
             root: root.to_owned(),
             account: account.into(),
@@ -570,19 +451,14 @@ impl Archive {
     pub fn start(
         &mut self,
         inventory: &[RoomInfo],
-        include_media: bool,
         full_scan: bool,
         sync: Option<SyncCheckpoint<'_>>,
     ) -> Result<Run> {
         let pending = self.db.query_row(
-            "SELECT id, include_media, started, base_run_id, full_scan, sync_token FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
-            [], |row| Ok(Run { id: row.get(0)?, include_media: row.get(1)?, started: row.get(2)?, base_run_id: row.get(3)?, full_scan: row.get(4)?, sync_token: row.get(5)? }),
+            "SELECT id, started, base_run_id, full_scan, sync_token FROM runs WHERE published = 0 ORDER BY started DESC LIMIT 1",
+            [], |row| Ok(Run { id: row.get(0)?, started: row.get(1)?, base_run_id: row.get(2)?, full_scan: row.get(3)?, sync_token: row.get(4)? }),
         ).optional()?;
-        if let Some(mut run) = pending {
-            ensure!(
-                run.include_media || !include_media,
-                "rerun with the original --include-media setting to resume"
-            );
+        if let Some(run) = pending {
             ensure!(
                 run.full_scan == full_scan,
                 "rerun with the original --full setting to resume"
@@ -591,11 +467,6 @@ impl Archive {
                 run.full_scan || run.base_run_id == self.published_run_id,
                 "pending sync belongs to a different archive revision"
             );
-            if run.include_media && !include_media {
-                self.db
-                    .execute("UPDATE runs SET include_media = 0 WHERE id = ?1", [&run.id])?;
-                run.include_media = false;
-            }
             if let Some(sync) = sync {
                 self.retain_rooms_on_resume(&run, sync.omitted)?;
             }
@@ -603,7 +474,6 @@ impl Archive {
         }
         let run = Run {
             id: uuid::Uuid::new_v4().to_string(),
-            include_media,
             started: now()?,
             base_run_id: if full_scan {
                 None
@@ -616,8 +486,8 @@ impl Archive {
         let base = run.base_run_id.as_ref().map(|_| delta::CURRENT);
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![run.id, self.account, self.homeserver, run.include_media, run.started, run.base_run_id, run.full_scan, run.sync_token],
+            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
+            params![run.id, self.account, self.homeserver, run.started, run.base_run_id, run.full_scan, run.sync_token],
         )?;
         let changes = sync.as_ref().and_then(|sync| sync.changes);
         for room in inventory {
@@ -756,10 +626,6 @@ impl Archive {
             "DELETE FROM seen_cursors WHERE run_id = ?1 AND room_id = ?2",
             values,
         )?;
-        tx.execute(
-            "DELETE FROM media WHERE run_id = ?1 AND room_id = ?2",
-            values,
-        )?;
         tx.execute("UPDATE rooms SET cursor = NULL, done = 0, restarted = 1 WHERE run_id = ?1 AND room_id = ?2", values)?;
         let events: String = tx.query_row(
             "SELECT sync_events FROM rooms WHERE run_id = ?1 AND room_id = ?2",
@@ -830,95 +696,7 @@ impl Archive {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn media_candidates(&self, run: &Run, after: Option<(&str, &str)>) -> Result<Vec<Event>> {
-        let (room, event) = after.unwrap_or(("", ""));
-        let mut cursor = (room.to_owned(), event.to_owned());
-        let mut checked_paths = BTreeMap::new();
-        let mut page = self.db.prepare_cached(&attachment_page_sql())?;
-        let mut read_event = self.db.prepare_cached(&format!(
-            "SELECT record FROM effective_events
-             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3 AND {ATTACHMENT_EVENT}"
-        ))?;
-        let mut read_media = self.db.prepare_cached(
-            "SELECT json_extract(record, '$.path') FROM effective_media
-             WHERE run_id = ?1 AND room_id = ?2 AND event_id = ?3
-                AND json_extract(record, '$.source') = ?4",
-        )?;
-        loop {
-            let mut rows = page.query(params![run.id, cursor.0, cursor.1, delta::CURRENT])?;
-            let mut candidates = Vec::new();
-            let mut last = None;
-            while let Some(row) = rows.next()? {
-                let key: (String, String) = (row.get(0)?, row.get(1)?);
-                let values = params![run.id, key.0, key.1];
-                if let Some(record) = read_event
-                    .query_row(values, |row| row.get::<_, String>(0))
-                    .optional()?
-                {
-                    let event = serde_json::from_str::<Event>(&record)?;
-                    let source = Attachment::source_url(Attachment::content(&event));
-                    let cached = read_media
-                        .query_row(params![run.id, key.0, key.1, source], |row| {
-                            row.get::<_, Option<String>>(0)
-                        })
-                        .optional()?;
-                    let needs_download = match cached {
-                        None => true,
-                        Some(None) => false,
-                        Some(Some(path)) => {
-                            let valid = match checked_paths.entry(path) {
-                                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                                std::collections::btree_map::Entry::Vacant(entry) => {
-                                    let valid = maintenance::attachment_valid(
-                                        &self.root,
-                                        Path::new(entry.key()),
-                                    )?;
-                                    *entry.insert(valid)
-                                }
-                            };
-                            !valid
-                        }
-                    };
-                    if needs_download {
-                        candidates.push(event);
-                    }
-                }
-                last = Some(key);
-            }
-            let Some(last) = last else {
-                return Ok(candidates);
-            };
-            if !candidates.is_empty() {
-                return Ok(candidates);
-            }
-            cursor = last;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn save_attachment(&self, run: &Run, attachment: &Attachment) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO media VALUES (?1, ?2, ?3, ?4)",
-            params![
-                run.id,
-                attachment.room_id.as_str(),
-                attachment.event_id,
-                serde_json::to_string(attachment)?
-            ],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn write_attachment(&self, bytes: &[u8]) -> Result<String> {
-        delta::object(&self.root, "media", None, |file| Ok(file.write_all(bytes)?))
-    }
-
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
-        if !run.include_media {
-            self.retain_rescanned_media(run)?;
-        }
         let previous: Option<Manifest> = if self.published_run_id.is_some() {
             Some(serde_json::from_reader(File::open(
                 self.root.join("manifest.json"),
@@ -956,26 +734,17 @@ impl Archive {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )?
             };
-            let media_failures = if run.include_media {
-                self.db.query_row(
-                    "SELECT COUNT(*) FROM effective_media WHERE run_id = ?1 AND room_id = ?2 AND json_extract(record,'$.error') IS NOT NULL",
-                    key, |r| r.get(0),
-                )?
-            } else {
-                0
-            };
             let status = match (
                 info.membership.accessible(),
                 progress.error.as_ref(),
                 events,
                 undecryptable,
-                media_failures,
             ) {
-                (false, _, _, _, _) => "skipped",
-                (_, Some(_), 0, _, _) => "inaccessible",
-                (_, Some(_), _, _, _) => "partial",
-                (_, _, _, keys, media) if keys > 0 || media > 0 => "partial",
-                (_, _, 0, _, _) => "empty",
+                (false, _, _, _) => "skipped",
+                (_, Some(_), 0, _) => "inaccessible",
+                (_, Some(_), _, _) => "partial",
+                (_, _, _, keys) if keys > 0 => "partial",
+                (_, _, 0, _) => "empty",
                 _ => "complete",
             };
             let path = if events > 0 || (info.membership.accessible() && progress.done) {
@@ -984,7 +753,7 @@ impl Archive {
                     Some(path.to_owned())
                 } else {
                     let statement = "SELECT record FROM effective_events WHERE run_id = ?1 AND room_id = ?2 ORDER BY timestamp, event_id";
-                    Some(delta::object(&self.root, "rooms", old_path, |file| {
+                    Some(delta::room_object(&self.root, old_path, |file| {
                         self.write_rows(file, statement, key)
                     })?)
                 }
@@ -999,31 +768,10 @@ impl Archive {
                 oldest_event_ts: oldest,
                 newest_event_ts: newest,
                 undecryptable,
-                media_failures,
                 path,
                 error: progress.error,
             });
         }
-        let media_index = if run.include_media {
-            let statement = "SELECT m.record FROM effective_media m JOIN effective_events e USING (run_id, room_id, event_id)
-                 WHERE m.run_id = ?1 AND e.rank = 1 ORDER BY m.room_id, m.event_id";
-            let key = [&run.id];
-            let old_path = previous
-                .as_ref()
-                .and_then(|manifest| manifest.media_index.as_deref());
-            let path = if let (Some(path), Some(old)) = (old_path, previous.as_ref())
-                && !delta::media_may_change(&self.db, run, old)?
-            {
-                path.to_owned()
-            } else {
-                delta::object(&self.root, "media-index", old_path, |file| {
-                    self.write_rows(file, statement, key)
-                })?
-            };
-            Some(path)
-        } else {
-            None
-        };
         let manifest = Manifest {
             format_version: 1,
             run_id: run.id.clone(),
@@ -1032,10 +780,8 @@ impl Archive {
             homeserver: self.homeserver.clone(),
             started_at_ms: run.started,
             finished_at_ms: now()?,
-            include_media: run.include_media,
             recovery_error,
             rooms: summaries,
-            media_index,
         };
         self.publish_delta(run, manifest, previous)
     }

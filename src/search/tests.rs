@@ -114,12 +114,7 @@ fn version_one_index_requires_a_rebuild() {
     let root = temp.path().join("archive");
     let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
     let run = archive
-        .start(
-            &[room(&ROOM_ID, "Main", Membership::Joined)],
-            false,
-            false,
-            None,
-        )
+        .start(&[room(&ROOM_ID, "Main", Membership::Joined)], false, None)
         .unwrap();
     let file = event(
         &ROOM_ID,
@@ -173,7 +168,6 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let run = archive
         .start(
             &[main, room(&LEFT, "Former Project", Membership::Left)],
-            false,
             false,
             None,
         )
@@ -243,7 +237,6 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
                 room(&LEFT, "Former room", Membership::Left),
                 room(&EMPTY, "Empty", Membership::Joined),
             ],
-            false,
             false,
             None,
         )
@@ -382,7 +375,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
         room(&LEFT, "Left", Membership::Left),
         room(&EMPTY, "Empty", Membership::Joined),
     ];
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(
             &run,
@@ -415,7 +408,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     let previous_reader = Reader::open(&root, None).unwrap();
     assert_eq!(search_count(&previous_reader, "obsolete"), 1);
 
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     for room in &rooms {
         archive.commit_page(&run, &room.id, &[], None).unwrap();
     }
@@ -434,7 +427,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
         room(&ROOM_ID, "Renamed", Membership::Joined),
         room(&LEFT, "Renamed left", Membership::Left),
     ];
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     archive
         .commit_page(
             &run,
@@ -504,7 +497,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     ensure_current(&archive, &latest, None).unwrap();
     assert!(!generation(&index_root(&root), previous_gen.generation).exists());
 
-    let run = archive.start(&rooms, false, true, None).unwrap();
+    let run = archive.start(&rooms, true, None).unwrap();
     archive
         .commit_page(
             &run,
@@ -532,7 +525,7 @@ fn chronological_paging_and_long_ids_round_trip() {
         .try_into()
         .unwrap();
     let rooms = [room(&long, "Long ID", Membership::Joined)];
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     let events = (0..110)
         .map(|index| {
             message(
@@ -626,7 +619,7 @@ fn representative_archive_deltas() {
         .iter()
         .find(|room| room.membership == Membership::Joined)
         .unwrap();
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     for room in rooms.iter().filter(|room| room.membership.accessible()) {
         archive.commit_page(&run, &room.id, &[], None).unwrap();
     }
@@ -639,7 +632,7 @@ fn representative_archive_deltas() {
         "representative no-change index update: {:.2?}",
         start.elapsed()
     );
-    let run = archive.start(&rooms, false, false, None).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
     let addition = format!("$matrix-export-test-{}", Uuid::new_v4());
     for room in rooms.iter().filter(|room| room.membership.accessible()) {
         let new = (room.id == target.id)

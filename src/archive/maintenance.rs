@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use fs2::available_space;
 use rusqlite::OpenFlags;
 
@@ -33,11 +31,7 @@ fn managed_path(path: &Path) -> bool {
         ["runs", id, "rooms", file] => {
             uuid_name(id) && file.strip_suffix(".jsonl").is_some_and(digest_name)
         }
-        ["runs", id, "media", file] => uuid_name(id) && digest_name(file),
-        ["runs", id, "media.jsonl"] => uuid_name(id),
-        ["objects", "rooms" | "media" | "media-index", file] => {
-            digest_name(file) || object_temp(file)
-        }
+        ["objects", "rooms", file] => digest_name(file) || object_temp(file),
         [".export", file] => {
             object_temp(file)
                 || ["-journal", "-wal", "-shm"]
@@ -77,149 +71,9 @@ pub(super) fn regular_path(root: &Path, relative: &Path) -> Result<fs::Metadata>
     unreachable!()
 }
 
-fn attachment_present(root: &Path, relative: &Path) -> Result<bool> {
-    match regular_path(root, relative) {
-        Ok(_) => Ok(true),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn attachment_valid(root: &Path, relative: &Path) -> Result<bool> {
-    let digest = attachment_digest(relative)
-        .with_context(|| format!("invalid attachment digest in {}", relative.display()))?;
-    if !attachment_present(root, relative)? {
-        return Ok(false);
-    }
-    let path = root.join(relative);
-    Ok(
-        file_hash(&path).with_context(|| format!("hashing attachment {}", path.display()))?
-            == digest,
-    )
-}
-
-fn attachment_digest(relative: &Path) -> Option<&str> {
-    relative
-        .file_name()?
-        .to_str()
-        .filter(|name| digest_name(name))
-}
-
-fn media_records(file: File) -> impl Iterator<Item = Result<Attachment>> {
-    BufReader::new(file)
-        .lines()
-        .map(|line| Ok(serde_json::from_str(&line?)?))
-}
-
-fn cached_bytes(root: &Path, wanted: &Attachment, record: Attachment) -> Option<Vec<u8>> {
-    if record.room_id != wanted.room_id
-        || record.event_id != wanted.event_id
-        || record.source != wanted.source
-        || record.error.is_some()
-    {
-        return None;
-    }
-    let path = Path::new(record.path.as_deref()?);
-    let digest = attachment_digest(path)?;
-    let metadata = regular_path(root, path).ok()?;
-    if metadata.len() > MAX_MEDIA_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    File::open(root.join(path))
-        .ok()?
-        .take(MAX_MEDIA_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= MAX_MEDIA_BYTES && hash(&bytes) == digest).then_some(bytes)
-}
-
-fn cached_from_index(root: &Path, path: &Path, wanted: &Attachment) -> Option<Vec<u8>> {
-    regular_path(root, path).ok()?;
-    let file = File::open(root.join(path)).ok()?;
-    media_records(file)
-        .filter_map(Result::ok)
-        .find_map(|record| cached_bytes(root, wanted, record))
-}
-
-pub(super) fn retained_attachment(
-    root: &Path,
-    snapshot: &PublishedArchive,
-    wanted: &Attachment,
-) -> Option<Vec<u8>> {
-    if wanted.source.is_empty() {
-        return None;
-    }
-    if let Some(bytes) = snapshot
-        .media_index
-        .as_deref()
-        .and_then(|path| cached_from_index(root, path, wanted))
-    {
-        return Some(bytes);
-    }
-    regular_path(root, Path::new(STAGING_DB)).ok()?;
-    let db = readonly(&root.join(STAGING_DB)).ok()?;
-    cached_from_staging(&db, root, snapshot, wanted)
-        .ok()
-        .flatten()
-}
-
-fn cached_from_staging(
-    db: &Connection,
-    root: &Path,
-    snapshot: &PublishedArchive,
-    wanted: &Attachment,
-) -> Result<Option<Vec<u8>>> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    require_staging_version(version)?;
-    let record: Option<String> = db
-        .query_row(
-            "SELECT m.record FROM runs r JOIN media m ON m.run_id = r.id
-         WHERE r.id = ?1 AND r.account = ?2 AND r.homeserver = ?3 AND r.published = 1
-             AND m.room_id = ?4 AND m.event_id = ?5",
-            params![
-                super::delta::CURRENT,
-                snapshot.account,
-                snapshot.homeserver,
-                wanted.room_id.as_str(),
-                wanted.event_id
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(record) = record
-        && let Ok(record) = serde_json::from_str(&record)
-        && let Some(bytes) = cached_bytes(root, wanted, record)
-    {
-        return Ok(Some(bytes));
-    }
-    let state = super::delta::checkpoint(db)?;
-    let revision = snapshot.run_id.to_string();
-    let Some(previous) = state.previous.filter(|previous| uuid_name(previous)) else {
-        return Ok(None);
-    };
-    if state.revision.as_deref() != Some(&revision) {
-        return Ok(None);
-    }
-    let path = super::delta::historical_path(&previous)?;
-    regular_path(root, &path)?;
-    let manifest = PublishedArchive::load_path(root, &path, Some(&snapshot.account))?;
-    Ok(manifest
-        .filter(|old| old.homeserver == snapshot.homeserver && old.run_id.to_string() == previous)
-        .and_then(|old| old.media_index)
-        .and_then(|path| cached_from_index(root, &path, wanted)))
-}
-
 #[derive(Default)]
 pub(super) struct LiveFiles {
     paths: BTreeSet<PathBuf>,
-    attachments: BTreeSet<PathBuf>,
 }
 
 impl LiveFiles {
@@ -229,43 +83,11 @@ impl LiveFiles {
         Ok(())
     }
 
-    pub(super) fn add_attachment(&mut self, root: &Path, relative: &Path) -> Result<()> {
-        if attachment_present(root, relative)? {
-            self.paths.insert(relative.to_owned());
-            self.attachments.insert(relative.to_owned());
-        }
-        Ok(())
-    }
-
-    fn verify_attachments(&self, root: &Path) -> Result<()> {
-        for path in &self.attachments {
-            ensure!(
-                attachment_valid(root, path)?,
-                "attachment digest mismatch at {}",
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
-    fn media_index(&mut self, root: &Path, relative: &Path) -> Result<()> {
-        self.add(root, relative)?;
-        for record in media_records(File::open(root.join(relative))?) {
-            if let Some(path) = record?.path {
-                self.add_attachment(root, Path::new(&path))?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn manifest(&mut self, root: &Path, manifest: &PublishedArchive) -> Result<()> {
         for room in &manifest.rooms {
             if let Some(path) = &room.path {
                 self.add(root, path)?;
             }
-        }
-        if let Some(path) = &manifest.media_index {
-            self.media_index(root, path)?;
         }
         Ok(())
     }
@@ -334,8 +156,8 @@ fn discover(
                 .map(|part| part.to_str().unwrap_or(""))
                 .collect::<Vec<_>>();
             let recognized = match parts.as_slice() {
-                ["runs", id] | ["runs", id, "rooms" | "media"] => uuid_name(id),
-                ["objects", "rooms" | "media" | "media-index"] => true,
+                ["runs", id] | ["runs", id, "rooms"] => uuid_name(id),
+                ["objects", "rooms"] => true,
                 _ => false,
             };
             if recognized {
@@ -444,7 +266,6 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     require_staging_version(version)?;
     let state = super::delta::checkpoint(&db)?;
     let live = super::delta::live_files(&db, root, &snapshot)?;
-    live.verify_attachments(root)?;
     let active = snapshot.run_id.to_string();
     let pending = db.query_row("SELECT COUNT(*) FROM runs WHERE published = 0", [], |r| {
         r.get::<_, usize>(0)
