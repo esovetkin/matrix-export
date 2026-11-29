@@ -16,7 +16,6 @@ CREATE TABLE prepared (
     base TEXT,
     manifest BLOB NOT NULL
 );
-PRAGMA user_version = 4;
 ";
 
 const VIEWS: &str = "
@@ -69,6 +68,7 @@ WHERE json_extract(m.record, '$.path') IS NOT NULL AND NOT EXISTS (
 
 pub(super) fn install_schema(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
+    db.pragma_update(None, "user_version", STAGING_VERSION)?;
     Ok(())
 }
 
@@ -207,7 +207,7 @@ pub(super) fn store(
 ) -> Result<()> {
     for event in events {
         let key = params![&run.id, room, event.event_id.as_str()];
-        store_event(tx, &run.id, room, event, true)?;
+        store_event(tx, &run.id, room, event)?;
         if !run.full_scan {
             tx.execute(
                 "DELETE FROM events AS p WHERE p.run_id = ?1 AND p.room_id = ?2 AND p.event_id = ?3
@@ -330,7 +330,7 @@ pub(super) fn object(
 
 impl Archive {
     pub(crate) fn retain_rescanned_media(&mut self, run: &Run) -> Result<()> {
-        if !self.managed || !run.full_scan || self.published_run_id.is_none() {
+        if !run.full_scan || self.published_run_id.is_none() {
             return Ok(());
         }
         let tx = self.db.transaction()?;

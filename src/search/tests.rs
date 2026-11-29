@@ -316,14 +316,11 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     assert!(error.to_string().contains("staging baseline"));
     assert!(!copy.join(".export/staging.sqlite3").exists());
 
-    let copied_writer = Archive::open(&copy, ACCOUNT, HOMESERVER).unwrap();
-    archive::require_staging_file(&copy).unwrap();
-    let copied_snapshot = copied_writer.published_snapshot().unwrap().unwrap();
-    let error = copied_writer
-        .require_incremental_base(&copied_snapshot)
-        .unwrap_err();
+    let Err(error) = Archive::open(&copy, ACCOUNT, HOMESERVER) else {
+        panic!("archive without a staging baseline opened for sync");
+    };
     assert!(error.to_string().contains("staging baseline"));
-    drop(copied_writer);
+    assert!(!copy.join(".export/staging.sqlite3").exists());
     archive.require_incremental_base(&snapshot).unwrap();
     assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
 
@@ -619,7 +616,7 @@ fn representative_archive_deltas() {
         .unwrap();
     drop(sqlite);
     let mut archive = Archive::open(&root, &before.account, &before.homeserver).unwrap();
-    assert!(archive.has_index_base(&before).unwrap());
+    archive.require_incremental_base(&before).unwrap();
     let rooms = before
         .rooms
         .iter()
@@ -635,7 +632,7 @@ fn representative_archive_deltas() {
     }
     archive.publish(&run, None).unwrap();
     let stable = archive.published_snapshot().unwrap().unwrap();
-    assert!(archive.index_changes(&before, &stable).unwrap().is_empty());
+    assert_eq!(before.run_id, stable.run_id);
     let start = Instant::now();
     advance_to(&archive, Some(&before), &stable, None).unwrap();
     eprintln!(
@@ -653,10 +650,6 @@ fn representative_archive_deltas() {
     }
     archive.publish(&run, None).unwrap();
     let after = archive.published_snapshot().unwrap().unwrap();
-    assert_eq!(
-        archive.index_changes(&stable, &after).unwrap(),
-        expected(&[target.id.as_str()])
-    );
     let start = Instant::now();
     advance_to(&archive, Some(&stable), &after, None).unwrap();
     eprintln!(

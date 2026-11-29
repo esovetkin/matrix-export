@@ -7,51 +7,6 @@ use super::*;
 
 pub(super) const TEMP_PREFIX: &str = ".matrix-export-tmp-";
 
-const TABLES: &[(&str, &[&str])] = &[
-    (
-        "runs",
-        &[
-            "id",
-            "account",
-            "homeserver",
-            "include_media",
-            "started",
-            "published",
-            "base_run_id",
-            "full_scan",
-            "sync_token",
-        ],
-    ),
-    (
-        "rooms",
-        &[
-            "run_id",
-            "room_id",
-            "info",
-            "cursor",
-            "done",
-            "restarted",
-            "error",
-            "check_history",
-            "sync_events",
-        ],
-    ),
-    ("seen_cursors", &["run_id", "room_id", "token"]),
-    (
-        "events",
-        &[
-            "run_id",
-            "room_id",
-            "event_id",
-            "timestamp",
-            "rank",
-            "record",
-        ],
-    ),
-    ("redactions", &["run_id", "room_id", "target"]),
-    ("media", &["run_id", "room_id", "event_id", "record"]),
-];
-
 fn uuid_name(name: &str) -> bool {
     uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
 }
@@ -221,31 +176,28 @@ fn cached_from_staging(
     snapshot: &PublishedArchive,
     wanted: &Attachment,
 ) -> Result<Option<Vec<u8>>> {
-    let mut statement = db.prepare(
-        "SELECT m.record FROM runs r CROSS JOIN media m
-         WHERE r.account = ?1 AND r.homeserver = ?2 AND r.published = 1
-             AND m.run_id = r.id AND m.room_id = ?3 AND m.event_id = ?4
-         ORDER BY r.started DESC",
-    )?;
-    let records = statement.query_map(
-        params![
-            snapshot.account,
-            snapshot.homeserver,
-            wanted.room_id.as_str(),
-            wanted.event_id
-        ],
-        |row| row.get::<_, String>(0),
-    )?;
-    for record in records.filter_map(Result::ok) {
-        if let Ok(record) = serde_json::from_str(&record)
-            && let Some(bytes) = cached_bytes(root, wanted, record)
-        {
-            return Ok(Some(bytes));
-        }
-    }
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 4 {
-        return Ok(None);
+    require_staging_version(version)?;
+    let record: Option<String> = db
+        .query_row(
+            "SELECT m.record FROM runs r JOIN media m ON m.run_id = r.id
+         WHERE r.id = ?1 AND r.account = ?2 AND r.homeserver = ?3 AND r.published = 1
+             AND m.room_id = ?4 AND m.event_id = ?5",
+            params![
+                super::delta::CURRENT,
+                snapshot.account,
+                snapshot.homeserver,
+                wanted.room_id.as_str(),
+                wanted.event_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(record) = record
+        && let Ok(record) = serde_json::from_str(&record)
+        && let Some(bytes) = cached_bytes(root, wanted, record)
+    {
+        return Ok(Some(bytes));
     }
     let state = super::delta::checkpoint(db)?;
     let revision = snapshot.run_id.to_string();
@@ -432,109 +384,11 @@ fn discover(
     Ok(())
 }
 
-struct LegacyRetention {
-    active: String,
-    previous: Option<String>,
-    pending: Vec<(String, Option<String>)>,
-    runs: BTreeSet<String>,
-    live: LiveFiles,
-}
-
-impl LegacyRetention {
-    fn inspect(
-        db: &Connection,
-        root: &Path,
-        snapshot: &PublishedArchive,
-        version: i64,
-    ) -> Result<Self> {
-        let active = snapshot.run_id.to_string();
-        let has_base = version >= 2;
-        let mut list = db.prepare(if has_base {
-            "SELECT id, account, homeserver, published, base_run_id FROM runs ORDER BY started DESC, rowid DESC"
-        } else {
-            "SELECT id, account, homeserver, published, NULL FROM runs ORDER BY started DESC, rowid DESC"
-        })?;
-        let runs = list
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure!(
-            runs.iter().all(|(id, account, server, _, _)| {
-                uuid_name(id) && account == &snapshot.account && server == &snapshot.homeserver
-            }),
-            "invalid or mismatched staging run"
-        );
-        let position = runs
-            .iter()
-            .position(|(id, ..)| id == &active)
-            .context(MISSING_INCREMENTAL_BASE)?;
-        let previous = if let Some(id) = &runs[position].4 {
-            runs.iter()
-                .any(|(run, _, _, published, _)| run == id && *published)
-                .then(|| id.clone())
-        } else {
-            runs[position + 1..]
-                .iter()
-                .find(|(_, _, _, published, _)| *published)
-                .map(|(id, ..)| id.clone())
-        };
-        let pending = runs
-            .iter()
-            .filter(|(id, _, _, published, _)| id != &active && !published)
-            .map(|(id, _, _, _, base)| (id.clone(), base.clone()))
-            .collect::<Vec<_>>();
-        let mut keep = BTreeSet::from([active.clone()]);
-        keep.extend(previous.iter().cloned());
-        for (id, base) in &pending {
-            keep.insert(id.clone());
-            if let Some(base) = base {
-                ensure!(
-                    runs.iter().any(|(id, ..)| id == base),
-                    "pending run requires a missing baseline"
-                );
-                keep.insert(base.clone());
-            }
-        }
-        let mut live = LiveFiles::default();
-        live.manifest(root, snapshot, true)?;
-        for id in &keep {
-            if id != &active {
-                live.legacy_directory(root, id)?;
-            }
-            let mut media = db.prepare("SELECT record FROM media WHERE run_id = ?1")?;
-            for record in media.query_map([id], |row| row.get::<_, String>(0))? {
-                if let Some(path) = serde_json::from_str::<Attachment>(&record?)?.path {
-                    live.add_attachment(root, Path::new(&path), true)?;
-                }
-            }
-        }
-        validate_baseline(db, snapshot, &active)?;
-        Ok(Self {
-            active,
-            previous,
-            pending,
-            runs: keep,
-            live,
-        })
-    }
-}
-
-pub(super) fn validate_baseline(
-    db: &Connection,
-    snapshot: &PublishedArchive,
-    storage_id: &str,
-) -> Result<()> {
+fn validate_baseline(db: &Connection, snapshot: &PublishedArchive) -> Result<()> {
     let account: Option<(String, String)> = db
         .query_row(
             "SELECT account, homeserver FROM runs WHERE id = ?1",
-            [storage_id],
+            [super::delta::CURRENT],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -550,7 +404,7 @@ pub(super) fn validate_baseline(
         }
         let count: u64 = db.query_row(
             "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND room_id = ?2",
-            params![storage_id, room.room.id.as_str()],
+            params![super::delta::CURRENT, room.room.id.as_str()],
             |r| r.get(0),
         )?;
         ensure!(
@@ -566,45 +420,6 @@ fn readonly(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?)
-}
-
-fn copy_rows(
-    dest: &rusqlite::Transaction<'_>,
-    version: i64,
-    source: &str,
-    destination: &str,
-) -> Result<()> {
-    for (table, cols) in TABLES {
-        let all = cols.join(", ");
-        let select = cols
-            .iter()
-            .map(|&col| match col {
-                "id" | "run_id" => "?2",
-                "base_run_id" if version < 2 => "NULL",
-                "full_scan" if version < 2 => "0",
-                "sync_token" if version < 3 => "NULL",
-                "check_history" if version < 3 => "1",
-                "sync_events" if version < 3 => "'[]'",
-                _ => col,
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let key = cols[0];
-        let inserted = dest.execute(
-            &format!("INSERT INTO main.{table} ({all}) SELECT {select} FROM source.{table} WHERE {key} = ?1"),
-            params![source, destination],
-        )?;
-        let count = dest.query_row(
-            &format!("SELECT COUNT(*) FROM source.{table} WHERE {key} = ?1"),
-            [source],
-            |row| row.get::<_, usize>(0),
-        )?;
-        ensure!(
-            inserted == count,
-            "retained staging row count differs for {table}"
-        );
-    }
-    Ok(())
 }
 
 fn prepare_replace(root: &Path, required: u64) -> Result<()> {
@@ -653,50 +468,6 @@ fn staging_temp(root: &Path) -> Result<tempfile::NamedTempFile> {
         .tempfile_in(root.join(".export"))?)
 }
 
-fn repack_legacy(
-    root: &Path,
-    plan: &LegacyRetention,
-    snapshot: &PublishedArchive,
-    version: i64,
-    migrate: bool,
-    required: u64,
-) -> Result<()> {
-    prepare_replace(root, required)?;
-    let temp = staging_temp(root)?;
-    let mut db = Connection::open(temp.path())?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    db.execute_batch(SCHEMA)?;
-    db.execute(
-        "ATTACH DATABASE ?1 AS source",
-        [format!(
-            "file:{}?mode=ro",
-            url::Url::from_file_path(root.canonicalize()?.join(STAGING_DB))
-                .map_err(|()| anyhow::anyhow!("invalid staging path"))?
-                .path()
-        )],
-    )?;
-    let tx = db.transaction()?;
-    if migrate {
-        copy_rows(&tx, version, &plan.active, super::delta::CURRENT)?;
-        super::delta::install_schema(&tx)?;
-        tx.execute("UPDATE checkpoint SET revision = ?1, previous = ?2, legacy_previous = ?3 WHERE singleton = 1",
-            params![&plan.active, &plan.previous, plan.previous.is_some()])?;
-        validate_baseline(&tx, snapshot, super::delta::CURRENT)?;
-    } else {
-        for id in &plan.runs {
-            copy_rows(&tx, version, id, id)?;
-        }
-        tx.execute(
-            "UPDATE runs SET published = 1 WHERE id = ?1",
-            [&plan.active],
-        )?;
-        validate_baseline(&tx, snapshot, &plan.active)?;
-    }
-    tx.commit()?;
-    db.execute_batch("DETACH DATABASE source")?;
-    replace_staging(root, temp, db)
-}
-
 pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     verify_private_dir(root)?;
     verify_private_dir(&root.join(".export"))?;
@@ -707,45 +478,45 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     let staging_size = regular_path(root, Path::new(STAGING_DB))?.len();
     let db = readonly(&root.join(STAGING_DB))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(
-        (1..=4).contains(&version),
-        "unsupported staging database version {version}"
-    );
-    if version == 4 {
-        return compact_delta(root, snapshot, db, staging_size, apply);
-    }
-    let plan = LegacyRetention::inspect(&db, root, &snapshot, version)?;
-    plan.live.verify_attachments(root)?;
-    let migrate = plan.pending.is_empty();
-    let runs = db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, u64>(0))?;
-    let retained = if migrate { 1 } else { plan.runs.len() as u64 };
-    let estimate = staging_size.saturating_mul(retained) / runs.max(1);
+    require_staging_version(version)?;
+    let state = super::delta::checkpoint(&db)?;
+    let live = super::delta::live_files(&db, root, &snapshot)?;
+    live.verify_attachments(root)?;
+    let active = snapshot.run_id.to_string();
+    let pending = db.query_row("SELECT COUNT(*) FROM runs WHERE published = 0", [], |r| {
+        r.get::<_, usize>(0)
+    })?;
+    let free = db.pragma_query_value(None, "freelist_count", |r| r.get::<_, u64>(0))?;
+    let page = db.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
     report(
         root,
-        &plan.live,
-        &plan.active,
-        plan.previous.as_deref(),
-        plan.pending.len(),
+        &live,
+        &active,
+        state.previous.as_deref(),
+        pending,
         staging_size,
-        staging_size.saturating_sub(estimate),
+        free * page,
     )?;
-    if migrate {
-        println!("Apply will migrate the active staging baseline to incremental storage.");
-    } else {
-        println!("Resume the pending sync with its original options before migrating staging.");
-    }
     if apply {
+        ensure!(
+            state.revision.as_deref() == Some(&active),
+            "resume sync to finish the prepared publication"
+        );
+        validate_baseline(&db, &snapshot)?;
         crate::search::verify_current_for_maintenance(root, &snapshot)?;
         drop(db);
-        repack_legacy(
-            root,
-            &plan,
-            &snapshot,
-            version,
-            migrate,
-            estimate.saturating_mul(2).saturating_add(16 * 1024 * 1024),
+        prepare_replace(root, staging_size.saturating_add(16 * 1024 * 1024))?;
+        let temp = staging_temp(root)?;
+        let source = readonly(&root.join(STAGING_DB))?;
+        source.execute(
+            "VACUUM INTO ?1",
+            [temp.path().to_str().context("invalid temporary path")?],
         )?;
-        plan.live.collect(root)?;
+        drop(source);
+        let compacted = Connection::open(temp.path())?;
+        validate_baseline(&compacted, &snapshot)?;
+        replace_staging(root, temp, compacted)?;
+        live.collect(root)?;
         println!(
             "Archive compacted. Staging now uses {} bytes.",
             fs::metadata(root.join(STAGING_DB))?.len()
@@ -783,66 +554,13 @@ fn report(
     Ok(())
 }
 
-fn compact_delta(
-    root: &Path,
-    snapshot: PublishedArchive,
-    db: Connection,
-    staging_size: u64,
-    apply: bool,
-) -> Result<()> {
-    let state = super::delta::checkpoint(&db)?;
-    let live = super::delta::live_files(&db, root, &snapshot)?;
-    live.verify_attachments(root)?;
-    let active = snapshot.run_id.to_string();
-    let pending = db.query_row("SELECT COUNT(*) FROM runs WHERE published = 0", [], |r| {
-        r.get::<_, usize>(0)
-    })?;
-    let free = db.pragma_query_value(None, "freelist_count", |r| r.get::<_, u64>(0))?;
-    let page = db.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
-    report(
-        root,
-        &live,
-        &active,
-        state.previous.as_deref(),
-        pending,
-        staging_size,
-        free * page,
-    )?;
-    if apply {
-        ensure!(
-            state.revision.as_deref() == Some(&active),
-            "resume sync to finish the prepared publication"
-        );
-        validate_baseline(&db, &snapshot, super::delta::CURRENT)?;
-        crate::search::verify_current_for_maintenance(root, &snapshot)?;
-        drop(db);
-        prepare_replace(root, staging_size.saturating_add(16 * 1024 * 1024))?;
-        let temp = staging_temp(root)?;
-        let source = readonly(&root.join(STAGING_DB))?;
-        source.execute(
-            "VACUUM INTO ?1",
-            [temp.path().to_str().context("invalid temporary path")?],
-        )?;
-        drop(source);
-        let compacted = Connection::open(temp.path())?;
-        validate_baseline(&compacted, &snapshot, super::delta::CURRENT)?;
-        replace_staging(root, temp, compacted)?;
-        live.collect(root)?;
-        println!(
-            "Archive compacted. Staging now uses {} bytes.",
-            fs::metadata(root.join(STAGING_DB))?.len()
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn collect_after_rebuild(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
     if !root.join(STAGING_DB).try_exists()? {
         return Ok(());
     }
     let db = readonly(&root.join(STAGING_DB))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == 4
+    if version == STAGING_VERSION
         && super::delta::checkpoint(&db)?.revision.as_deref() == Some(&snapshot.run_id.to_string())
     {
         super::delta::live_files(&db, root, snapshot)?.collect(root)?;
@@ -850,13 +568,16 @@ pub(crate) fn collect_after_rebuild(root: &Path, snapshot: &PublishedArchive) ->
     Ok(())
 }
 
-pub(crate) fn recover_prepared(root: &Path, account: Option<&str>) -> Result<()> {
+pub(crate) fn recover_prepared(root: &Path, account: Option<&str>, for_sync: bool) -> Result<()> {
     if !root.join(STAGING_DB).try_exists()? {
         return Ok(());
     }
     let db = readonly(&root.join(STAGING_DB))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 4 {
+    if version != STAGING_VERSION {
+        if for_sync && (version != 0 || root.join("manifest.json").try_exists()?) {
+            require_staging_version(version)?;
+        }
         return Ok(());
     }
     let owner: Option<(String, String)> = db

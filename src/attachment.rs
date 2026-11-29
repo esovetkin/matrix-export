@@ -328,7 +328,7 @@ mod tests {
             "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
         }))
         .unwrap();
-        let mut archive = Archive::open_legacy(&root, account, "https://example.test/").unwrap();
+        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
         let run = archive
             .start(std::slice::from_ref(&room), true, false, None)
             .unwrap();
@@ -396,7 +396,7 @@ mod tests {
                 .as_ref()
                 .map(|source| edit("earlier", 1, source.clone(), "replacement.pdf".into()));
             let mut record = Attachment::from_event(earlier.as_ref().unwrap_or(&original)).unwrap();
-            record.path = Some(archive.write_attachment(&run, name.as_bytes()).unwrap());
+            record.path = Some(archive.write_attachment(name.as_bytes()).unwrap());
             archive.save_attachment(&run, &record).unwrap();
             events.push(original);
             events.extend(earlier);

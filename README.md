@@ -40,18 +40,20 @@ Run `matrix-export sync` for the same incremental export and search-index update
 
 ## Archive storage and maintenance
 
-New and migrated archives share unchanged room files across snapshots and store one committed event baseline in SQLite. A sync with no visible changes saves its checkpoint and keeps the current manifest and search revision. After a successful archive and index update, the exporter keeps the current and previous snapshots and collects files they no longer reference. An interrupted sync keeps its staged changes. If indexing fails, the exporter keeps the files for both snapshots until sync or `index rebuild` repairs the index.
+Archives share unchanged room files across snapshots and store one committed event baseline in SQLite. A sync with no visible changes saves its checkpoint and keeps the current manifest and search revision. After a successful archive and index update, the exporter keeps the current and previous snapshots and collects files they no longer reference. An interrupted sync keeps its staged changes. If indexing fails, the exporter keeps the files for both snapshots until sync or `index rebuild` repairs the index.
 
 ```sh
 matrix-export archive compact --dry-run
 matrix-export archive compact --apply
 ```
 
-Both commands work offline. The dry run reports protected and reclaimable files and estimates SQLite savings. Apply compacts the database and removes obsolete managed files. For a legacy archive, it also migrates the published baseline to incremental storage. If a legacy sync is pending, apply compacts the old layout and preserves its checkpoint. Resume sync with the original options, then run apply again to migrate. Some legacy archives have room files from the previous run but only a manifest for the active run.
+Both commands work offline. The dry run reports protected and reclaimable files and estimates SQLite savings. Apply compacts the database and removes obsolete managed files.
+
+Sync and compaction require SQLite staging schema v4. To migrate a v1–v3 archive, run `archive compact --apply` with a previous Matrix Export release that supports staging migration. Resume any pending sync with that release before migrating. Offline search and index rebuild can still use the published files directly.
 
 Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
 
-Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room and media files it references, including attachments listed in the media index. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, incremental sync exits before publication.
+Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room and media files it references, including attachments listed in the media index. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
 
 ## Search and browse locally
 

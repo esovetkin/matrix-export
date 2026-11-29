@@ -26,10 +26,8 @@ use crate::{
 
 pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
-    if !args.full {
-        require_staging_file(&args.output)?;
-    }
-    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()))?;
+    require_staging_file(&args.output)?;
+    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()), true)?;
     let auth = Auth::open(args)?;
     run_with_auth(args, &auth, interrupted).await
 }
@@ -244,7 +242,6 @@ async fn export(
             complete_threads(&mut archive, &run, &room, &info.id).await?;
         }
     }
-    archive.retain_unscanned_full_room_history(&run)?;
     let manifest = archive.publish(&run, recovery_error)?;
     let current = archive
         .published_snapshot()?
@@ -515,7 +512,7 @@ where
         }
         for event in events {
             after = Some((event.room_id.to_string(), event.event_id.to_string()));
-            if let Some(attachment) = fetch_attachment(&event, archive, run, &mut fetch).await? {
+            if let Some(attachment) = fetch_attachment(&event, archive, &mut fetch).await? {
                 archive.save_attachment(run, &attachment)?;
             }
             tokio::task::yield_now().await;
@@ -527,7 +524,6 @@ where
 pub(crate) async fn fetch_attachment<F, Fut>(
     event: &Event,
     archive: &Archive,
-    run: &Run,
     fetch: F,
 ) -> Result<Option<Attachment>>
 where
@@ -538,7 +534,7 @@ where
         return Ok(None);
     };
     match crate::attachment::download(event, fetch).await {
-        Ok(bytes) => attachment.path = Some(archive.write_attachment(run, &bytes)?),
+        Ok(bytes) => attachment.path = Some(archive.write_attachment(&bytes)?),
         Err(error) if error.downcast_ref::<SdkError>().is_some() => return Err(error),
         Err(error) => attachment.error = Some(error.to_string()),
     }

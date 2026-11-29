@@ -171,7 +171,7 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 }
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
-    archive::maintenance::recover_prepared(root, account)?;
+    archive::maintenance::recover_prepared(root, account, false)?;
     require_snapshot(root, account)?;
     let path = writer_root(root)?;
     let _lock = archive::lock(&root.join(".export/writer.lock"))?;
@@ -354,10 +354,7 @@ pub fn advance_to(
     let path = writer_root(root)?;
     if let Some(previous) = previous
         && let Some(active) = index_for(root, previous)?
-        && (archive.managed()
-            || (archive.has_index_base(previous)? && archive.has_index_base(current)?))
     {
-        let changed = archive.index_changes(previous, current)?;
         let old: BTreeMap<_, _> = previous
             .rooms
             .iter()
@@ -382,9 +379,7 @@ pub fn advance_to(
             if before.map(Room::from).as_ref() != Some(&info) {
                 upsert_room(&transaction, &info)?;
             }
-            if before.and_then(|entry| entry.path.as_ref()).is_some() != room.path.is_some()
-                || (room.path.is_some() && changed.contains(id.as_str()))
-            {
+            if before.and_then(|entry| entry.path.as_ref()) != room.path.as_ref() {
                 delta_room(root, &path, &transaction, before, Some(room), interrupted)?;
             }
         }

@@ -665,10 +665,13 @@ mod tests {
             archive.publish(&run, None).unwrap();
             let current = archive.published_snapshot().unwrap().unwrap();
             assert!(
-                archive
-                    .index_changes(&previous, &current)
-                    .unwrap()
-                    .is_empty()
+                previous
+                    .rooms
+                    .iter()
+                    .zip(&current.rooms)
+                    .all(|(before, after)| {
+                        before.room.id == after.room.id && before.path == after.path
+                    })
             );
             advance_to(&archive, Some(&previous), &current, None).unwrap();
 

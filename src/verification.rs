@@ -87,7 +87,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
             .unwrap()
             .unwrap()
     };
-    let mut archive = Archive::open_legacy(&root, USER, SERVER).unwrap();
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     assert!(Archive::open(&root, USER, SERVER).is_err());
     let run = archive.start(&rooms, false, false, None).unwrap();
     assert!(
@@ -162,9 +162,6 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
     assert_eq!(summary(&first, "!knock:example.test")["status"], "skipped");
 
     drop(archive);
-    let db = rusqlite::Connection::open(root.join(".export/staging.sqlite3")).unwrap();
-    db.execute("UPDATE runs SET published = 0", []).unwrap();
-    drop(db);
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     let fresh = archive.start(&rooms[..1], false, true, None).unwrap();
     assert_ne!(fresh.id, run.id);
@@ -659,7 +656,7 @@ async fn archives_requested_media_and_reports_failures() {
     ];
     archive.commit_page(&run, id, &staged, None).unwrap();
 
-    let plain = crate::export::fetch_attachment(&staged[0], &archive, &run, |request| async move {
+    let plain = crate::export::fetch_attachment(&staged[0], &archive, |request| async move {
         assert!(matches!(request.source, MediaSource::Plain(_)));
         Ok(bytes.to_vec())
     })
@@ -673,22 +670,21 @@ async fn archives_requested_media_and_reports_failures() {
     );
     archive.save_attachment(&run, &plain).unwrap();
 
-    let encrypted =
-        crate::export::fetch_attachment(&staged[1], &archive, &run, |request| async move {
-            assert!(matches!(request.source, MediaSource::Encrypted(_)));
-            let mut read = Cursor::new(ciphertext);
-            let mut decryptor = AttachmentDecryptor::new(&mut read, descriptor).unwrap();
-            let mut clear = Vec::new();
-            decryptor.read_to_end(&mut clear).unwrap();
-            Ok(clear)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let encrypted = crate::export::fetch_attachment(&staged[1], &archive, |request| async move {
+        assert!(matches!(request.source, MediaSource::Encrypted(_)));
+        let mut read = Cursor::new(ciphertext);
+        let mut decryptor = AttachmentDecryptor::new(&mut read, descriptor).unwrap();
+        let mut clear = Vec::new();
+        decryptor.read_to_end(&mut clear).unwrap();
+        Ok(clear)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(encrypted.path, plain.path);
     archive.save_attachment(&run, &encrypted).unwrap();
 
-    let large = crate::export::fetch_attachment(&staged[2], &archive, &run, |_| async {
+    let large = crate::export::fetch_attachment(&staged[2], &archive, |_| async {
         panic!("oversized declared attachment should not be requested")
     })
     .await
@@ -697,7 +693,7 @@ async fn archives_requested_media_and_reports_failures() {
     assert!(large.error.as_deref().unwrap().contains("32 MiB"));
     archive.save_attachment(&run, &large).unwrap();
 
-    let missing = crate::export::fetch_attachment(&staged[3], &archive, &run, |_| async {
+    let missing = crate::export::fetch_attachment(&staged[3], &archive, |_| async {
         Err(sdk_error(404, ErrorKind::NotFound))
     })
     .await
@@ -904,8 +900,6 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     )
     .await
     .unwrap();
-    archive.retain_unscanned_full_room_history(&rescan).unwrap();
-    archive.retain_unscanned_full_room_history(&rescan).unwrap();
     let manifest = archive.publish(&rescan, None).unwrap();
     assert!(manifest.partial());
     assert_eq!(manifest.rooms[0].status, "partial");
@@ -957,7 +951,7 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
 }
 
 #[tokio::test]
-async fn incremental_run_migrates_v1_and_stops_at_the_published_boundary() {
+async fn incremental_run_stops_at_the_published_boundary() {
     use std::future::ready;
 
     use matrix_sdk::{deserialized_responses::TimelineEvent, room::Messages};
@@ -974,7 +968,7 @@ async fn incremental_run_migrates_v1_and_stops_at_the_published_boundary() {
         TimelineEvent::from_plaintext(Raw::from_json_string(value.to_string()).unwrap())
     };
 
-    let mut archive = Archive::open_legacy(&root, USER, SERVER).unwrap();
+    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     let original = archive.start(&rooms, false, false, None).unwrap();
     archive
         .commit_page(
@@ -991,21 +985,6 @@ async fn incremental_run_migrates_v1_and_stops_at_the_published_boundary() {
             .as_str()
             .unwrap(),
     );
-    drop(archive);
-
-    let db = rusqlite::Connection::open(root.join(".export/staging.sqlite3")).unwrap();
-    db.execute_batch(
-        "ALTER TABLE runs DROP COLUMN sync_token;
-                      ALTER TABLE rooms DROP COLUMN check_history;
-                      ALTER TABLE rooms DROP COLUMN sync_events;
-                      ALTER TABLE runs DROP COLUMN base_run_id;
-                      ALTER TABLE runs DROP COLUMN full_scan;
-                      PRAGMA user_version = 1;",
-    )
-    .unwrap();
-    drop(db);
-
-    let mut archive = Archive::open(&root, USER, SERVER).unwrap();
     let incremental = archive.start(&rooms, false, false, None).unwrap();
     assert_eq!(
         archive
@@ -1346,9 +1325,6 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         );
         archive
             .commit_page(&fallback, &a.id, &[message(&a, "$a1", 1)], None)
-            .unwrap();
-        archive
-            .retain_unscanned_full_room_history(&fallback)
             .unwrap();
         assert!(archive.publish(&fallback, None).unwrap().partial());
         let refreshed_snapshot = archive.published_snapshot().unwrap().unwrap();
