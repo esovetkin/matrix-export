@@ -231,7 +231,7 @@ fn publish(root: &Path, include_new: bool) {
     relation(&mut report_edit, "m.replace", "$report");
     report_edit["raw"]["content"]["m.new_content"] = json!({
         "msgtype": "m.file", "filename": "Quarterly Plan.pdf",
-        "body": "roadmap report", "url": "mxc://example.test/report"
+        "body": "roadmap report 2026FL001", "url": "mxc://example.test/report"
     });
     main.push(report_edit);
     if include_new {
@@ -785,6 +785,12 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
         ("attachment:", &["$report", "$attachment"][..]),
         (
             "ATTACHMENT: and roadmap room:project from:bob date:@10",
+            &["$report"][..],
+        ),
+        ("2026FL*", &["$report"][..]),
+        ("2026FL", &[][..]),
+        (
+            "attachment: AND (Roadm* OR absent) 2026fl* room:project",
             &["$report"][..],
         ),
         ("attachment: review", &[][..]),
