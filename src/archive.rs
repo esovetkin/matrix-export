@@ -265,6 +265,12 @@ impl PublishedArchive {
         let mut seen = BTreeSet::new();
         for entry in &self.rooms {
             ensure!(seen.insert(&entry.room.id), "duplicate room in manifest");
+            ensure!(
+                entry.events == 0 || entry.path.is_some(),
+                "missing room object path in manifest for {} ({} events)",
+                entry.room.id,
+                entry.events
+            );
             if let Some(path) = &entry.path {
                 ensure!(
                     maintenance::room_object_path(path),

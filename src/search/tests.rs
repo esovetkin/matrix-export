@@ -366,6 +366,31 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     assert!(Reader::open(&copy, Some("@other:example.test")).is_err());
 
     let current = pointer(&index_root(&copy)).unwrap().unwrap();
+    let manifest_path = copy.join("manifest.json");
+    for missing in [false, true] {
+        let mut invalid: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        let entry = invalid["rooms"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["room"]["id"] == ROOM_ID.as_str())
+            .unwrap();
+        if missing {
+            entry.as_object_mut().unwrap().remove("path").unwrap();
+        } else {
+            entry["path"] = serde_json::Value::Null;
+        }
+        fs::write(&manifest_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let error = rebuild_local(&copy, None).unwrap_err().to_string();
+        assert!(
+            error.contains("missing room object path in manifest"),
+            "{error}"
+        );
+        assert!(error.contains(ROOM_ID.as_str()), "{error}");
+        assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
+        fs::write(&manifest_path, &manifest).unwrap();
+        assert_eq!(search_count(&Reader::open(&copy, None).unwrap(), "café"), 1);
+    }
     let room = snapshot
         .rooms
         .iter()
