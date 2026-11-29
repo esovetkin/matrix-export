@@ -114,6 +114,7 @@ impl Prepared {
 
     fn manifest(&self) -> Result<PublishedArchive> {
         let manifest: PublishedArchive = serde_json::from_slice(&self.bytes)?;
+        manifest.validate(None)?;
         ensure!(
             manifest.run_id.to_string() == self.run_id,
             "prepared archive manifest has the wrong revision"
@@ -243,7 +244,6 @@ fn durable_dir(root: &Path, relative: &Path) -> Result<()> {
 
 pub(super) fn room_object(
     root: &Path,
-    previous: Option<&str>,
     write: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<String> {
     let directory = Path::new("objects/rooms");
@@ -261,12 +261,6 @@ pub(super) fn room_object(
         output.flush()?;
         format!("{:x}", output.digest.finalize())
     };
-    if let Some(previous) = previous {
-        maintenance::regular_path(root, Path::new(previous))?;
-        if file_hash(&root.join(previous))? == digest {
-            return Ok(previous.to_owned());
-        }
-    }
     let relative = directory.join(&digest);
     let path = root.join(&relative);
     if path.try_exists()? {
@@ -435,8 +429,10 @@ impl Archive {
             tx.execute(&format!("DELETE FROM {table} WHERE run_id = ?1"), [run])?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO runs SELECT 'current', account, homeserver, 0,
-            started, 1, NULL, 0, sync_token FROM runs WHERE id = ?1",
+            "INSERT OR REPLACE INTO runs
+            (id, account, homeserver, started, published, base_run_id, full_scan, sync_token)
+            SELECT 'current', account, homeserver, started, 1, NULL, 0, sync_token
+            FROM runs WHERE id = ?1",
             [run],
         )?;
         tx.execute("DELETE FROM runs WHERE id = ?1", [run])?;

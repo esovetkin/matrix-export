@@ -570,7 +570,7 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
             }),
         ),
     ]);
-    crate::export::scan_room(&mut archive, &run, &mut progress, None, |cursor, _| {
+    crate::export::scan_room(&mut archive, &run, &mut progress, |cursor, _| {
         let (expected, response) = responses.pop_front().unwrap();
         assert_eq!(cursor.as_deref(), expected);
         ready(response)
@@ -654,14 +654,14 @@ async fn permission_denied_in_a_left_room_leaves_other_rooms_exportable() {
     let mut progress = archive.rooms(&run).unwrap().into_iter();
     let mut blocked = progress.next().unwrap();
     let mut empty = progress.next().unwrap();
-    crate::export::scan_room(&mut archive, &run, &mut blocked, None, |_, _| {
+    crate::export::scan_room(&mut archive, &run, &mut blocked, |_, _| {
         let forbidden =
             serde_json::from_value(json!({"errcode":"M_FORBIDDEN", "error":"fixture"})).unwrap();
         ready(Err(sdk_error(403, forbidden)))
     })
     .await
     .unwrap();
-    crate::export::scan_room(&mut archive, &run, &mut empty, None, |_, _| {
+    crate::export::scan_room(&mut archive, &run, &mut empty, |_, _| {
         ready(Ok(Messages::default()))
     })
     .await
@@ -715,7 +715,6 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         &mut archive,
         &rescan,
         &mut progress.next().unwrap(),
-        None,
         |_, _| ready(Err(forbidden())),
     )
     .await
@@ -724,7 +723,6 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         &mut archive,
         &rescan,
         &mut progress.next().unwrap(),
-        None,
         |_, _| ready(Ok(Messages::default())),
     )
     .await
@@ -740,7 +738,6 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         &mut archive,
         &rescan,
         &mut progress.next().unwrap(),
-        None,
         |cursor, _| {
             ready(if cursor.is_none() {
                 Ok(Messages {
@@ -762,7 +759,6 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
         &mut archive,
         &rescan,
         &mut progress.next().unwrap(),
-        None,
         |_, _| {
             ready(Ok(Messages {
                 chunk: vec![timeline(raw_message("$replacement", 40, USER))],
@@ -890,32 +886,26 @@ async fn incremental_run_stops_at_the_published_boundary() {
     redaction["type"] = json!("m.room.redaction");
     redaction["content"] = json!({"redacts": "$old"});
     let mut requests = 0;
-    crate::export::scan_room(
-        &mut archive,
-        &resumed,
-        &mut progress,
-        None,
-        |cursor, limit| {
-            requests += 1;
-            if requests == 1 {
-                assert_eq!(cursor.as_deref(), Some("expired"));
-                assert_eq!(limit, 100);
-                return ready(Err(sdk_error(400, ErrorKind::InvalidParam)));
-            }
-            assert_eq!(requests, 2, "the previous boundary must stop pagination");
-            assert_eq!(cursor.as_deref(), None);
-            assert_eq!(limit, 20);
-            ready(Ok(Messages {
-                chunk: vec![
-                    timeline(raw("$new", 40)),
-                    timeline(redaction.clone()),
-                    timeline(raw("$boundary", 20)),
-                ],
-                end: Some("more-old-history".into()),
-                ..Default::default()
-            }))
-        },
-    )
+    crate::export::scan_room(&mut archive, &resumed, &mut progress, |cursor, limit| {
+        requests += 1;
+        if requests == 1 {
+            assert_eq!(cursor.as_deref(), Some("expired"));
+            assert_eq!(limit, 100);
+            return ready(Err(sdk_error(400, ErrorKind::InvalidParam)));
+        }
+        assert_eq!(requests, 2, "the previous boundary must stop pagination");
+        assert_eq!(cursor.as_deref(), None);
+        assert_eq!(limit, 20);
+        ready(Ok(Messages {
+            chunk: vec![
+                timeline(raw("$new", 40)),
+                timeline(redaction.clone()),
+                timeline(raw("$boundary", 20)),
+            ],
+            end: Some("more-old-history".into()),
+            ..Default::default()
+        }))
+    })
     .await
     .unwrap();
     assert_eq!(requests, 2);

@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_matrix-export");
 const ACCOUNT: &str = "@alice:example.test";
@@ -179,6 +180,17 @@ fn relation(event: &mut Value, kind: &str, target: &str) {
     event["raw"]["content"]["m.relates_to"] = json!({"rel_type": kind, "event_id": target});
 }
 
+fn room_object(root: &Path, events: &[Value]) -> String {
+    let mut bytes = Vec::new();
+    for event in events {
+        writeln!(bytes, "{event}").unwrap();
+    }
+    let file = format!("objects/rooms/{:x}", Sha256::digest(&bytes));
+    fs::create_dir_all(root.join("objects/rooms")).unwrap();
+    fs::write(root.join(&file), bytes).unwrap();
+    file
+}
+
 fn publish(root: &Path, include_new: bool) {
     let mut main = vec![
         event(MAIN, "$root", ACCOUNT, 10_010, "review plan root"),
@@ -258,26 +270,27 @@ fn publish(root: &Path, include_new: bool) {
         (
             MAIN,
             json!({"id": MAIN, "name": "Main Project", "membership": "joined",
-          "via": ["example.test"], "member_names": {ACCOUNT: "Alice Chen", BOB: "\"".repeat(500)}}),
+          "via": ["example.test"], "space_children": [], "member_names": {ACCOUNT: "Alice Chen", BOB: "\"".repeat(500)}}),
             main,
             "partial",
         ),
         (
             OTHER,
-            json!({"id": OTHER, "name": "! Release Planning Project", "membership": "left"}),
+            json!({"id": OTHER, "name": "! Release Planning Project", "membership": "left",
+                "via": [], "space_children": [], "member_names": {}}),
             other,
             "complete",
         ),
         (
             SPACE,
             json!({"id": SPACE, "name": "Engineering", "membership": "joined",
-          "space_children": [MAIN]}),
+          "via": [], "space_children": [MAIN], "member_names": {}}),
             Vec::new(),
             "empty",
         ),
         (
             SENDERS,
-            json!({"id": SENDERS, "name": "!alerts", "membership": "joined",
+            json!({"id": SENDERS, "name": "!alerts", "membership": "joined", "via": [], "space_children": [],
                    "member_names": {ACCOUNT: "Alice Chen", BOB: ACCOUNT}}),
             vec![
                 event(SENDERS, "$alice", ACCOUNT, 40_010, "sender identifier"),
@@ -288,11 +301,7 @@ fn publish(root: &Path, include_new: bool) {
         ),
     ] {
         events.sort_by_key(|event| event["origin_server_ts"].as_i64().unwrap());
-        let file = format!("{run}-{}.jsonl", &id[1..].split(':').next().unwrap());
-        let mut out = fs::File::create(root.join(&file)).unwrap();
-        for event in &events {
-            writeln!(out, "{event}").unwrap();
-        }
+        let file = room_object(root, &events);
         rooms.push(json!({"room": room, "path": file, "events": events.len(),
             "status": status, "undecryptable": u8::from(id == MAIN)}));
     }
@@ -442,21 +451,25 @@ fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let config = temp.path().join("export.toml");
     fs::write(&config, "output = \"archive\"\n").unwrap();
-    let mut file = fs::File::create(root.join("room.jsonl")).unwrap();
-    for &(id, timestamp) in rows {
-        let millis = chrono::DateTime::parse_from_rfc3339(timestamp)
-            .unwrap()
-            .timestamp_millis();
-        writeln!(file, "{}", event(MAIN, id, ACCOUNT, millis, "clock change")).unwrap();
-    }
+    let events = rows
+        .iter()
+        .map(|&(id, timestamp)| {
+            let millis = chrono::DateTime::parse_from_rfc3339(timestamp)
+                .unwrap()
+                .timestamp_millis();
+            event(MAIN, id, ACCOUNT, millis, "clock change")
+        })
+        .collect::<Vec<_>>();
+    let file = room_object(&root, &events);
     fs::write(
         root.join("manifest.json"),
         json!({
             "format_version": 1, "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
-                "room": {"id": MAIN, "name": "Clock change", "membership": "joined"},
-                "path": "room.jsonl", "status": "complete", "events": rows.len(), "undecryptable": 0
+                "room": {"id": MAIN, "name": "Clock change", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": rows.len(), "undecryptable": 0
             }]
         })
         .to_string(),

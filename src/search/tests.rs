@@ -109,7 +109,7 @@ fn search_rows(reader: &Reader, text: &str) -> Result<Vec<Message>> {
 }
 
 #[test]
-fn version_one_index_requires_a_rebuild() {
+fn previous_index_version_requires_a_rebuild() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
     let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
@@ -134,7 +134,7 @@ fn version_one_index_requires_a_rebuild() {
     let active = pointer(&path).unwrap().unwrap();
     let directory = generation(&path, active.generation);
     let mut catalog = Catalog::from(&snapshot);
-    catalog.version = 1;
+    catalog.version = 2;
     let mut writer = xapian::Writer::open(&directory.join("db"), false).unwrap();
     let transaction = writer.begin().unwrap();
     transaction
@@ -144,7 +144,7 @@ fn version_one_index_requires_a_rebuild() {
     drop(writer);
 
     let Err(error) = Reader::open(&root, None) else {
-        panic!("version 1 index opened");
+        panic!("version 2 index opened");
     };
     assert!(error.to_string().contains("index rebuild"));
     assert!(verify_current_for_maintenance(&root, &snapshot).is_err());

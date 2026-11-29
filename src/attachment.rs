@@ -359,6 +359,7 @@ mod tests {
         let homeserver = Url::parse("https://example.test/").unwrap();
         let room: RoomInfo = serde_json::from_value(json!({
             "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
+            "via": [], "space_children": [], "member_names": {},
         }))
         .unwrap();
         let mut archive = Archive::open(&root, account, homeserver.as_str()).unwrap();
@@ -430,6 +431,7 @@ mod tests {
         let account = "@alice:example.test";
         let room: RoomInfo = serde_json::from_value(json!({
             "id": "!room:example.test", "name": "Room", "membership": Membership::Joined,
+            "via": [], "space_children": [], "member_names": {},
         }))
         .unwrap();
         let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();

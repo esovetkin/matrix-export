@@ -8,7 +8,7 @@ use matrix_sdk::{
     Client, Error as SdkError,
     deserialized_responses::TimelineEvent,
     room::{IncludeRelations, Messages, RelationsOptions, Room},
-    ruma::{OwnedRoomId, api::MatrixVersion, events::relation::RelationType, uint},
+    ruma::{OwnedRoomId, events::relation::RelationType, uint},
 };
 
 use crate::{
@@ -115,20 +115,6 @@ async fn export(
             omitted: &omitted,
         }),
     )?;
-    let old_server =
-        matrix::retry(|| async { client.supported_versions().await.map_err(SdkError::from) })
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "checking Matrix server version: {}",
-                    matrix::safe_error(&error)
-                )
-            })?
-            .versions
-            .iter()
-            .all(|version| *version < MatrixVersion::V1_3);
-    let starting_token =
-        old_server.then_some(run.sync_token.as_deref().unwrap_or(&sync.next_batch));
     let inventory: BTreeMap<_, _> = rooms
         .iter()
         .map(|room| (&room.id, room.membership))
@@ -189,16 +175,10 @@ async fn export(
                 .get_or_insert_with(|| "Some room keys could not be downloaded from backup".into());
         }
         eprintln!("Exporting {id}");
-        scan_room(
-            &mut archive,
-            &run,
-            &mut progress,
-            starting_token,
-            |cursor, limit| {
-                let room = &room;
-                async move { matrix::messages(room, cursor.as_deref(), limit).await }
-            },
-        )
+        scan_room(&mut archive, &run, &mut progress, |cursor, limit| {
+            let room = &room;
+            async move { matrix::messages(room, cursor.as_deref(), limit).await }
+        })
         .await?;
     }
 
@@ -350,7 +330,6 @@ pub(crate) async fn scan_room<F, Fut>(
     archive: &mut Archive,
     run: &Run,
     progress: &mut RoomProgress,
-    starting_token: Option<&str>,
     mut fetch: F,
 ) -> Result<()>
 where
@@ -360,7 +339,7 @@ where
     let id = &progress.info.id;
     let boundary = archive.previous_boundary(run, &progress.info)?;
     loop {
-        let cursor = progress.cursor.as_deref().or(starting_token);
+        let cursor = progress.cursor.as_deref();
         let limit = if boundary.is_some() && progress.cursor.is_none() {
             20
         } else {

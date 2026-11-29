@@ -16,6 +16,12 @@ fn digest_name(name: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+pub(super) fn room_object_path(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|path| path.strip_prefix("objects/rooms/"))
+        .is_some_and(digest_name)
+}
+
 fn object_temp(name: &str) -> bool {
     name.strip_prefix(TEMP_PREFIX).is_some_and(|suffix| {
         suffix.len() == 12 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
@@ -28,9 +34,6 @@ fn managed_path(path: &Path) -> bool {
         .map(|part| part.to_str().unwrap_or(""))
         .collect::<Vec<_>>();
     match parts.as_slice() {
-        ["runs", id, "rooms", file] => {
-            uuid_name(id) && file.strip_suffix(".jsonl").is_some_and(digest_name)
-        }
         ["objects", "rooms", file] => digest_name(file) || object_temp(file),
         [".export", file] => {
             object_temp(file)
@@ -95,7 +98,7 @@ impl LiveFiles {
     fn obsolete(&self, root: &Path) -> Result<(ArchiveFiles, Vec<PathBuf>)> {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
-        for base in ["runs", "objects", "snapshots", ".export"] {
+        for base in ["objects", "snapshots", ".export"] {
             discover(root, Path::new(base), &mut files, &mut dirs)?;
         }
         files.retain(|(path, _)| !self.paths.contains(path));
@@ -155,12 +158,7 @@ fn discover(
                 .iter()
                 .map(|part| part.to_str().unwrap_or(""))
                 .collect::<Vec<_>>();
-            let recognized = match parts.as_slice() {
-                ["runs", id] | ["runs", id, "rooms"] => uuid_name(id),
-                ["objects", "rooms"] => true,
-                _ => false,
-            };
-            if recognized {
+            if matches!(parts.as_slice(), ["objects", "rooms"]) {
                 discover(root, &path, files, dirs)?;
                 dirs.push(path);
             }

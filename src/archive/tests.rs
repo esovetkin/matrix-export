@@ -75,7 +75,7 @@ fn unsupported_staging_versions_leave_published_data_intact() {
     let manifest = fs::read(root.join("manifest.json")).unwrap();
     let room_file = root.join(room_path(&snapshot, &room));
     let history = fs::read(&room_file).unwrap();
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         let db = Connection::open(&staging).unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         drop(db);
@@ -94,6 +94,47 @@ fn unsupported_staging_versions_leave_published_data_intact() {
         assert_eq!(fs::read(&staging).unwrap(), before);
         assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
         assert_eq!(fs::read(&room_file).unwrap(), history);
+    }
+}
+
+#[test]
+fn published_rooms_require_current_paths_and_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!main:example.test");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    archive
+        .commit_page(&run, &room.id, &[message(&room, "$original", 1)], None)
+        .unwrap();
+    finish(&mut archive, &run);
+    let path = root.join("manifest.json");
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut manifest = original.clone();
+    manifest["rooms"][0]["path"] = json!(format!("runs/{}/rooms/{}.jsonl", run.id, "a".repeat(64)));
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let Err(error) = PublishedArchive::load(&root, None) else {
+        panic!("legacy room path accepted");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("expected objects/rooms/<sha256>")
+    );
+
+    for field in ["via", "space_children", "member_names"] {
+        let mut manifest = original.clone();
+        manifest["rooms"][0]["room"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let Err(error) = PublishedArchive::load(&root, None) else {
+            panic!("room without {field} accepted");
+        };
+        assert!(format!("{error:#}").contains(field));
     }
 }
 
@@ -294,7 +335,7 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
         target.rooms[0].messages = 2;
         target.rooms[0].newest_event_ts = Some(2);
         target.rooms[0].path = Some(
-            delta::room_object(root, None, |file| {
+            delta::room_object(root, |file| {
                 archive.write_rows(
                     file,
                     "SELECT record FROM effective_events WHERE run_id = ?1 ORDER BY timestamp",

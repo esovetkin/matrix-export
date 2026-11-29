@@ -50,11 +50,8 @@ pub struct RoomInfo {
     pub id: OwnedRoomId,
     pub name: Option<String>,
     pub membership: Membership,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<OwnedServerName>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_children: Vec<OwnedRoomId>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub member_names: BTreeMap<OwnedUserId, String>,
 }
 

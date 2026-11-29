@@ -30,7 +30,7 @@ Sync exports message history and attachment references. Download individual atta
 
 Network attachment requests wait up to three minutes for another download or sync using the same Matrix account profile.
 
-Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. Older archives do one boundary-based pass to acquire their first token. Each published snapshot contains cumulative history.
+Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. A sync without a saved token fetches a fresh room inventory and can stop history pagination at an archived boundary. Each published snapshot contains cumulative history.
 
 ```sh
 matrix-export --non-interactive
@@ -49,11 +49,11 @@ matrix-export archive compact --apply
 
 Both commands work offline. The dry run reports protected and reclaimable files and estimates SQLite savings. Apply compacts the database and removes obsolete managed files.
 
-Sync and compaction require SQLite staging schema v4. To migrate a v1–v3 archive, run `archive compact --apply` with a previous Matrix Export release that supports staging migration. Resume any pending sync with that release before migrating. Offline search and index rebuild can still use the published files directly.
+Sync and compaction require SQLite staging schema v5. Published manifests require room files under `objects/rooms/<sha256>` and explicit `via`, `space_children`, and `member_names` room fields.
 
 Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
 
-Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. These files can live under `runs/` or `objects/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
+Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. The room files live under `objects/rooms/`. Rebuild search on the copy with `matrix-export index rebuild`. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
 
 ## Search and browse locally
 
@@ -67,7 +67,7 @@ These commands work offline using `--config` and `--output`. With an explicit ou
 
 The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
-Search requires index format v2. If you still have a v1 index, run `matrix-export index rebuild` to upgrade it offline, or let the next sync rebuild it.
+Search requires index format v3. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
 
 ## Search from an agent with MCP
 

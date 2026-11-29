@@ -27,7 +27,7 @@ const OMITTED_ROOM: &str = "room was absent from the refreshed Matrix inventory"
 const SCHEMA: &str = "
 CREATE TABLE runs (
     id TEXT PRIMARY KEY, account TEXT NOT NULL, homeserver TEXT NOT NULL,
-    include_media INTEGER NOT NULL, started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL, published INTEGER NOT NULL DEFAULT 0,
     base_run_id TEXT, full_scan INTEGER NOT NULL DEFAULT 0, sync_token TEXT
 );
 CREATE TABLE rooms (
@@ -75,7 +75,7 @@ pub fn require_staging_file(root: &Path) -> Result<()> {
     Ok(())
 }
 
-const STAGING_VERSION: i64 = 4;
+const STAGING_VERSION: i64 = 5;
 
 fn require_staging_version(version: i64) -> Result<()> {
     ensure!(
@@ -239,38 +239,40 @@ impl PublishedArchive {
         };
         let manifest: Self =
             serde_json::from_reader(BufReader::new(file)).context("reading archive manifest")?;
+        manifest.validate(account)?;
+        Ok(Some(manifest))
+    }
+
+    fn validate(&self, account: Option<&str>) -> Result<()> {
         ensure!(
-            manifest.format_version == 1,
+            self.format_version == 1,
             "unsupported archive manifest version"
         );
         ensure!(
-            matrix_sdk::ruma::UserId::parse(&manifest.account).is_ok(),
+            matrix_sdk::ruma::UserId::parse(&self.account).is_ok(),
             "invalid manifest account"
         );
         let homeserver =
-            url::Url::parse(&manifest.homeserver).context("invalid manifest homeserver")?;
+            url::Url::parse(&self.homeserver).context("invalid manifest homeserver")?;
         ensure!(
             matches!(homeserver.scheme(), "http" | "https") && homeserver.has_host(),
             "invalid manifest homeserver"
         );
         ensure!(
-            account.is_none_or(|id| id == manifest.account),
+            account.is_none_or(|id| id == self.account),
             "archive belongs to a different account"
         );
         let mut seen = BTreeSet::new();
-        for entry in &manifest.rooms {
+        for entry in &self.rooms {
             ensure!(seen.insert(&entry.room.id), "duplicate room in manifest");
             if let Some(path) = &entry.path {
                 ensure!(
-                    !path.as_os_str().is_empty()
-                        && path
-                            .components()
-                            .all(|part| matches!(part, Component::Normal(_))),
-                    "invalid room path in manifest"
+                    maintenance::room_object_path(path),
+                    "invalid room path in manifest: expected objects/rooms/<sha256>"
                 );
             }
         }
-        Ok(Some(manifest))
+        Ok(())
     }
 
     pub fn same_source(&self, other: &Self) -> bool {
@@ -355,29 +357,20 @@ impl Archive {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        let published = match File::open(root.join("manifest.json")) {
-            Ok(file) => Some(serde_json::from_reader::<_, serde_json::Value>(file)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
+        let published = PublishedArchive::load(root, Some(account))?;
         if let Some(previous) = previous {
             ensure!(
                 previous.0 == account && previous.1 == homeserver,
                 "archive belongs to a different account or homeserver"
             );
         }
-        let active = if let Some(published) = &published {
+        if let Some(published) = &published {
             ensure!(
-                published["account"] == account && published["homeserver"] == homeserver,
-                "manifest belongs to a different account or homeserver"
+                published.homeserver == homeserver,
+                "manifest belongs to a different homeserver"
             );
-            let id = published["run_id"]
-                .as_str()
-                .context("manifest is missing its run ID")?;
-            Some(id)
-        } else {
-            None
-        };
+        }
+        let active = published.map(|published| published.run_id.to_string());
         delta::open_views(&db)?;
         let published_run_id = delta::checkpoint(&db)?.revision;
         let mut archive = Self {
@@ -388,7 +381,7 @@ impl Archive {
             _lock: lock,
             published_run_id,
         };
-        archive.finish_prepared(active)?;
+        archive.finish_prepared(active.as_deref())?;
         Ok(archive)
     }
 
@@ -486,7 +479,7 @@ impl Archive {
         let base = run.base_run_id.as_ref().map(|_| delta::CURRENT);
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO runs (id, account, homeserver, include_media, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
+            "INSERT INTO runs (id, account, homeserver, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![run.id, self.account, self.homeserver, run.started, run.base_run_id, run.full_scan, run.sync_token],
         )?;
         let changes = sync.as_ref().and_then(|sync| sync.changes);
@@ -753,7 +746,7 @@ impl Archive {
                     Some(path.to_owned())
                 } else {
                     let statement = "SELECT record FROM effective_events WHERE run_id = ?1 AND room_id = ?2 ORDER BY timestamp, event_id";
-                    Some(delta::room_object(&self.root, old_path, |file| {
+                    Some(delta::room_object(&self.root, |file| {
                         self.write_rows(file, statement, key)
                     })?)
                 }

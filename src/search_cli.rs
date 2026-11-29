@@ -443,8 +443,13 @@ mod tests {
         let root = temp.path().join("archive");
         let account = "@alice:example.test";
         let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
-        let rooms: [RoomInfo; 2] = ["!main:example.test", "!zzz:example.test"].map(|id| {
-            serde_json::from_value(json!({"id": id, "membership": Membership::Joined})).unwrap()
+        let rooms: [RoomInfo; 2] = ["!main:example.test", "!zzz:example.test"].map(|id| RoomInfo {
+            id: id.try_into().unwrap(),
+            name: None,
+            membership: Membership::Joined,
+            via: Vec::new(),
+            space_children: Vec::new(),
+            member_names: Default::default(),
         });
         let run = archive.start(&rooms, false, None).unwrap();
         let event = |room: &OwnedRoomId, id: &str, when, body: &str| {

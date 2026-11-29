@@ -30,7 +30,7 @@ pub use project::{Message, Room};
 pub(crate) use query::SearchQuery;
 use xapian::{Order, Query, Transaction};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const METADATA: &str = "matrix_export";
 const PAGE_SIZE: u32 = 50;
 
