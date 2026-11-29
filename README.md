@@ -150,7 +150,7 @@ Adjacent calendar periods meet at midnight. If midnight repeats, they meet at it
 
 `from:`, `date:`, `room:`, and `attachment:` are top-level filters. Filter names and operators are case-insensitive. Combine filters with spaces or `and`. Body expressions can use grouping, such as `(agenda or minutes) FROM:"alice" ROOM:"release planning"`. Quote words such as `"and"` to search for them literally. In Emacs a thread appears if any one message matches all conditions, and its other messages remain available in the thread.
 
-Add a trailing `*` to an unquoted body term for prefix matching. For example, `2026FL* room:planning` combines a wildcard with a room filter.
+Add a trailing `*` to an unquoted body term for prefix matching. For example, `2026FL* room:planning` combines a wildcard with a room filter. Each query can expand its wildcards to at most 256 indexed terms in total. Use longer prefixes or fewer wildcards if the query exceeds that limit.
 
 A quoted room filter such as `room:"!alerts"` searches room names when the index has no room with that exact ID.
 

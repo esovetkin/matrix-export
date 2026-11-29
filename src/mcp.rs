@@ -156,6 +156,7 @@ struct MessageResult {
 enum ToolError {
     InvalidArguments,
     InvalidQuery,
+    WildcardTooBroad,
     InvalidCursor,
     StaleCursor,
     IndexUnavailable,
@@ -173,6 +174,10 @@ impl ToolError {
             Self::InvalidQuery => (
                 "invalid_query",
                 "Check the text and room:, from:, date:, or attachment: query syntax.",
+            ),
+            Self::WildcardTooBroad => (
+                "wildcard_too_broad",
+                "The wildcard expansion limit was exceeded. Use longer prefixes or fewer wildcards.",
             ),
             Self::InvalidCursor => (
                 "invalid_cursor",
@@ -207,6 +212,9 @@ impl ToolError {
     }
 
     fn from_worker(error: &anyhow::Error) -> Self {
+        if Reader::is_wildcard_too_broad(error) {
+            return Self::WildcardTooBroad;
+        }
         if Reader::is_invalid_query(error) {
             return Self::InvalidQuery;
         }

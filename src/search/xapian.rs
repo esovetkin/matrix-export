@@ -10,6 +10,7 @@ use std::{
 use anyhow::{Result, bail};
 
 static XAPIAN: Mutex<()> = Mutex::new(());
+const MAX_WILDCARD_EXPANSION: usize = 256;
 
 fn serialized<T>(operation: impl FnOnce() -> T) -> T {
     // Keep native calls from overlapping even when workers open separate handles.
@@ -38,6 +39,20 @@ impl std::fmt::Display for InvalidQuery {
 }
 
 impl std::error::Error for InvalidQuery {}
+
+#[derive(Debug)]
+pub struct WildcardTooBroad;
+
+impl std::fmt::Display for WildcardTooBroad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "search wildcards expand to more than {MAX_WILDCARD_EXPANSION} terms; use longer prefixes or fewer wildcards"
+        )
+    }
+}
+
+impl std::error::Error for WildcardTooBroad {}
 
 #[repr(C)]
 struct Input<'a> {
@@ -103,9 +118,18 @@ unsafe extern "C" {
         error: Output,
         context: *mut c_void,
     ) -> i32;
-    fn mx_query(
+    fn mx_prepare_query(
         db: *mut c_void,
         text: Input<'_>,
+        max_expansion: usize,
+        out: *mut *mut c_void,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
+    fn mx_close_query(query: *mut c_void);
+    fn mx_query(
+        db: *mut c_void,
+        prepared: *const c_void,
         terms: *const Input<'_>,
         term_count: usize,
         lower: Input<'_>,
@@ -143,6 +167,7 @@ fn native(operation: impl FnOnce(Output, *mut c_void) -> i32) -> Result<()> {
         0 => Ok(()),
         2 => Err(Modified.into()),
         3 => Err(InvalidQuery.into()),
+        4 => Err(WildcardTooBroad.into()),
         _ => bail!(
             "Xapian operation failed ({})",
             String::from_utf8_lossy(&error)
@@ -220,13 +245,24 @@ pub enum Order {
 
 #[derive(Default)]
 pub struct Query<'a> {
-    pub text: &'a str,
+    pub prepared: Option<&'a PreparedQuery<'a>>,
     pub terms: &'a [&'a str],
     pub lower: &'a [u8],
     pub upper: &'a [u8],
     pub order: Order,
     pub offset: u32,
     pub limit: u32,
+}
+
+pub struct PreparedQuery<'a> {
+    ptr: NonNull<c_void>,
+    _reader: &'a Reader,
+}
+
+impl Drop for PreparedQuery<'_> {
+    fn drop(&mut self) {
+        serialized(|| unsafe { mx_close_query(self.ptr.as_ptr()) });
+    }
 }
 
 impl Reader {
@@ -253,11 +289,34 @@ impl Reader {
     }
 
     pub fn validate_query(&self, text: &str) -> Result<()> {
-        self.query(Query {
-            text,
-            ..Query::default()
+        native(|error, context| unsafe {
+            mx_prepare_query(
+                self.0.ptr.as_ptr(),
+                text.as_bytes().into(),
+                MAX_WILDCARD_EXPANSION,
+                std::ptr::null_mut(),
+                error,
+                context,
+            )
+        })
+    }
+
+    pub fn prepare_query(&self, text: &str) -> Result<PreparedQuery<'_>> {
+        let mut ptr = std::ptr::null_mut();
+        native(|error, context| unsafe {
+            mx_prepare_query(
+                self.0.ptr.as_ptr(),
+                text.as_bytes().into(),
+                MAX_WILDCARD_EXPANSION,
+                &mut ptr,
+                error,
+                context,
+            )
         })?;
-        Ok(())
+        Ok(PreparedQuery {
+            ptr: NonNull::new(ptr).ok_or_else(|| anyhow::anyhow!("missing Xapian query"))?,
+            _reader: self,
+        })
     }
 
     pub fn query(&self, query: Query<'_>) -> Result<Vec<Vec<u8>>> {
@@ -270,7 +329,9 @@ impl Reader {
         native(|error, context| unsafe {
             mx_query(
                 self.0.ptr.as_ptr(),
-                query.text.as_bytes().into(),
+                query.prepared.map_or(std::ptr::null(), |prepared| {
+                    prepared.ptr.as_ptr().cast_const()
+                }),
                 terms.as_ptr(),
                 terms.len(),
                 query.lower.into(),

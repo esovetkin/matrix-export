@@ -4,6 +4,9 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 extern "C" {
 struct mx_slice {
@@ -15,6 +18,8 @@ using mx_output = void (*)(void*, const char*, size_t);
 }
 
 namespace {
+struct WildcardTooBroad {};
+
 std::string get(mx_slice input) {
     if (input.length != 0 && input.data == nullptr) throw std::invalid_argument("null input");
     return input.length == 0 ? std::string() : std::string(input.data, input.length);
@@ -33,6 +38,8 @@ int guarded(mx_output error, void* context, Operation operation) noexcept {
         return 2;
     } catch (const Xapian::QueryParserError&) {
         return 3;
+    } catch (const WildcardTooBroad&) {
+        return 4;
     } catch (const Xapian::Error& failure) {
         error(context, failure.get_type(), std::char_traits<char>::length(failure.get_type()));
         return 1;
@@ -42,6 +49,49 @@ int guarded(mx_output error, void* context, Operation operation) noexcept {
     } catch (...) {
         emit(error, context, "unknown native error");
         return 1;
+    }
+}
+
+Xapian::Query expand_wildcards(const Xapian::Database& db,
+                              const Xapian::Query& query, size_t& remaining, bool& changed) {
+    if (query.get_type() == Xapian::Query::OP_WILDCARD) {
+        changed = true;
+        // Xapian exposes the parser's normalized prefix in the wildcard leaf
+        // description. Check its format before using it as a dictionary key.
+        constexpr std::string_view head = "Query(WILDCARD SYNONYM ";
+        const auto description = query.get_description();
+        if (description.compare(0, head.size(), head) != 0 ||
+            description.size() <= head.size() + 1 || description.back() != ')') {
+            throw std::runtime_error("unexpected Xapian wildcard leaf");
+        }
+        const auto prefix = description.substr(head.size(), description.size() - head.size() - 1);
+        std::vector<Xapian::Query> terms;
+        for (auto term = db.allterms_begin(prefix); term != db.allterms_end(prefix); ++term) {
+            if (remaining == 0) throw WildcardTooBroad{};
+            --remaining;
+            terms.emplace_back(*term);
+        }
+        return Xapian::Query(Xapian::Query::OP_SYNONYM, terms.begin(), terms.end());
+    }
+
+    const auto count = query.get_num_subqueries();
+    if (count == 0) return query;
+    std::vector<Xapian::Query> children;
+    children.reserve(count);
+    bool children_changed = false;
+    for (size_t i = 0; i < count; ++i) {
+        children.push_back(expand_wildcards(db, query.get_subquery(i), remaining, children_changed));
+    }
+    if (!children_changed) return query;
+    changed = true;
+    switch (query.get_type()) {
+        case Xapian::Query::OP_AND:
+        case Xapian::Query::OP_OR:
+        case Xapian::Query::OP_AND_NOT:
+        case Xapian::Query::OP_XOR:
+            return Xapian::Query(query.get_type(), children.begin(), children.end());
+        default:
+            throw Xapian::QueryParserError("wildcards require standalone body terms");
     }
 }
 }
@@ -121,22 +171,39 @@ int mx_mutate(void* db, const mx_slice* terms, size_t count, mx_slice sort,
     });
 }
 
-int mx_query(void* db, mx_slice text, const mx_slice* terms, size_t term_count,
+int mx_prepare_query(void* db, mx_slice text, size_t max_expansion, void** out,
+                     mx_output error, void* context) noexcept {
+    return guarded(error, context, [&] {
+        const auto& reader = *static_cast<Xapian::Database*>(db);
+        Xapian::QueryParser parser;
+        parser.set_database(reader);
+        parser.set_default_op(Xapian::Query::OP_AND);
+        const auto body = get(text);
+        auto query = parser.parse_query(body,
+            Xapian::QueryParser::FLAG_PHRASE | Xapian::QueryParser::FLAG_BOOLEAN |
+            Xapian::QueryParser::FLAG_BOOLEAN_ANY_CASE | Xapian::QueryParser::FLAG_CJK_NGRAM |
+            Xapian::QueryParser::FLAG_WILDCARD);
+        if (out != nullptr) {
+            if (body.find('*') != std::string::npos) {
+                bool changed = false;
+                query = expand_wildcards(reader, query, max_expansion, changed);
+            }
+            *out = new Xapian::Query(std::move(query));
+        }
+    });
+}
+
+void mx_close_query(void* query) noexcept {
+    delete static_cast<Xapian::Query*>(query);
+}
+
+int mx_query(void* db, const void* prepared, const mx_slice* terms, size_t term_count,
              mx_slice lower, mx_slice upper, int order, uint32_t offset, uint32_t limit,
              mx_output output, void* result, mx_output error, void* context) noexcept {
     return guarded(error, context, [&] {
         const auto& reader = *static_cast<Xapian::Database*>(db);
-        Xapian::Query query = Xapian::Query::MatchAll;
-        if (text.length != 0) {
-            Xapian::QueryParser parser;
-            parser.set_database(reader);
-            parser.set_default_op(Xapian::Query::OP_AND);
-            query = parser.parse_query(get(text),
-                Xapian::QueryParser::FLAG_PHRASE | Xapian::QueryParser::FLAG_BOOLEAN |
-                Xapian::QueryParser::FLAG_BOOLEAN_ANY_CASE | Xapian::QueryParser::FLAG_CJK_NGRAM |
-                Xapian::QueryParser::FLAG_WILDCARD);
-        }
-        if (limit == 0) return;
+        Xapian::Query query = prepared == nullptr
+            ? Xapian::Query::MatchAll : *static_cast<const Xapian::Query*>(prepared);
         for (size_t i = 0; i < term_count; ++i) {
             query = Xapian::Query(Xapian::Query::OP_FILTER, query, Xapian::Query(get(terms[i])));
         }

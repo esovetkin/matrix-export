@@ -510,6 +510,10 @@ impl Reader {
         error.downcast_ref::<xapian::InvalidQuery>().is_some()
     }
 
+    pub fn is_wildcard_too_broad(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<xapian::WildcardTooBroad>().is_some()
+    }
+
     fn query<T: DeserializeOwned>(&self, query: Query<'_>) -> Result<Vec<T>> {
         self.db
             .query(query)?
@@ -601,13 +605,15 @@ impl Reader {
             checkpoint()?;
             self.db.validate_query(text)?;
         }
+        let prepared = if query.text.is_empty() {
+            None
+        } else {
+            checkpoint()?;
+            Some(self.db.prepare_query(&query.text)?)
+        };
         let rooms = self.query_rooms(query, &mut checkpoint)?;
         let room_filter = query.has_room_filter();
         if room_filter && rooms.is_empty() {
-            if !query.text.is_empty() {
-                checkpoint()?;
-                self.db.validate_query(&query.text)?;
-            }
             return Ok(());
         }
         let room_term = if room_filter && rooms.len() == 1 {
@@ -630,7 +636,7 @@ impl Reader {
         loop {
             checkpoint()?;
             let batch = self.query::<Message>(Query {
-                text: &query.text,
+                prepared: prepared.as_ref(),
                 terms: &terms,
                 lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
                 upper: &upper,

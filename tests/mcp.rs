@@ -344,6 +344,73 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let events: Vec<_> = (0..700)
+        .map(|n| {
+            let suffix = n % 129;
+            event(
+                MAIN,
+                &format!("${n}"),
+                ACCOUNT,
+                n,
+                &format!("project{n:06} projectcommon ticket{suffix:03} link{suffix:03}"),
+            )
+        })
+        .collect();
+    let file = room_object(&root, &events);
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "Project", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let mut client = Client::start(matrix_export(&config));
+    for query in ["project*", "ticket* AND link*"] {
+        let output = matrix_export(&config)
+            .args(["search", "--threads", "--stream", "--query", query])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("use longer prefixes"));
+        failure(
+            client.call("search_messages", json!({"query": query, "limit": 1})),
+            "wildcard_too_broad",
+        );
+    }
+    let streamed = |query| {
+        cli(
+            &config,
+            &["search", "--threads", "--stream", "--query", query],
+        )
+    };
+    assert_eq!(streamed("projectcomm*"), streamed("projectcommon"));
+    assert_eq!(
+        streamed("(projectcomm* OR unmatched*) NOT project00069*"),
+        streamed("projectcommon NOT project00069*")
+    );
+    let first = client.search("project00069*", 1, None);
+    assert_eq!(ids(&first), [(MAIN, "$699")]);
+    let second = client.search("project00069*", 1, Some(&first["next_cursor"]));
+    assert_eq!(ids(&second), [(MAIN, "$698")]);
+    client.finish();
+}
+
+#[test]
 fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
     assert_local_date_searches(
         "America/Santiago",
