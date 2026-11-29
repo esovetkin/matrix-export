@@ -113,6 +113,8 @@ Threaded view orders groups by their latest message, displays each root above it
 
 Press **n** in the results list to show the neighboring messages from the selected message’s room, including messages outside the thread or search. Newer context appears above the result group and older context below it. Each press expands the context one message farther in both directions.
 
+Press **f** to replace the current search with all archived messages from the selected message’s room. The results use threaded view and keep saved folds.
+
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 
 Press **v** on a message in the results or preview to choose a viewer, download its attachment in the background, and open the file. Press Enter at the viewer prompt to use the suggested system opener. Set `matrix-export-download-directory` to change where the files are saved. If you signed in using `--homeserver`, set `matrix-export-homeserver` to the same URL.

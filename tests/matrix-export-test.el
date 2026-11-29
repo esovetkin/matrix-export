@@ -166,6 +166,32 @@
       (accept-process-output nil 0.1)))
   (should-not matrix-export--process))
 
+(ert-deftest matrix-export-f-shows-the-selected-room ()
+  (let* ((directory (make-temp-file "matrix-room-search-" t))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (row '((room_id . "!room:example.test") (event_id . "$selected")
+                (from . "Alice") (room . "Shared room name") (thread . "Selected"))))
+    (unwind-protect
+        (with-temp-buffer
+          (matrix-export-search-mode)
+          (should-error (call-interactively (key-binding (kbd "f"))) :type 'user-error)
+          (setq matrix-export--query "previous search"
+                matrix-export--threaded nil
+                tabulated-list-entries (list (matrix-export--tabulated-row row)))
+          (tabulated-list-print)
+          (goto-char (point-min))
+          (cl-letf (((symbol-function 'matrix-export-refresh) #'ignore))
+            (call-interactively (key-binding (kbd "f")))
+            (should (equal matrix-export--query "room:\"!room:example.test\""))
+            (should matrix-export--threaded)
+            (should-not tabulated-list-entries)
+            (call-interactively (key-binding (kbd "q")))
+            (should (string-empty-p matrix-export--query))))
+      (delete-directory directory t))))
+
 (ert-deftest matrix-export-r-marks-folded-thread-replies-read ()
   (let* ((directory (make-temp-file "matrix-read-state-" t))
          (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))

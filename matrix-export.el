@@ -661,6 +661,14 @@ An empty query shows all messages."
   (matrix-export--search-query
    (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history))))
 
+(defun matrix-export-show-room ()
+  "Show all archived messages from the selected message's room."
+  (interactive)
+  (let ((id (matrix-export--message-row-id)))
+    (unless id (user-error "Select an archived message to show its room"))
+    (setq matrix-export--threaded t)
+    (matrix-export--search-query (concat "room:" (json-serialize (car id))))))
+
 (defun matrix-export--quit-search ()
   "Close the preview or return to all messages from a filtered search."
   (interactive)
@@ -963,6 +971,7 @@ An empty query shows all messages."
 (define-key matrix-export-search-mode-map (kbd "g") #'matrix-export-sync)
 (define-key matrix-export-search-mode-map (kbd "r") #'matrix-export-mark-read)
 (define-key matrix-export-search-mode-map (kbd "n") #'matrix-export-expand-room-context)
+(define-key matrix-export-search-mode-map (kbd "f") #'matrix-export-show-room)
 (define-key matrix-export-search-mode-map (kbd "v") #'matrix-export-view-attachment)
 (define-key matrix-export-search-mode-map (kbd "o") #'matrix-export-open-in-element)
 (define-key matrix-export-search-mode-map (kbd "C-c l") #'matrix-export-view-sync-log)
