@@ -357,12 +357,33 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
         .iter()
         .find(|room| room.room.id == *ROOM_ID)
         .unwrap();
-    let relative = room.path.as_deref().unwrap();
-    fs::write(copy.join(relative), "{invalid json}\n").unwrap();
-    let error = rebuild_local(&copy, None).unwrap_err().to_string();
-    assert!(error.contains("invalid event"));
-    assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
-    assert_eq!(search_count(&Reader::open(&copy, None).unwrap(), "café"), 1);
+    let path = copy.join(room.path.as_deref().unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    let altered = original.replacen("Café", "Decoy", 1);
+    assert_ne!(altered, original);
+    for (bytes, expected_error) in [
+        (altered.as_str(), "archive object digest mismatch"),
+        (
+            original.trim_end_matches('\n'),
+            "archive object digest mismatch",
+        ),
+        (
+            original.split_once('\n').unwrap().1,
+            "event count does not match",
+        ),
+        ("{invalid json}\n", "invalid event"),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let error = rebuild_local(&copy, None).unwrap_err().to_string();
+        assert!(error.contains(expected_error), "{error}");
+        assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
+        let reader = Reader::open(&copy, None).unwrap();
+        assert_eq!(search_count(&reader, "café"), 1);
+        assert_eq!(search_count(&reader, "decoy"), 0);
+    }
+    fs::write(&path, original).unwrap();
+    rebuild_local(&copy, None).unwrap();
+    assert_ne!(pointer(&index_root(&copy)).unwrap(), Some(current));
 }
 
 #[test]

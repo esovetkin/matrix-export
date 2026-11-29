@@ -301,17 +301,27 @@ impl PublishedRoom {
             "invalid published room file {}",
             path.display()
         );
+        let mut reader = BufReader::new(File::open(resolved)?);
+        let mut digest = Sha256::new();
         let mut count = 0;
-        for (index, line) in BufReader::new(File::open(resolved)?).lines().enumerate() {
-            let line = line.with_context(|| format!("reading {}:{}", path.display(), index + 1))?;
-            let event: Event = serde_json::from_str(&line).map_err(|_| {
-                anyhow::anyhow!("invalid event in {}:{}", path.display(), index + 1)
-            })?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let number = count + 1;
+            if reader
+                .read_line(&mut line)
+                .with_context(|| format!("reading {}:{number}", path.display()))?
+                == 0
+            {
+                break;
+            }
+            digest.update(line.as_bytes());
+            let event: Event = serde_json::from_str(&line)
+                .map_err(|_| anyhow::anyhow!("invalid event in {}:{number}", path.display()))?;
             ensure!(
                 event.room_id == self.room.id,
-                "event has the wrong room in {}:{}",
-                path.display(),
-                index + 1
+                "event has the wrong room in {}:{number}",
+                path.display()
             );
             visit(event)?;
             count += 1;
@@ -319,6 +329,12 @@ impl PublishedRoom {
         ensure!(
             count == self.events,
             "event count does not match the manifest for {}",
+            path.display()
+        );
+        let digest = format!("{:x}", digest.finalize());
+        ensure!(
+            path.file_name().is_some_and(|name| name == digest.as_str()),
+            "archive object digest mismatch at {}",
             path.display()
         );
         Ok(())
