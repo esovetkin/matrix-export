@@ -6,8 +6,7 @@ const SCHEMA: &str = "
 CREATE TABLE checkpoint (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision TEXT,
-    previous TEXT,
-    legacy_previous INTEGER NOT NULL DEFAULT 0
+    previous TEXT
 );
 INSERT INTO checkpoint (singleton) VALUES (1);
 CREATE TABLE prepared (
@@ -84,18 +83,16 @@ pub(super) fn open_views(db: &Connection) -> Result<()> {
 pub(super) struct Checkpoint {
     pub revision: Option<String>,
     pub previous: Option<String>,
-    pub legacy_previous: bool,
 }
 
 pub(super) fn checkpoint(db: &Connection) -> Result<Checkpoint> {
     Ok(db.query_row(
-        "SELECT revision, previous, legacy_previous FROM checkpoint WHERE singleton = 1",
+        "SELECT revision, previous FROM checkpoint WHERE singleton = 1",
         [],
         |row| {
             Ok(Checkpoint {
                 revision: row.get(0)?,
                 previous: row.get(1)?,
-                legacy_previous: row.get(2)?,
             })
         },
     )?)
@@ -154,7 +151,7 @@ fn retained_snapshot(
         manifest.run_id.to_string() == revision && manifest.homeserver == homeserver,
         "retained snapshot belongs to a different archive or revision"
     );
-    live.manifest(root, &manifest, false)
+    live.manifest(root, &manifest)
 }
 
 pub(super) fn live_files(
@@ -164,19 +161,15 @@ pub(super) fn live_files(
 ) -> Result<maintenance::LiveFiles> {
     let state = checkpoint(db)?;
     let mut live = maintenance::LiveFiles::default();
-    live.manifest(root, active, false)?;
+    live.manifest(root, active)?;
     if let Some(previous) = state.previous {
-        if state.legacy_previous {
-            live.legacy_directory(root, &previous)?;
-        } else {
-            retained_snapshot(
-                &mut live,
-                root,
-                &previous,
-                &active.account,
-                &active.homeserver,
-            )?;
-        }
+        retained_snapshot(
+            &mut live,
+            root,
+            &previous,
+            &active.account,
+            &active.homeserver,
+        )?;
     }
     if let Some(prepared) = Prepared::load(db)? {
         let target = prepared.manifest()?;
@@ -184,7 +177,7 @@ pub(super) fn live_files(
             target.account == active.account && target.homeserver == active.homeserver,
             "prepared snapshot belongs to a different archive"
         );
-        live.manifest(root, &target, false)?;
+        live.manifest(root, &target)?;
         if let Some(base) = prepared.base {
             retained_snapshot(&mut live, root, &base, &active.account, &active.homeserver)?;
         }
@@ -193,7 +186,7 @@ pub(super) fn live_files(
         db.prepare("SELECT record FROM media WHERE json_extract(record, '$.path') IS NOT NULL")?;
     for record in media.query_map([], |row| row.get::<_, String>(0))? {
         if let Some(path) = serde_json::from_str::<Attachment>(&record?)?.path {
-            live.add_attachment(root, Path::new(&path), false)?;
+            live.add_attachment(root, Path::new(&path))?;
         }
     }
     Ok(live)
@@ -385,6 +378,10 @@ impl Archive {
 
     pub(super) fn finish_prepared(&mut self, active: Option<&str>) -> Result<()> {
         let state = checkpoint(&self.db)?;
+        if let Some(previous) = &state.previous {
+            maintenance::regular_path(&self.root, &historical_path(previous)?)
+                .context("missing or invalid retained snapshot manifest")?;
+        }
         if let Some(prepared) = Prepared::load(&self.db)? {
             ensure!(
                 prepared.base == state.revision,
@@ -396,7 +393,7 @@ impl Archive {
                 "prepared publication belongs to a different archive"
             );
             let mut live = maintenance::LiveFiles::default();
-            live.manifest(&self.root, &manifest, false)?;
+            live.manifest(&self.root, &manifest)?;
             if let Some(base) = &prepared.base {
                 retained_snapshot(&mut live, &self.root, base, &self.account, &self.homeserver)?;
             }
@@ -549,7 +546,7 @@ impl Archive {
         tx.execute("DELETE FROM runs WHERE id = ?1", [run])?;
         if let Some(revision) = revision {
             tx.execute(
-                "UPDATE checkpoint SET revision = ?1, previous = ?2, legacy_previous = 0",
+                "UPDATE checkpoint SET revision = ?1, previous = ?2",
                 params![revision, previous],
             )?;
             tx.execute("DELETE FROM prepared", [])?;

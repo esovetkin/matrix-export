@@ -444,6 +444,18 @@ fn compaction_pruning_can_be_retried_after_interruption() {
     let staging = root.join(STAGING_DB);
     let interrupted = root.join(".export/.matrix-export-tmp-000000000001");
     fs::write(&interrupted, b"partial replacement staging").unwrap();
+    let previous = delta::checkpoint(&Connection::open(&staging).unwrap())
+        .unwrap()
+        .previous
+        .unwrap();
+    let retained_manifest = root.join(delta::historical_path(&previous).unwrap());
+    let saved_manifest = fs::read(&retained_manifest).unwrap();
+    fs::remove_file(&retained_manifest).unwrap();
+    assert!(Archive::open(&root, ACCOUNT, SERVER).is_err());
+    assert!(maintenance::compact(&root, None, true).is_err());
+    assert!(interrupted.exists() && old[1..].iter().all(|path| path.exists()));
+    fs::write(&retained_manifest, saved_manifest).unwrap();
+
     maintenance::compact(&root, None, false).unwrap();
     assert!(interrupted.exists() && !old[0].exists() && old[1..].iter().all(|path| path.exists()));
     maintenance::compact(&root, None, true).unwrap();

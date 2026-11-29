@@ -207,10 +207,6 @@ fn cached_from_staging(
     if state.revision.as_deref() != Some(&revision) {
         return Ok(None);
     }
-    if state.legacy_previous {
-        let path = Path::new("runs").join(previous).join("media.jsonl");
-        return Ok(cached_from_index(root, &path, wanted));
-    }
     let path = super::delta::historical_path(&previous)?;
     regular_path(root, &path)?;
     let manifest = PublishedArchive::load_path(root, &path, Some(&snapshot.account))?;
@@ -233,17 +229,10 @@ impl LiveFiles {
         Ok(())
     }
 
-    pub(super) fn add_attachment(
-        &mut self,
-        root: &Path,
-        relative: &Path,
-        required: bool,
-    ) -> Result<()> {
+    pub(super) fn add_attachment(&mut self, root: &Path, relative: &Path) -> Result<()> {
         if attachment_present(root, relative)? {
             self.paths.insert(relative.to_owned());
             self.attachments.insert(relative.to_owned());
-        } else {
-            ensure!(!required, "missing attachment {}", relative.display());
         }
         Ok(())
     }
@@ -259,50 +248,24 @@ impl LiveFiles {
         Ok(())
     }
 
-    fn media_index(
-        &mut self,
-        root: &Path,
-        relative: &Path,
-        require_attachments: bool,
-    ) -> Result<()> {
+    fn media_index(&mut self, root: &Path, relative: &Path) -> Result<()> {
         self.add(root, relative)?;
         for record in media_records(File::open(root.join(relative))?) {
             if let Some(path) = record?.path {
-                self.add_attachment(root, Path::new(&path), require_attachments)?;
+                self.add_attachment(root, Path::new(&path))?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn manifest(
-        &mut self,
-        root: &Path,
-        manifest: &PublishedArchive,
-        require_attachments: bool,
-    ) -> Result<()> {
+    pub(super) fn manifest(&mut self, root: &Path, manifest: &PublishedArchive) -> Result<()> {
         for room in &manifest.rooms {
             if let Some(path) = &room.path {
                 self.add(root, path)?;
             }
         }
         if let Some(path) = &manifest.media_index {
-            self.media_index(root, path, require_attachments)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn legacy_directory(&mut self, root: &Path, run: &str) -> Result<()> {
-        ensure!(uuid_name(run), "invalid staging run ID");
-        let dir = Path::new("runs").join(run);
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        discover(root, &dir, &mut files, &mut dirs)?;
-        for (path, _) in files {
-            if path.ends_with("media.jsonl") {
-                self.media_index(root, &path, true)?;
-            } else {
-                self.add(root, &path)?;
-            }
+            self.media_index(root, path)?;
         }
         Ok(())
     }
