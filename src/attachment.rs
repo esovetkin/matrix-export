@@ -90,7 +90,7 @@ async fn run_with_auth(
         resolved = resolve_attachment(&root, &current, room, event)?;
     }
     let client = auth
-        .connect(false)
+        .connect()
         .await
         .context("opening the Matrix session saved by sync")?;
     ensure!(

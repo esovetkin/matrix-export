@@ -23,6 +23,7 @@ use matrix_sdk::{
         OwnedDeviceId, OwnedUserId, api::client::session::get_login_types::v3::LoginType,
         serde::Raw,
     },
+    store::StateStoreDataKey,
 };
 use rustix::{
     fs::OFlags,
@@ -272,6 +273,7 @@ impl Auth {
         store_id: uuid::Uuid,
         store_key: &str,
         pinned: Option<&Url>,
+        for_sync: bool,
     ) -> Result<Client> {
         if let Some(url) = pinned {
             validate_homeserver(url)?;
@@ -299,10 +301,27 @@ impl Auth {
             "could not resolve the Matrix homeserver or open the SDK store; check the server, local permissions, and --homeserver override"
         ))?;
         validate_homeserver(&client.homeserver())?;
+        if for_sync {
+            // The archive owns the checkpoint. Clear the SDK's duplicate marker before
+            // session activation loads it, so an unstaged response can be replayed.
+            client
+                .state_store()
+                .remove_kv_data(StateStoreDataKey::SyncToken)
+                .await
+                .context("clearing the Matrix SDK sync token")?;
+        }
         Ok(client)
     }
 
-    pub async fn connect(&self, force_login: bool) -> Result<Client> {
+    pub async fn connect(&self) -> Result<Client> {
+        self.connect_session(false, false).await
+    }
+
+    pub async fn connect_for_sync(&self, force_login: bool) -> Result<Client> {
+        self.connect_session(force_login, true).await
+    }
+
+    async fn connect_session(&self, force_login: bool, for_sync: bool) -> Result<Client> {
         let credentials = self.credentials.clone();
         let saved = tokio::task::spawn_blocking(move || credentials.load())
             .await?
@@ -317,7 +336,12 @@ impl Auth {
             let device = session.meta().device_id.clone();
             if !force_login {
                 let client = self
-                    .build(saved.store_id, &saved.store_key, Some(&saved.homeserver))
+                    .build(
+                        saved.store_id,
+                        &saved.store_key,
+                        Some(&saved.homeserver),
+                        for_sync,
+                    )
                     .await?;
                 client
                     .restore_session(session)
@@ -365,7 +389,7 @@ impl Auth {
             ),
         };
         let client = self
-            .build(store_id, &store_key, login_server.as_ref())
+            .build(store_id, &store_key, login_server.as_ref(), for_sync)
             .await?;
         self.login(&client, device.clone()).await?;
         if let Some(device) = device {
@@ -716,6 +740,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use matrix_sdk::authentication::matrix::MatrixSession;
+    use matrix_sdk::store::StateStoreDataValue;
     use serde_json::json;
 
     use super::*;
@@ -772,11 +797,53 @@ mod tests {
             full: false,
         };
         let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();
-        let error = auth.connect(false).await.unwrap_err();
+        let error = auth.connect().await.unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("interactive Matrix login required")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_session_discards_the_saved_sdk_sync_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let args = Args {
+            user: "@alice:example.test".try_into().unwrap(),
+            output: directory.path().join("archive"),
+            homeserver: Some("https://example.test/".parse().unwrap()),
+            non_interactive: true,
+            recover_keys: false,
+            full: false,
+        };
+        private_dir(&args.output).unwrap();
+        let auth = Auth::open_at(&args, directory.path().join("state"), false).unwrap();
+        let store_id = uuid::Uuid::new_v4();
+        let build = |for_sync| auth.build(store_id, "fixture-key", None, for_sync);
+        let marker = StateStoreDataKey::SyncToken;
+        let client = build(false).await.unwrap();
+        client
+            .state_store()
+            .set_kv_data(marker, StateStoreDataValue::SyncToken("redaction".into()))
+            .await
+            .unwrap();
+        drop(client);
+
+        let client = build(false).await.unwrap();
+        let saved = client.state_store().get_kv_data(marker).await.unwrap();
+        assert!(
+            matches!(saved, Some(StateStoreDataValue::SyncToken(token)) if token == "redaction")
+        );
+        drop(client);
+
+        let client = build(true).await.unwrap();
+        assert!(
+            client
+                .state_store()
+                .get_kv_data(marker)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

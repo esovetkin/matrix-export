@@ -313,7 +313,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     let state_dir = dir.path().join("state");
     let auth = Auth::open_at(&args, state_dir.clone(), false).unwrap();
     assert!(
-        auth.connect(false)
+        auth.connect()
             .await
             .unwrap_err()
             .to_string()
@@ -364,7 +364,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     args.non_interactive = true;
     let mut auth = Auth::open_at(&args, state_dir, false).unwrap();
     auth.mock_transport(&socket).unwrap();
-    let restore = auth.connect(false).await.unwrap();
+    let restore = auth.connect().await.unwrap();
     import_keys(&restore, key_path, "fixture-passphrase")
         .await
         .unwrap();
@@ -398,6 +398,43 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         json_lines(&root.join(recovered["path"].as_str().unwrap()))[0]["raw"]["content"]["body"],
         "old plaintext"
     );
+
+    let client = auth.connect().await.unwrap();
+    let replay = crate::matrix::inventory(&client, Some("inventory"))
+        .await
+        .unwrap();
+    let id = room_id!("!plain:example.test");
+    assert_eq!(replay.next_batch, "redaction");
+    assert_eq!(
+        Event::from_timeline(&id.to_owned(), &replay.timeline[id][0])
+            .unwrap()
+            .unwrap()
+            .redaction_target(),
+        Some("$first")
+    );
+    drop(client);
+    args.full = false;
+    assert!(
+        run_with_auth(&args, &auth, &AtomicBool::new(false))
+            .await
+            .unwrap()
+    );
+    let archive = Archive::open(&root, args.user.as_str(), "http://localhost/").unwrap();
+    assert_eq!(
+        archive.published_token().unwrap().as_deref(),
+        Some("redaction")
+    );
+    let current = read_json(&root.join("manifest.json"));
+    let plain = summary(&current, id.as_str());
+    assert_eq!(plain["status"], "partial");
+    assert_eq!(plain["error"], "Matrix HTTP 403 (M_FORBIDDEN)");
+    let index = crate::search::Reader::open(&root, None).unwrap();
+    let message = index
+        .message(id, matrix_sdk::ruma::event_id!("$first"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.status, EventStatus::Redacted);
+    assert!(message.body.is_empty());
     server.abort();
 }
 
@@ -468,6 +505,24 @@ fn fixture_response(
     } else if endpoint.ends_with("/sync") {
         assert!(path.contains("include_leave"));
         assert!(path.contains("set_presence=offline"));
+        if path.contains("since=inventory") {
+            let redaction = json!({
+                "event_id": "$redaction",
+                "origin_server_ts": 30,
+                "sender": "@alice:example.test",
+                "type": "m.room.redaction",
+                "redacts": "$first",
+                "content": {},
+            });
+            return (
+                200,
+                json!({"next_batch": "redaction", "rooms": {
+                    "join": {"!plain:example.test": {"timeline": {
+                        "events": [redaction], "limited": false, "prev_batch": "earlier"
+                    }}}
+                }}),
+            );
+        }
         assert!(!path.contains("since="));
         json!({"next_batch": "inventory",
             "rooms": {

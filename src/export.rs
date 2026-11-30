@@ -32,7 +32,7 @@ pub(crate) async fn run_with_auth(
     auth: &Auth,
     interrupted: &AtomicBool,
 ) -> Result<bool> {
-    let client = auth.connect(false).await?;
+    let client = auth.connect_for_sync(false).await?;
     match export(args, auth, &client, interrupted).await {
         Err(error)
             if error
@@ -40,7 +40,7 @@ pub(crate) async fn run_with_auth(
                 .is_some_and(matrix::unknown_token) =>
         {
             drop(client);
-            let client = auth.connect(true).await?;
+            let client = auth.connect_for_sync(true).await?;
             export(args, auth, &client, interrupted)
                 .await
                 .map_err(|error| {
