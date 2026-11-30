@@ -663,12 +663,59 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
     (deactivate-mark))
   (matrix-export-refresh))
 
+(defconst matrix-export--search-filters '("from:" "room:" "attachment:" "date:"))
+(defconst matrix-export--search-operators '("AND" "OR" "NOT" "XOR" "NEAR" "ADJ"))
+
+(defun matrix-export--complete-search-keyword ()
+  (let* ((prompt-end (minibuffer-prompt-end))
+         (end (point))
+         (start (save-excursion (skip-chars-backward "A-Za-z" prompt-end) (point))))
+    (when (and (or (= start prompt-end)
+                   (save-excursion
+                     (goto-char (1- start))
+                     (looking-at-p "[[:space:]()]")))
+               (not (looking-at-p "[^[:space:]()]")))
+      (let ((depth 0)
+            (case-fold-search t)
+            in-quote)
+        (save-excursion
+          (goto-char prompt-end)
+          (while (and (not in-quote)
+                      (re-search-forward
+                       (concat "\\_<" (regexp-opt matrix-export--search-filters t)
+                               "\"\\|[\"“”()]")
+                       start t))
+            (pcase (char-before)
+              (?\( (cl-incf depth))
+              (?\) (cl-decf depth))
+              (_ (setq in-quote
+                       (not (re-search-forward
+                             (if (match-beginning 1) "\\=\\(?:[^\"\\\\]\\|\\\\.\\)*\"" "[\"“”]")
+                             start t)))))))
+        (unless in-quote
+          (list start end
+                (if (zerop depth)
+                    (append matrix-export--search-filters matrix-export--search-operators)
+                  matrix-export--search-operators)
+                :exclusive 'no))))))
+
+(defun matrix-export--setup-search-minibuffer ()
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "TAB") #'completion-at-point)
+    (define-key map (kbd "<tab>") #'completion-at-point)
+    (use-local-map (make-composed-keymap map (current-local-map))))
+  (setq-local completion-ignore-case t)
+  (add-hook 'completion-at-point-functions #'matrix-export--complete-search-keyword nil t))
+
 (defun matrix-export-search ()
   "Search text with optional from:, date:, room:, and attachment: filters.
+Press TAB in the prompt to complete a query keyword.
 An empty query shows all messages."
   (interactive)
   (matrix-export--search-query
-   (string-trim (read-string "Matrix search: " nil 'matrix-export-search-history))))
+   (string-trim
+    (minibuffer-with-setup-hook #'matrix-export--setup-search-minibuffer
+      (read-string "Matrix search: " nil 'matrix-export-search-history)))))
 
 (defun matrix-export-show-room ()
   "Show all archived messages from the selected message's room."

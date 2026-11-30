@@ -128,6 +128,7 @@ Press **s** to search, **Enter** to open the preview, and **g** to sync in the b
 ## Search queries
 
 Use these queries in Emacs with **s** or with `./matrix-export search --query '…'`.
+Press **Tab** in the Emacs search prompt to complete filter names and query operators.
 
 | Query | Matches |
 |---|---|
