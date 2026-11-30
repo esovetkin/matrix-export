@@ -294,6 +294,58 @@
             (should (gethash next state))))
       (delete-directory directory t))))
 
+(ert-deftest matrix-export-refresh-reloads-shared-local-state ()
+  (let* ((directory (make-temp-file "matrix-local-state-" t))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (room "!room:example.test")
+         (root (cons room "$root"))
+         (reply (cons room "$reply"))
+         (rows `(((room_id . ,room) (event_id . "$root")
+                  (from . "Alice") (room . "Room") (thread . "Root")
+                  (thread_info . ((root . "$root") (position . 1) (total . 2))))
+                 ((room_id . ,room) (event_id . "$reply")
+                  (from . "Bob") (room . "Room") (thread . "Reply") (reply . t)
+                  (thread_info . ((root . "$root") (position . 2) (total . 2)))))))
+    (unwind-protect
+        (with-temp-buffer
+          (matrix-export-search-mode)
+          (cl-letf (((symbol-function 'matrix-export--request)
+                     (lambda (_args done batch _on-error)
+                       (funcall batch rows)
+                       (funcall done nil))))
+            (matrix-export-refresh)
+            (goto-char (point-min))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (should-not (gethash root matrix-export--folded-threads))
+
+            (should (matrix-export--append-local-state
+                     matrix-export-read-state-file (list (vector room "$root")) "read"))
+            (should (matrix-export--append-local-state
+                     matrix-export-fold-state-file (list (vector room "$root" t)) "fold"))
+            (matrix-export-refresh)
+            (goto-char (point-min))
+            (should (gethash root (cdr matrix-export--read-state)))
+            (should (gethash root matrix-export--folded-threads))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (forward-line 1)
+            (should (eobp))
+
+            (should (matrix-export--append-local-state
+                     matrix-export-read-state-file (list (vector room "$reply")) "read"))
+            (should (matrix-export--append-local-state
+                     matrix-export-fold-state-file (list (vector room "$root" :false)) "fold"))
+            (matrix-export-refresh)
+            (goto-char (point-min))
+            (should-not (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (should-not (gethash root matrix-export--folded-threads))
+            (forward-line 1)
+            (should (equal reply (tabulated-list-get-id)))
+            (should-not (eq (get-text-property (point) 'face) 'matrix-export-unread))))
+      (delete-directory directory t))))
+
 (ert-deftest matrix-export-failed-search-clears-actionable-results ()
   (let* ((directory (make-temp-file "matrix-search-state-" t))
          (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))

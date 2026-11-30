@@ -604,8 +604,10 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (matrix-export--refresh-selection))
 
 (defun matrix-export-refresh ()
-  "Reload the current Matrix search."
+  "Reload the current Matrix search and saved read and fold state."
   (interactive)
+  (setq matrix-export--read-state nil
+        matrix-export--fold-state nil)
   (matrix-export--load-read-state)
   (setq matrix-export--status " Searching…")
   (force-mode-line-update)
