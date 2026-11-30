@@ -42,11 +42,19 @@ struct ThreadPosition {
 
 #[derive(Serialize)]
 struct Detail {
+    #[serde(flatten)]
+    message: MessageDetail,
+    room: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_reply_to: Option<MessageDetail>,
+}
+
+#[derive(Serialize)]
+struct MessageDetail {
     when: Option<i64>,
     from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
-    room: String,
     url: String,
     body: String,
 }
@@ -140,23 +148,37 @@ fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Det
         .context("room is unavailable in the local index")?;
     let labels = room_labels(&rooms);
     let message = reader.message(room, event)?;
-    let display_name = message
+    let in_reply_to = message
         .as_ref()
-        .and_then(|message| sender_display_name(info, &message.sender));
+        .and_then(|message| message.reply_to.as_deref())
+        .filter(|target| *target != event)
+        .map(|target| {
+            reader
+                .message(room, target)
+                .map(|original| describe_message(info, target, original.as_ref()))
+        })
+        .transpose()?;
     Ok(Detail {
-        when: message.as_ref().map(|message| message.timestamp),
-        from: message.as_ref().map(|message| single_line(&message.sender)),
-        display_name,
+        message: describe_message(info, event, message.as_ref()),
         room: labels
             .get(room)
             .cloned()
             .unwrap_or_else(|| room.to_string()),
-        url: info.permalink(event),
-        body: message.as_ref().map_or_else(
+        in_reply_to,
+    })
+}
+
+fn describe_message(room: &Room, event: &EventId, message: Option<&Message>) -> MessageDetail {
+    MessageDetail {
+        when: message.map(|message| message.timestamp),
+        from: message.map(|message| single_line(&message.sender)),
+        display_name: message.and_then(|message| sender_display_name(room, &message.sender)),
+        url: room.permalink(event),
+        body: message.map_or_else(
             || "The message is unavailable in the local archive.".into(),
             |message| message.description().to_owned(),
         ),
-    })
+    }
 }
 
 fn write_json(data: &impl Serialize) -> Result<()> {
@@ -670,8 +692,8 @@ mod tests {
 
         let event = event_id!("$root");
         let detail = message_detail(&reader, &room, event).unwrap();
-        assert_eq!(detail.from.as_deref(), Some(account));
-        assert_eq!(detail.display_name, None);
+        assert_eq!(detail.message.from.as_deref(), Some(account));
+        assert_eq!(detail.message.display_name, None);
         drop(reader);
 
         let store = MemoryStore::new();
@@ -714,8 +736,8 @@ mod tests {
 
             let reader = Reader::open(&root, None).unwrap();
             let detail = message_detail(&reader, &room, event).unwrap();
-            assert_eq!(detail.from.as_deref(), Some(account));
-            assert_eq!(detail.display_name.as_deref(), expected);
+            assert_eq!(detail.message.from.as_deref(), Some(account));
+            assert_eq!(detail.message.display_name.as_deref(), expected);
             for (query, threaded) in [("", false), ("needle", false), ("needle", true)] {
                 let rows = collect_rows(&reader, query, threaded).unwrap();
                 assert!(!rows.is_empty());

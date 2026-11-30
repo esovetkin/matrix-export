@@ -463,6 +463,27 @@
             (should (equal (buffer-string) "[\"!room:example.test\",\"$new\"]\n"))))
       (delete-directory directory t))))
 
+(ert-deftest matrix-export-preview-renders-the-referenced-message ()
+  (with-temp-buffer
+    (matrix-export-message-mode)
+    (let ((detail '((room . "Room") (from . "@bob:example.test")
+                    (url . "https://matrix.to/#/!room:example.test/$reply") (body . "☝️")))
+          (original '((from . "@alice:example.test") (display_name . "Alice")
+                      (url . "https://matrix.to/#/!room:example.test/$original")
+                      (body . "First line\nSecond line")))
+          opened)
+      (matrix-export--show-message (cons (cons 'in_reply_to original) detail))
+      (should (string-suffix-p
+               "In reply to: Alice (@alice:example.test)\n│ First line\n│ Second line\n\n☝️"
+               (buffer-string)))
+      (search-forward "In reply to: ")
+      (cl-letf (((symbol-function 'browse-url) (lambda (url) (setq opened url))))
+        (button-activate (button-at (point))))
+      (should (equal opened (alist-get 'url original)))
+      (matrix-export--show-message detail)
+      (should-not (string-search "In reply to:" (buffer-string)))
+      (should (string-suffix-p "\n\n☝️" (buffer-string))))))
+
 (ert-deftest matrix-export-view-attachment-launches-chosen-viewer ()
   (let* ((directory (make-temp-file "matrix-download-" t))
          (matrix-export-download-directory directory)

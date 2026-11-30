@@ -200,7 +200,7 @@ fn publish(root: &Path, include_new: bool) {
             "$reply",
             ACCOUNT,
             10_030,
-            "review plan reply\nSecond line",
+            "> <@alice:example.test> old quoted text\n\nreview plan reply\nSecond line",
         ),
         event(MAIN, "$edit", ACCOUNT, 10_050, "* review plan edited"),
         event(
@@ -1158,6 +1158,21 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     assert_eq!(
         client.get(MAIN, "$reply")["body"],
         "review plan reply\nSecond line"
+    );
+    let detail: Value = serde_json::from_slice(&cli(
+        &config,
+        &["message", "--room", MAIN, "--event", "$reply"],
+    ))
+    .unwrap();
+    assert_eq!(detail["body"], "review plan reply\nSecond line");
+    assert_eq!(detail["in_reply_to"]["body"], "review plan edited");
+    assert_eq!(detail["in_reply_to"]["from"], ACCOUNT);
+    assert_eq!(detail["in_reply_to"]["display_name"], "Alice Chen");
+    assert!(
+        detail["in_reply_to"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/$root?via=example.test")
     );
     assert_eq!(client.get(MAIN, "$redacted")["status"], "redacted");
     assert_eq!(client.get(MAIN, "$redacted")["body"], "[Redacted message]");
