@@ -269,6 +269,31 @@
             (should (gethash id (cdr matrix-export--read-state)))))
       (delete-directory directory t))))
 
+(ert-deftest matrix-export-local-state-saves-after-partial-final-line ()
+  (let* ((directory (make-temp-file "matrix-local-state-" t))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (room "!room:example.test")
+         (previous (cons room "$previous"))
+         (next (cons room "$next"))
+         (seed "[\"!room:example.test\",\"$previous\"]\n[\"!room:example.test\","))
+    (unwind-protect
+        (progn
+          (write-region seed nil matrix-export-read-state-file nil 'silent)
+          (write-region seed nil matrix-export-fold-state-file nil 'silent)
+          (matrix-export--mark-read (list next))
+          (matrix-export--save-fold next t)
+          (setq matrix-export--read-state nil
+                matrix-export--fold-state nil)
+          (matrix-export--load-read-state)
+          (dolist (state (list (cdr matrix-export--read-state)
+                               (matrix-export--saved-folds)))
+            (should (gethash previous state))
+            (should (gethash next state))))
+      (delete-directory directory t))))
+
 (ert-deftest matrix-export-failed-search-clears-actionable-results ()
   (let* ((directory (make-temp-file "matrix-search-state-" t))
          (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))

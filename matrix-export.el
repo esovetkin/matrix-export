@@ -209,10 +209,17 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
     (condition-case problem
         (progn
           (make-directory (file-name-directory file) t)
-          (with-file-modes #o600
-            (write-region (mapconcat (lambda (record) (concat (json-serialize record) "\n"))
-                                     records "")
-                          nil file 'append 'silent))
+          (let* ((size (file-attribute-size (file-attributes (file-truename file))))
+                 (needs-newline
+                  (and size (> size 0)
+                       (with-temp-buffer
+                         (insert-file-contents-literally file nil (1- size) size)
+                         (not (eq (char-before (point-max)) ?\n))))))
+            (with-file-modes #o600
+              (write-region (concat (when needs-newline "\n")
+                                    (mapconcat (lambda (record) (concat (json-serialize record) "\n"))
+                                               records ""))
+                            nil file 'append 'silent)))
           t)
       (file-error (message "Matrix %s state could not be saved (%s)"
                            kind (error-message-string problem))
