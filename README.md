@@ -146,7 +146,7 @@ Use these queries in Emacs with **s** or with `./matrix-export search --query 'â
 | `date:"..2026-11"` | Messages up to and including the whole of November 2026 |
 | `"meeting notes" from:"alice" date:"2026-11"` | Messages that match all three conditions |
 
-`date:` uses the Matrix event timestamp. A single expression covers the time it describes. Range bounds include the full named day, month, year, or other time unit, and either bound may be omitted. ISO timestamps with an offset and Unix timestamps such as `date:@1700000000` are also accepted. [Notmuch date and time search](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html#date-and-time-search)
+`date:` uses the Matrix event timestamp. A single expression covers the time it describes. Range bounds include the full named day, month, year, or other time unit, and either bound may be omitted. ISO timestamps with an offset and Unix timestamps such as `date:@1700000000` are also accepted. Leap-second timestamps are rejected because Matrix event timestamps use Unix milliseconds. [Notmuch date and time search](https://notmuchmail.org/doc/latest/man7/notmuch-search-terms.html#date-and-time-search)
 
 Adjacent calendar periods meet at midnight. If midnight repeats, they meet at its first occurrence. If the clocks skip midnight, they meet at the transition instant. A query for a repeated minute covers the interval from the start of its first occurrence through the end of its second. Add an explicit offset to select one occurrence.
 

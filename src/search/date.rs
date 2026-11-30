@@ -4,6 +4,8 @@ use chrono::{
     NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Timelike,
 };
 
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
 #[derive(Default)]
 pub(super) struct DateRange {
     pub start: Option<i64>,
@@ -57,6 +59,10 @@ fn endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Result<Option<Date
         return Ok(None);
     }
     if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
+        ensure!(
+            instant.timestamp_subsec_nanos() < NANOS_PER_SECOND,
+            "date: leap seconds are not supported"
+        );
         return Ok(Some(iso_bound(input, instant.timestamp_millis(), end)));
     }
     let millis =
@@ -290,7 +296,7 @@ fn clock(text: &str) -> Option<(NaiveTime, Precision)> {
         ("%I:%M %p", Precision::Minute),
     ] {
         if let Ok(time) = NaiveTime::parse_from_str(&text, format) {
-            return Some((time, precision));
+            return (time.nanosecond() < NANOS_PER_SECOND).then_some((time, precision));
         }
     }
     None
@@ -579,6 +585,8 @@ mod tests {
             "2026-02-30",
             "2026-09..2026-08",
             "2026-01..2026-02..",
+            "2016-12-31 23:59:60 UTC",
+            "2016-12-31 235960",
         ] {
             assert!(DateRange::parse(expression, &now).is_err(), "{expression}");
         }

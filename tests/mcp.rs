@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -781,11 +781,56 @@ fn searches_iso_intervals_at_millisecond_resolution() {
     );
 }
 
-fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &[(&str, &[&str])]) {
+#[test]
+fn rejects_iso_leap_second_date_bounds() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
+    let config = date_search_config(
+        temp.path(),
+        &[
+            ("$zero", "2017-01-01T00:00:00.000Z"),
+            ("$half", "2017-01-01T00:00:00.500Z"),
+            ("$one", "2017-01-01T00:00:01.000Z"),
+        ],
+    );
+    let mut client = Client::start(matrix_export(&config));
+    for date in [
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.500Z",
+        "2017-01-01T00:59:60.5+01:00..",
+        "..2016-12-31T23:59:60Z",
+    ] {
+        let query = format!(r#"date:"{date}""#);
+        let output = matrix_export(&config)
+            .args(["search", "--query", &query])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "CLI {query}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("leap seconds are not supported"),
+            "CLI {query}"
+        );
+        failure(
+            client.call("search_messages", json!({"query": query})),
+            "invalid_query",
+        );
+    }
+    let query = "date:2017-01-01T00:00:00Z";
+    let rows: Vec<Value> =
+        serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();
+    assert_eq!(rows[0]["event_id"], "$half");
+    assert_eq!(rows[1]["event_id"], "$zero");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        ids(&client.search(query, 10, None)),
+        [(MAIN, "$half"), (MAIN, "$zero")]
+    );
+    client.finish();
+}
+
+fn date_search_config(directory: &Path, rows: &[(&str, &str)]) -> PathBuf {
+    let root = directory.join("archive");
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let config = temp.path().join("export.toml");
+    let config = directory.join("export.toml");
     fs::write(&config, "output = \"archive\"\n").unwrap();
     let events = rows
         .iter()
@@ -812,6 +857,12 @@ fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &
     )
     .unwrap();
     cli(&config, &["index", "rebuild"]);
+    config
+}
+
+fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &[(&str, &[&str])]) {
+    let temp = tempfile::tempdir().unwrap();
+    let config = date_search_config(temp.path(), rows);
     let local = || {
         let mut cmd = matrix_export(&config);
         cmd.env("TZ", timezone);
