@@ -554,6 +554,7 @@ fn extracting_filters_preserves_body_query_spacing() {
         event(MAIN, "$literal", ACCOUNT, 1, "agenda not minutes"),
         event(MAIN, "$agenda", ACCOUNT, 2, "agenda"),
         event(MAIN, "$minutes", ACCOUNT, 3, "agenda minutes"),
+        event(MAIN, "$calendar", ACCOUNT, 4, "calendar"),
     ];
     let file = room_object(&root, &events);
     fs::write(
@@ -572,12 +573,37 @@ fn extracting_filters_preserves_body_query_spacing() {
     .unwrap();
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
+    for query in [
+        r#"calendar room:Project OR"agenda""#,
+        r#"calendar room:Project OR "agenda""#,
+        "calendar room:Project oR“agenda”",
+        r#"calendar room:Project NOT"agenda""#,
+        r#"calendar room:Project XOR"agenda""#,
+    ] {
+        let output = matrix_export(&config)
+            .args(["search", "--query", query])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "CLI {query}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("combine search filters with AND"),
+            "CLI {query}"
+        );
+        failure(
+            client.call("search_messages", json!({"query": query})),
+            "invalid_query",
+        );
+    }
     for (query, expected) in [
         ("agenda NOT(minutes)", "$literal"),
         ("agenda NOT(minutes) AND room:Project", "$literal"),
         ("room:Project AND (agenda NOT(minutes))", "$literal"),
         ("agenda room:Project NOT(minutes)", "$literal"),
         ("agenda NOT (minutes) AND room:Project", "$agenda"),
+        (r#"room:Project AND"calendar""#, "$calendar"),
+        (r#"room:Project AND "calendar""#, "$calendar"),
+        ("room:Project anD“calendar”", "$calendar"),
+        (r#"agenda NOT"minutes" room:Project"#, "$agenda"),
     ] {
         let rows: Vec<Value> =
             serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();

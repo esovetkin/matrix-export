@@ -152,10 +152,7 @@ impl<'a> SearchQuery<'a> {
                     removed_conjunction = true;
                     continue;
                 }
-                if ["OR", "NOT", "XOR"]
-                    .iter()
-                    .any(|operator| word.eq_ignore_ascii_case(operator))
-                {
+                if is_boolean_operator(word) {
                     bail!("combine search filters with AND");
                 }
             }
@@ -258,6 +255,12 @@ fn normalize_name(name: &str) -> String {
         .to_lowercase()
 }
 
+fn is_boolean_operator(word: &str) -> bool {
+    ["AND", "OR", "NOT", "XOR"]
+        .iter()
+        .any(|operator| word.eq_ignore_ascii_case(operator))
+}
+
 fn word_end(text: &str, filter_value: bool) -> usize {
     if !filter_value && text.starts_with(['(', ')']) {
         return 1;
@@ -266,8 +269,12 @@ fn word_end(text: &str, filter_value: bool) -> usize {
     let mut chars = text.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '"' => quoted = !quoted,
-            '“' | '”' if !filter_value => quoted = !quoted,
+            '"' | '“' | '”' if !filter_value || c == '"' => {
+                if !filter_value && !quoted && is_boolean_operator(&text[..i]) {
+                    return i;
+                }
+                quoted = !quoted;
+            }
             '\\' if quoted && filter_value => {
                 chars.next();
             }
