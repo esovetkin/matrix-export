@@ -346,6 +346,80 @@
             (should-not (eq (get-text-property (point) 'face) 'matrix-export-unread))))
       (delete-directory directory t))))
 
+(ert-deftest matrix-export-refresh-reconciles-read-state-across-buffers ()
+  (let* ((directory (make-temp-file "matrix-read-state-" t))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (room "!room:example.test")
+         (root (cons room "$root"))
+         (message-id (cons room "$message"))
+         (first (generate-new-buffer " *matrix search first*"))
+         (second (generate-new-buffer " *matrix search second*"))
+         (rows `(((room_id . ,room) (event_id . "$root")
+                  (from . "Alice") (room . "Room") (thread . "Root")
+                  (thread_info . ((root . "$root") (position . 1) (total . 3))))
+                 ((room_id . ,room) (event_id . "$reply1")
+                  (from . "Bob") (room . "Room") (thread . "Reply") (reply . t)
+                  (thread_info . ((root . "$root") (position . 2) (total . 3))))
+                 ((room_id . ,room) (event_id . "$reply2")
+                  (from . "Bob") (room . "Room") (thread . "Reply") (reply . t)
+                  (thread_info . ((root . "$root") (position . 3) (total . 3))))
+                 ((room_id . ,room) (event_id . "$message")
+                  (from . "Alice") (room . "Room") (thread . "Standalone")))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'matrix-export--request)
+                   (lambda (_args done batch _on-error)
+                     (funcall batch rows)
+                     (funcall done nil))))
+          (matrix-export--append-local-state matrix-export-read-state-file
+                                            (list (vector room "$root")) "read")
+          (matrix-export--save-fold root t)
+          (dolist (buffer (list first second))
+            (with-current-buffer buffer
+              (matrix-export-search-mode)
+              (matrix-export-refresh)))
+          (with-current-buffer second
+            (goto-char (point-min))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (should (= (gethash root matrix-export--unread-replies) 2))
+            (forward-line 1)
+            (should (equal (tabulated-list-get-id) message-id))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread)))
+
+          (matrix-export--append-local-state matrix-export-read-state-file
+                                            (list (vector room "$message")
+                                                  (vector room "$reply1")) "read")
+          (with-current-buffer first (matrix-export-refresh))
+          (with-current-buffer second
+            (should (equal (tabulated-list-get-id) message-id))
+            (should-not (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (cl-letf (((symbol-function 'matrix-export--append-local-state)
+                       (lambda (&rest _) (ert-fail "Read record already exists"))))
+              (call-interactively (key-binding (kbd "r"))))
+            (goto-char (point-min))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread))
+            (should (= (gethash root matrix-export--unread-replies) 1)))
+
+          (matrix-export--append-local-state matrix-export-read-state-file
+                                            (list (vector room "$reply2")) "read")
+          (with-current-buffer first (matrix-export-refresh))
+          (with-current-buffer second
+            (should (gethash root matrix-export--folded-threads))
+            (should-not (gethash root matrix-export--unread-replies))
+            (should-not (eq (get-text-property (point) 'face) 'matrix-export-unread)))
+
+          (matrix-export--append-local-state matrix-export-read-state-file
+                                            (list (vector room "$reply1" :false)) "read")
+          (with-current-buffer first (matrix-export-refresh))
+          (with-current-buffer second
+            (should (= (gethash root matrix-export--unread-replies) 1))
+            (should (eq (get-text-property (point) 'face) 'matrix-export-unread))))
+      (kill-buffer first)
+      (kill-buffer second)
+      (delete-directory directory t))))
+
 (ert-deftest matrix-export-search-minibuffer-completes-query-keywords ()
   (with-temp-buffer
     (insert "Matrix search: ")

@@ -225,10 +225,28 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
                            kind (error-message-string problem))
                   nil))))
 
-(defun matrix-export--load-read-state ()
-  (setq matrix-export--read-state
-        (matrix-export--load-local-state matrix-export-read-state-file
-                                         matrix-export--read-state "read")))
+(defun matrix-export--load-read-state (&optional reload)
+  (let* ((cached matrix-export--read-state)
+         (previous (cdr cached))
+         (loaded (matrix-export--load-local-state matrix-export-read-state-file
+                                                  (unless reload cached) "read"))
+         (messages (cdr loaded)))
+    (setq matrix-export--read-state loaded)
+    (when (and previous (not (eq cached loaded))
+               (or (/= (hash-table-count previous) (hash-table-count messages))
+                   (cl-loop for id being the hash-keys of previous
+                            thereis (not (gethash id messages)))))
+      (dolist (buffer (buffer-list))
+        (with-current-buffer buffer
+          (when (and (derived-mode-p 'matrix-export-search-mode)
+                     matrix-export--unread-replies
+                     (equal (car loaded)
+                            (expand-file-name matrix-export-read-state-file user-emacs-directory)))
+            (matrix-export--reset-unread-replies)
+            (matrix-export--index-unread-replies tabulated-list-entries)
+            (save-restriction
+              (widen)
+              (matrix-export--refresh-unread-rows nil))))))))
 
 (defun matrix-export--saved-folds ()
   (setq matrix-export--fold-state
@@ -266,11 +284,12 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defun matrix-export--refresh-unread-rows (ids &optional roots)
   (save-excursion
-    (if (and (null matrix-export--context-entries)
+    (if (and ids (null matrix-export--context-entries)
              (null roots) (= (hash-table-count ids) 1) (gethash (tabulated-list-get-id) ids))
         (matrix-export--refresh-unread-row (line-beginning-position) (line-beginning-position 2))
       (goto-char (point-min))
-      (let ((matches (lambda (_ id) (or (gethash id ids) (and roots (gethash id roots)))))
+      (let ((matches (lambda (_ id)
+                       (and id (or (null ids) (gethash id ids) (and roots (gethash id roots))))))
             match)
         (while (setq match (text-property-search-forward 'tabulated-list-id nil matches))
           (matrix-export--refresh-unread-row (prop-match-beginning match) (prop-match-end match)))))
@@ -606,9 +625,8 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 (defun matrix-export-refresh ()
   "Reload the current Matrix search and saved read and fold state."
   (interactive)
-  (setq matrix-export--read-state nil
-        matrix-export--fold-state nil)
-  (matrix-export--load-read-state)
+  (setq matrix-export--fold-state nil)
+  (matrix-export--load-read-state t)
   (setq matrix-export--status " Searching…")
   (force-mode-line-update)
   (let ((first t)
