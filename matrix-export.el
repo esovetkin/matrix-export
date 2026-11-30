@@ -53,8 +53,9 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defvar matrix-export-search-history nil)
 (defvar matrix-export-viewer-history nil)
-(defvar matrix-export--read-state nil)
+(defvar matrix-export--read-states nil)
 (defvar matrix-export--fold-state nil)
+(defvar-local matrix-export--read-state-location nil)
 (defvar-local matrix-export--preview nil)
 (defvar-local matrix-export--preview-window nil)
 (defvar-local matrix-export--preview-id nil)
@@ -226,28 +227,40 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
                            kind (error-message-string problem))
                   nil))))
 
+(defun matrix-export--read-state-path (&optional resolve)
+  (let ((file (expand-file-name matrix-export-read-state-file user-emacs-directory)))
+    (when (or resolve (not (equal file (car matrix-export--read-state-location))))
+      (setq matrix-export--read-state-location
+            (cons file (condition-case nil (file-truename file) (file-error file)))))
+    (cdr matrix-export--read-state-location)))
+
+(defun matrix-export--for-read-state-buffers (file update)
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'matrix-export-search-mode)
+                 matrix-export--unread-replies
+                 (equal file (matrix-export--read-state-path)))
+        (save-restriction
+          (widen)
+          (funcall update))))))
+
 (defun matrix-export--load-read-state (&optional reload)
-  (let* ((cached matrix-export--read-state)
-         (previous (cdr cached))
-         (loaded (matrix-export--load-local-state matrix-export-read-state-file
-                                                  (unless reload cached) "read"))
-         (messages (cdr loaded)))
-    (setq matrix-export--read-state loaded)
-    (when (and previous (not (eq cached loaded))
+  (let* ((file (matrix-export--read-state-path reload))
+         (cache (or matrix-export--read-states
+                    (setq matrix-export--read-states (make-hash-table :test 'equal))))
+         (previous (gethash file cache))
+         (messages (or (unless reload previous)
+                       (puthash file (cdr (matrix-export--load-local-state file nil "read")) cache))))
+    (when (and previous (not (eq previous messages))
                (or (/= (hash-table-count previous) (hash-table-count messages))
                    (cl-loop for id being the hash-keys of previous
                             thereis (not (gethash id messages)))))
-      (dolist (buffer (buffer-list))
-        (with-current-buffer buffer
-          (when (and (derived-mode-p 'matrix-export-search-mode)
-                     matrix-export--unread-replies
-                     (equal (car loaded)
-                            (expand-file-name matrix-export-read-state-file user-emacs-directory)))
-            (matrix-export--reset-unread-replies)
-            (matrix-export--index-unread-replies tabulated-list-entries)
-            (save-restriction
-              (widen)
-              (matrix-export--refresh-unread-rows nil))))))))
+      (matrix-export--for-read-state-buffers
+       file (lambda ()
+              (matrix-export--reset-unread-replies)
+              (matrix-export--index-unread-replies tabulated-list-entries)
+              (matrix-export--refresh-unread-rows nil))))
+    messages))
 
 (defun matrix-export--saved-folds ()
   (setq matrix-export--fold-state
@@ -314,22 +327,18 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
     (matrix-export--refresh-unread-rows ids roots)))
 
 (defun matrix-export--mark-read (ids)
-  (matrix-export--load-read-state)
-  (let ((messages (cdr matrix-export--read-state))
-        (changed (make-hash-table :test 'equal))
-        records)
+  (let* ((file (matrix-export--read-state-path t))
+         (messages (matrix-export--load-read-state))
+         (changed (make-hash-table :test 'equal))
+         records)
     (dolist (id ids)
       (unless (or (gethash id messages) (gethash id changed))
         (puthash id t changed)
         (push (vector (car id) (cdr id)) records)))
-    (when (and records
-               (matrix-export--append-local-state
-                (car matrix-export--read-state) (nreverse records) "read"))
+    (when (and records (matrix-export--append-local-state file (nreverse records) "read"))
       (maphash (lambda (id _) (puthash id t messages)) changed)
-      (dolist (buffer (buffer-list))
-        (with-current-buffer buffer
-          (when (derived-mode-p 'matrix-export-search-mode)
-            (matrix-export--apply-read-rows changed)))))))
+      (matrix-export--for-read-state-buffers
+       file (lambda () (matrix-export--apply-read-rows changed))))))
 
 (defun matrix-export--message-row-id ()
   (when-let* ((entry (tabulated-list-get-entry)))
@@ -393,7 +402,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defun matrix-export--message-unread-p (id entry)
   (and (not (string-empty-p (aref entry 1)))
-       (not (gethash id (cdr matrix-export--read-state)))))
+       (not (gethash id (matrix-export--load-read-state)))))
 
 (defun matrix-export--context-group (entry)
   (when entry
@@ -829,8 +838,11 @@ An empty query shows all messages."
     (when-let* ((pane (matrix-export--message-pane)))
       (set-window-point pane (point-min))
       (set-window-start pane (point-min))
-      (when (numberp (alist-get 'when detail))
-        (matrix-export--mark-read (list matrix-export--preview-id))))
+      (when (and (numberp (alist-get 'when detail))
+                 (buffer-live-p matrix-export--sync-log-owner))
+        (let ((id matrix-export--preview-id))
+          (with-current-buffer matrix-export--sync-log-owner
+            (matrix-export--mark-read (list id))))))
     (setq matrix-export--status "")))
 
 (defun matrix-export--load-preview (id)
