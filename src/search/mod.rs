@@ -607,6 +607,9 @@ impl Reader {
             checkpoint()?;
             Some(self.db.prepare_query(&query.text)?)
         };
+        if matches!((query.lower, query.upper), (Some(lower), Some(upper)) if lower >= upper) {
+            return Ok(());
+        }
         let rooms = self.query_rooms(query, &mut checkpoint)?;
         let room_filter = query.has_room_filter();
         if room_filter && rooms.is_empty() {

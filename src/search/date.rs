@@ -24,10 +24,13 @@ impl DateRange {
             "date: needs at least one bound"
         );
         ensure!(
-            !matches!((start, end), (Some(start), Some(end)) if start >= end),
+            !matches!((&start, &end), (Some(start), Some(end)) if start >= end),
             "date: range ends before it starts"
         );
-        Ok(Self { start, end })
+        Ok(Self {
+            start: start.map(DateBound::ceil_millis),
+            end: end.map(DateBound::ceil_millis),
+        })
     }
 
     pub fn intersect(&mut self, other: Self) {
@@ -36,17 +39,66 @@ impl DateRange {
     }
 }
 
-fn endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Result<Option<i64>> {
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct DateBound {
+    millis: i64,
+    submillis: Vec<u8>,
+}
+
+impl DateBound {
+    fn ceil_millis(self) -> i64 {
+        self.millis + i64::from(!self.submillis.is_empty())
+    }
+}
+
+fn endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Result<Option<DateBound>> {
     let input = input.trim();
     if input.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        parse_endpoint(input, now, end).with_context(|| format!("invalid date: {input:?}"))?,
-    ))
+    if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
+        return Ok(Some(iso_bound(input, instant.timestamp_millis(), end)));
+    }
+    let millis =
+        calendar_bound(input, now, end).with_context(|| format!("invalid date: {input:?}"))?;
+    Ok(Some(DateBound {
+        millis,
+        ..DateBound::default()
+    }))
 }
 
-fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> {
+fn iso_bound(input: &str, mut millis: i64, end: bool) -> DateBound {
+    let fraction = input.split_once('.').map_or("", |(_, fraction)| fraction);
+    let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+    if digits <= 3 {
+        if end {
+            millis += 10_i64.pow(3 - digits as u32);
+        }
+        return DateBound {
+            millis,
+            ..DateBound::default()
+        };
+    }
+
+    let mut submillis = fraction.as_bytes()[3..digits].to_vec();
+    if end {
+        while submillis.last() == Some(&b'9') {
+            submillis.pop();
+        }
+        if let Some(digit) = submillis.last_mut() {
+            *digit += 1;
+        } else {
+            millis += 1;
+        }
+    }
+    // Normalize trailing zeros so lexicographic ordering compares exact bounds.
+    while submillis.last() == Some(&b'0') {
+        submillis.pop();
+    }
+    DateBound { millis, submillis }
+}
+
+fn calendar_bound(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> {
     if let Some(seconds) = input.strip_prefix('@') {
         return seconds
             .parse::<i64>()
@@ -54,21 +106,6 @@ fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> 
             .checked_add(i64::from(end))?
             .checked_mul(1000);
     }
-    if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
-        let millis = instant.timestamp_millis();
-        if !end {
-            return Some(millis);
-        }
-        let digits = input.split_once('.').map_or(0, |(_, fraction)| {
-            fraction
-                .bytes()
-                .take(3)
-                .take_while(u8::is_ascii_digit)
-                .count()
-        });
-        return millis.checked_add(10_i64.pow(3 - digits as u32));
-    }
-
     let input = input.replace('_', " ");
     let (input, zone) = input
         .rsplit_once(char::is_whitespace)
@@ -466,6 +503,38 @@ fn relative(text: &str) -> Option<Relative> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_iso_ranges_before_rounding_to_milliseconds() {
+        let now = Local::now();
+        for (input, start, end) in [
+            ("1969-12-31T23:59:59.9990Z", -1, 0),
+            ("1969-12-31T23:59:59.9999Z", 0, 0),
+            (
+                "1970-01-01T00:00:00.00009Z..1970-01-01T00:00:00.0001Z",
+                1,
+                1,
+            ),
+        ] {
+            let range = DateRange::parse(input, &now).unwrap();
+            assert_eq!(
+                (range.start, range.end),
+                (Some(start), Some(end)),
+                "{input}"
+            );
+        }
+        for input in [
+            "1970-01-01T00:00:00.0001Z..1970-01-01T00:00:00.00009Z",
+            "1970-01-01T00:00:00.0003Z..1970-01-01T00:00:00.0001Z",
+        ] {
+            let error = DateRange::parse(input, &now).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "date: range ends before it starts",
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn rounds_calendar_expressions_and_range_endpoints() {

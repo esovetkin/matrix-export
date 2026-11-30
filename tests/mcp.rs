@@ -756,6 +756,31 @@ fn searches_iso_timestamps_at_the_written_fractional_precision() {
     );
 }
 
+#[test]
+fn searches_iso_intervals_at_millisecond_resolution() {
+    assert_local_date_searches(
+        "UTC",
+        &[
+            ("$zero", "1970-01-01T00:00:10.000Z"),
+            ("$one", "1970-01-01T00:00:10.001Z"),
+            ("$two", "1970-01-01T00:00:10.002Z"),
+        ],
+        &[
+            ("1970-01-01T00:00:10.0009Z", &[]),
+            (
+                "1970-01-01T00:00:10.0009Z..1970-01-01T00:00:10.001Z",
+                &["$one"],
+            ),
+            ("1970-01-01T00:00:10.0000Z", &["$zero"]),
+            ("1970-01-01T01:00:10.0010+01:00", &["$one"]),
+            ("1970-01-01T00:00:10.00100000001Z", &[]),
+            ("1970-01-01T00:00:10.00100000000Z", &["$one"]),
+            ("1970-01-01T00:00:10.0011Z..", &["$two"]),
+            ("..1970-01-01T00:00:10.0009Z", &["$zero"]),
+        ],
+    );
+}
+
 fn assert_local_date_searches(timezone: &str, rows: &[(&str, &str)], searches: &[(&str, &[&str])]) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
