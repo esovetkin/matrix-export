@@ -544,6 +544,55 @@ fn quoted_body_phrases_keep_filter_names_literal() {
 }
 
 #[test]
+fn extracting_filters_preserves_body_query_spacing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let events = [
+        event(MAIN, "$literal", ACCOUNT, 1, "agenda not minutes"),
+        event(MAIN, "$agenda", ACCOUNT, 2, "agenda"),
+        event(MAIN, "$minutes", ACCOUNT, 3, "agenda minutes"),
+    ];
+    let file = room_object(&root, &events);
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "Project", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let mut client = Client::start(matrix_export(&config));
+    for (query, expected) in [
+        ("agenda NOT(minutes)", "$literal"),
+        ("agenda NOT(minutes) AND room:Project", "$literal"),
+        ("room:Project AND (agenda NOT(minutes))", "$literal"),
+        ("agenda room:Project NOT(minutes)", "$literal"),
+        ("agenda NOT (minutes) AND room:Project", "$agenda"),
+    ] {
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();
+        assert_eq!(rows.len(), 1, "CLI {query}");
+        assert_eq!(rows[0]["event_id"], expected, "CLI {query}");
+        assert_eq!(
+            ids(&client.search(query, 10, None)),
+            [(MAIN, expected)],
+            "MCP {query}"
+        );
+    }
+    client.finish();
+}
+
+#[test]
 fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
     assert_local_date_searches(
         "America/Santiago",

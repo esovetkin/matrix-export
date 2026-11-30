@@ -62,6 +62,7 @@ impl<'a> SearchQuery<'a> {
         let mut now = None;
         while !rest.trim_start().is_empty() {
             rest = rest.trim_start();
+            let start = text.len() - rest.len();
             let head = rest.trim_start_matches(['-', '+']);
             let field = head.split_once(':').and_then(|(prefix, value)| {
                 let name = ["from", "date", "room", "attachment"]
@@ -123,47 +124,51 @@ impl<'a> SearchQuery<'a> {
                         rooms.push(RoomFilter::Name(value));
                     }
                 }
-                words.push(None);
+                words.push((start..text.len() - rest.len(), None));
             } else {
                 let (word, remaining) = rest.split_at(word_end(rest, false));
                 rest = remaining;
                 depth += i32::from(word == "(") - i32::from(word == ")");
-                words.push(Some(word));
+                words.push((start..start + word.len(), Some(word)));
             }
         }
-        let mut removed_conjunction = false;
-        let body = if words.iter().any(Option::is_none) {
-            let mut body = Vec::new();
-            for (i, word) in words.iter().enumerate() {
-                let Some(word) = *word else { continue };
-                let joins_filter = i.checked_sub(1).is_some_and(|i| words[i].is_none())
-                    || words.get(i + 1) == Some(&None);
-                if joins_filter && word.eq_ignore_ascii_case("AND") {
+        let (body, text_with_filter_operands) = if words.iter().any(|(_, word)| word.is_none()) {
+            let mut body = text.to_owned();
+            let mut with_operands = text.to_owned();
+            let mut removed_conjunction = false;
+            for (i, (span, word)) in words.iter().enumerate().rev() {
+                let Some(word) = word else {
+                    body.replace_range(span.clone(), " ");
+                    with_operands.replace_range(span.clone(), "filter");
+                    continue;
+                };
+                let joins_filter = i.checked_sub(1).is_some_and(|i| words[i].1.is_none())
+                    || words.get(i + 1).is_some_and(|(_, word)| word.is_none());
+                if !joins_filter || text[span.end..].starts_with('(') {
+                    continue;
+                }
+                if word.eq_ignore_ascii_case("AND") {
+                    body.replace_range(span.clone(), " ");
                     removed_conjunction = true;
                     continue;
                 }
-                if joins_filter
-                    && ["OR", "NOT", "XOR"]
-                        .iter()
-                        .any(|operator| word.eq_ignore_ascii_case(operator))
+                if ["OR", "NOT", "XOR"]
+                    .iter()
+                    .any(|operator| word.eq_ignore_ascii_case(operator))
                 {
                     bail!("combine search filters with AND");
                 }
-                body.push(word);
             }
-            Cow::Owned(body.join(" "))
+            (
+                Cow::Owned(body.trim().to_owned()),
+                removed_conjunction.then_some(with_operands),
+            )
         } else {
-            Cow::Borrowed(text)
+            (Cow::Borrowed(text), None)
         };
         Ok(Self {
             text: body,
-            text_with_filter_operands: removed_conjunction.then(|| {
-                words
-                    .into_iter()
-                    .map(|word| word.unwrap_or("filter"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }),
+            text_with_filter_operands,
             lower: dates.start.map(timestamp_key),
             upper: dates.end.map(timestamp_key),
             attachments_only,
