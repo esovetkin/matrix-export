@@ -634,10 +634,6 @@ impl Archive {
             values,
         )?;
         tx.execute(
-            "DELETE FROM redactions WHERE run_id = ?1 AND room_id = ?2",
-            values,
-        )?;
-        tx.execute(
             "DELETE FROM seen_cursors WHERE run_id = ?1 AND room_id = ?2",
             values,
         )?;
@@ -712,6 +708,13 @@ impl Archive {
     }
 
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Manifest> {
+        if run.full_scan {
+            self.db.execute(
+                "INSERT OR IGNORE INTO redactions
+                 SELECT run_id, room_id, event_id FROM events WHERE run_id = ?1 AND rank = ?2",
+                params![delta::CURRENT, EventStatus::Redacted as i32],
+            )?;
+        }
         let previous: Option<Manifest> = if self.published_run_id.is_some() {
             Some(serde_json::from_reader(File::open(
                 self.root.join("manifest.json"),
@@ -831,6 +834,9 @@ fn store_event(tx: &rusqlite::Transaction<'_>, run: &str, room: &str, event: &Ev
             serde_json::to_string(event)?,
         ],
     )?;
+    if event.status == EventStatus::Redacted {
+        return record_redaction(tx, run, room, id);
+    }
     if let Some(target) = event.redacts() {
         record_redaction(tx, run, room, target)?;
     }

@@ -507,6 +507,59 @@ fn full_rescans_preserve_known_redactions() {
 }
 
 #[test]
+fn full_rescans_preserve_events_received_as_redacted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!main:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let targets = [message(&room, "$target", 2), message(&room, "$legacy", 3)];
+    let redacted = targets.each_ref().map(|event| {
+        let mut raw = event.raw.clone();
+        raw["content"] = json!({});
+        raw["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+        Event::from_raw(&room.id, raw).unwrap().unwrap()
+    });
+
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive.start(rooms, false, None).unwrap();
+    archive
+        .commit_page(&run, &room.id, &redacted, None)
+        .unwrap();
+    finish(&mut archive, &run);
+    let check_redacted = |snapshot: &PublishedArchive| {
+        let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+        for target in &targets {
+            let indexed = reader.message(&room.id, &target.event_id).unwrap().unwrap();
+            assert_eq!(indexed.status, EventStatus::Redacted);
+            assert!(indexed.body.is_empty());
+        }
+        snapshot.rooms[0]
+            .visit_events(&root, |event| {
+                assert_eq!(event.status, EventStatus::Redacted);
+                assert_eq!(event.raw["content"], json!({}));
+                Ok(())
+            })
+            .unwrap();
+    };
+    check_redacted(&archive.published_snapshot().unwrap().unwrap());
+    let legacy_tombstones = archive.db.execute(
+        "DELETE FROM redactions WHERE run_id = 'current' AND room_id = ?1 AND target = '$legacy'",
+        [room.id.as_str()],
+    ).unwrap();
+
+    for events in [&targets[..], &[], &targets] {
+        let run = archive.start(rooms, true, None).unwrap();
+        archive.commit_page(&run, &room.id, events, None).unwrap();
+        let snapshot = finish(&mut archive, &run);
+        assert_eq!(snapshot.rooms[0].events as usize, events.len());
+        if !events.is_empty() {
+            check_redacted(&snapshot);
+        }
+    }
+    assert_eq!(legacy_tombstones, 1);
+}
+
+#[test]
 fn compaction_pruning_can_be_retried_after_interruption() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
