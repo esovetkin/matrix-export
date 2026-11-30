@@ -344,6 +344,78 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn thread_fallbacks_do_not_appear_as_explicit_replies() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let mut events = vec![
+        event(MAIN, "$root", ACCOUNT, 1, "Thread root"),
+        event(MAIN, "$previous", ACCOUNT, 2, "Earlier thread message"),
+    ];
+    relation(&mut events[1], "m.thread", "$root");
+    for (time, id, flag) in [
+        (3, "$fallback", Some(true)),
+        (4, "$explicit", Some(false)),
+        (5, "$default", None),
+    ] {
+        let mut post = event(
+            MAIN,
+            id,
+            BOB,
+            time,
+            "> <@alice:example.test> Earlier thread message\n\nNew post",
+        );
+        relation(&mut post, "m.thread", "$root");
+        let relation = &mut post["raw"]["content"]["m.relates_to"];
+        relation["m.in_reply_to"] = json!({"event_id": "$previous"});
+        if let Some(flag) = flag {
+            relation["is_falling_back"] = json!(flag);
+        }
+        events.push(post);
+    }
+    let file = room_object(&root, &events);
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "Project", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let mut client = Client::start(matrix_export(&config));
+    let page = client.search("New post", 10, None);
+    assert_eq!(
+        ids(&page),
+        [(MAIN, "$default"), (MAIN, "$explicit"), (MAIN, "$fallback")]
+    );
+    for row in page["messages"].as_array().unwrap() {
+        let id = row["event_id"].as_str().unwrap();
+        let detail: Value =
+            serde_json::from_slice(&cli(&config, &["message", "--room", MAIN, "--event", id]))
+                .unwrap();
+        assert_eq!(row["thread_root_event_id"], "$root");
+        assert_eq!(detail["body"], "New post");
+        if id == "$fallback" {
+            assert_eq!(row["reply_to_event_id"], Value::Null);
+            assert!(detail.get("in_reply_to").is_none());
+        } else {
+            assert_eq!(row["reply_to_event_id"], "$previous");
+            assert_eq!(detail["in_reply_to"]["body"], "Earlier thread message");
+        }
+    }
+    client.finish();
+}
+
+#[test]
 fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

@@ -31,7 +31,7 @@ pub(crate) use query::SearchQuery;
 pub(crate) use xapian::UnsupportedNgramWildcard;
 use xapian::{Order, Query, Transaction};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const METADATA: &str = "matrix_export";
 const PAGE_SIZE: u32 = 50;
 

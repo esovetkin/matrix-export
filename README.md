@@ -69,7 +69,7 @@ These commands work offline using `--config` and `--output`. With an explicit ou
 
 The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
-Search requires index format v3. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
+Search requires index format v4. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
 
 ## Search from an agent with MCP
 
@@ -119,7 +119,7 @@ Press **f** to replace the current search with all archived messages from the se
 
 The **From** column shows the sender's room display name when available. The preview shows both the display name and Matrix ID. When a name is unavailable, both views show the Matrix ID. Press **g** to collect display names for an existing archive.
 
-Reply previews show the referenced message above the reply. Click the sender in the quote heading to open the referenced message.
+Explicit reply previews show the referenced message above the reply, including replies within threads. Click the sender in the quote heading to open the referenced message.
 
 Press **v** on a message in the results or preview to choose a viewer, download its attachment in the background, and open the file. Press Enter at the viewer prompt to use the suggested system opener. Set `matrix-export-download-directory` to change where the files are saved. If you signed in using `--homeserver`, set `matrix-export-homeserver` to the same URL.
 

@@ -134,7 +134,7 @@ fn previous_index_version_requires_a_rebuild() {
     let active = pointer(&path).unwrap().unwrap();
     let directory = generation(&path, active.generation);
     let mut catalog = Catalog::from(&snapshot);
-    catalog.version = 2;
+    catalog.version = VERSION - 1;
     let mut writer = xapian::Writer::open(&directory.join("db"), false).unwrap();
     let transaction = writer.begin().unwrap();
     transaction
@@ -144,7 +144,7 @@ fn previous_index_version_requires_a_rebuild() {
     drop(writer);
 
     let Err(error) = Reader::open(&root, None) else {
-        panic!("version 2 index opened");
+        panic!("previous index version opened");
     };
     assert!(error.to_string().contains("index rebuild"));
     assert!(verify_current_for_maintenance(&root, &snapshot).is_err());

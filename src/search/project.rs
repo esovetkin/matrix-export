@@ -146,6 +146,16 @@ fn relation(content: &Value) -> Option<Relation<'_>> {
     })
 }
 
+fn explicit_reply_to(content: &Value) -> Option<OwnedEventId> {
+    let relation = content.get("m.relates_to")?;
+    if relation["rel_type"].as_str() == Some("m.thread")
+        && relation["is_falling_back"].as_bool() == Some(true)
+    {
+        return None;
+    }
+    event_id(relation.pointer("/m.in_reply_to/event_id"))
+}
+
 #[derive(Default)]
 struct RoomRelations {
     originals: BTreeMap<OwnedEventId, Original>,
@@ -330,7 +340,7 @@ pub fn visit(
             {
                 thread = Some(target);
             }
-            reply_to = event_id(content.pointer("/m.relates_to/m.in_reply_to/event_id"));
+            reply_to = explicit_reply_to(content);
             if let Some(replacement) = latest.remove(&event.event_id) {
                 let spool = relations.spool.as_mut().unwrap();
                 spool.seek(SeekFrom::Start(replacement.offset))?;
