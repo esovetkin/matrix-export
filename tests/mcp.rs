@@ -486,6 +486,64 @@ fn rejects_ngram_wildcards_in_cli_and_mcp_searches() {
 }
 
 #[test]
+fn quoted_body_phrases_keep_filter_names_literal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    let events = [
+        event(MAIN, "$alice", ACCOUNT, 1, "plan from:alice next"),
+        event(MAIN, "$bob", BOB, 2, "plan from:alice next"),
+        event(MAIN, "$separated", ACCOUNT, 3, "plan next from:alice"),
+    ];
+    let file = room_object(&root, &events);
+    fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "account": ACCOUNT, "homeserver": "https://example.test/",
+            "rooms": [{
+                "room": {"id": MAIN, "name": "Planning “Team” Notes", "membership": "joined",
+                         "via": [], "space_children": [], "member_names": {}},
+                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cli(&config, &["index", "rebuild"]);
+    let mut client = Client::start(matrix_export(&config));
+    for (query, expected) in [
+        (r#""plan from:alice""#, &["$bob", "$alice"][..]),
+        ("“plan from:alice”", &["$bob", "$alice"][..]),
+        (r#"“plan from:alice" AND from:bob"#, &["$bob"][..]),
+        (r#"(“plan (from:alice)”) AND from:bob"#, &["$bob"][..]),
+        (r#"“plan from:alice\” AND from:bob"#, &["$bob"][..]),
+        (
+            r#"“plan from:alice” room:"Planning “Team” Notes""#,
+            &["$bob", "$alice"][..],
+        ),
+    ] {
+        let rows: Vec<Value> =
+            serde_json::from_slice(&cli(&config, &["search", "--query", query])).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "CLI {query}"
+        );
+        assert_eq!(
+            ids(&client.search(query, 10, None)),
+            expected.iter().map(|id| (MAIN, *id)).collect::<Vec<_>>(),
+            "MCP {query}"
+        );
+    }
+    client.finish();
+}
+
+#[test]
 fn searches_calendar_days_on_both_sides_of_a_midnight_gap() {
     assert_local_date_searches(
         "America/Santiago",

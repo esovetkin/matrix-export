@@ -62,9 +62,7 @@ impl<'a> SearchQuery<'a> {
         let mut now = None;
         while !rest.trim_start().is_empty() {
             rest = rest.trim_start();
-            let (word, remaining) = rest.split_at(word_end(rest));
-            rest = remaining;
-            let head = word.trim_start_matches(['-', '+']);
+            let head = rest.trim_start_matches(['-', '+']);
             let field = head.split_once(':').and_then(|(prefix, value)| {
                 let name = ["from", "date", "room", "attachment"]
                     .into_iter()
@@ -73,9 +71,11 @@ impl<'a> SearchQuery<'a> {
             });
             if let Some((prefix, value)) = field {
                 ensure!(
-                    depth == 0 && head == word,
+                    depth == 0 && head == rest,
                     "{prefix}: must be a top-level filter"
                 );
+                let (value, remaining) = value.split_at(word_end(value, true));
+                rest = remaining;
                 let quoted = value.starts_with('"');
                 let value = if quoted {
                     unquote(value).with_context(|| format!("invalid quoted {prefix}: value"))?
@@ -125,6 +125,8 @@ impl<'a> SearchQuery<'a> {
                 }
                 words.push(None);
             } else {
+                let (word, remaining) = rest.split_at(word_end(rest, false));
+                rest = remaining;
                 depth += i32::from(word == "(") - i32::from(word == ")");
                 words.push(Some(word));
             }
@@ -251,8 +253,8 @@ fn normalize_name(name: &str) -> String {
         .to_lowercase()
 }
 
-fn word_end(text: &str) -> usize {
-    if text.starts_with(['(', ')']) {
+fn word_end(text: &str, filter_value: bool) -> usize {
+    if !filter_value && text.starts_with(['(', ')']) {
         return 1;
     }
     let mut quoted = false;
@@ -260,7 +262,8 @@ fn word_end(text: &str) -> usize {
     while let Some((i, c)) = chars.next() {
         match c {
             '"' => quoted = !quoted,
-            '\\' if quoted => {
+            '“' | '”' if !filter_value => quoted = !quoted,
+            '\\' if quoted && filter_value => {
                 chars.next();
             }
             c if !quoted && (c.is_whitespace() || c == '(' || c == ')') => return i,
