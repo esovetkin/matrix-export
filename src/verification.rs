@@ -965,7 +965,8 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             false,
             Some(SyncCheckpoint {
                 token: "s1",
-                changes: None,
+                fresh: true,
+                timeline: &Default::default(),
                 omitted: &Default::default(),
             }),
         )
@@ -1001,7 +1002,8 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             false,
             Some(SyncCheckpoint {
                 token: "s2",
-                changes: Some(&changes),
+                fresh: false,
+                timeline: &changes,
                 omitted: &Default::default(),
             }),
         )
@@ -1026,7 +1028,8 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
             false,
             Some(SyncCheckpoint {
                 token: "s3",
-                changes: None,
+                fresh: true,
+                timeline: &Default::default(),
                 omitted: &Default::default(),
             }),
         )
@@ -1093,7 +1096,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                 false,
                 Some(SyncCheckpoint {
                     token: "saved",
-                    changes: None,
+                    fresh: true,
+                    timeline: &Default::default(),
                     omitted: &Default::default(),
                 }),
             )
@@ -1119,7 +1123,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                     full,
                     Some(SyncCheckpoint {
                         token: "refreshed",
-                        changes: None,
+                        fresh: true,
+                        timeline: &Default::default(),
                         omitted: &Default::default(),
                     }),
                 )
@@ -1137,7 +1142,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                 None => Ok(Inventory {
                     rooms: vec![a.clone()],
                     next_batch: "refreshed".into(),
-                    changes: None,
+                    fresh: true,
+                    timeline: BTreeMap::new(),
                 }),
                 _ => unreachable!(),
             })
@@ -1153,8 +1159,7 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
             }
         );
         assert!(select_rooms(previous_rooms.clone(), vec![], true).is_err());
-        let selected =
-            select_rooms(previous_rooms, refreshed.rooms, refreshed.changes.is_none()).unwrap();
+        let selected = select_rooms(previous_rooms, refreshed.rooms, refreshed.fresh).unwrap();
         assert_eq!(selected.omitted, [b.id.clone()].into());
         let rooms = selected.rooms.into_values().collect::<Vec<_>>();
         let fallback = archive
@@ -1163,7 +1168,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                 full,
                 Some(SyncCheckpoint {
                     token: &refreshed.next_batch,
-                    changes: None,
+                    fresh: refreshed.fresh,
+                    timeline: &Default::default(),
                     omitted: &selected.omitted,
                 }),
             )
@@ -1217,7 +1223,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                 false,
                 Some(SyncCheckpoint {
                     token: "next",
-                    changes: Some(&changes),
+                    fresh: false,
+                    timeline: &changes,
                     omitted: &selected.omitted,
                 }),
             )

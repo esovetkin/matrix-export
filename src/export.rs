@@ -86,24 +86,20 @@ async fn export(
         published_token.as_deref()
     };
     let sync = fetch_inventory(since, |since| matrix::inventory(client, since)).await?;
-    let changes = sync
-        .changes
-        .map(|changes| {
-            changes
-                .into_iter()
-                .map(|(id, timeline)| {
-                    let records = normalize(&id, &timeline)?;
-                    Ok((id, records))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()
+    let timeline = sync
+        .timeline
+        .into_iter()
+        .map(|(id, timeline)| {
+            let records = normalize(&id, &timeline)?;
+            Ok((id, records))
         })
-        .transpose()?;
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let previous_rooms = previous
         .iter()
         .flat_map(|snapshot| &snapshot.rooms)
         .map(|room| room.room.clone());
     let RoomSelection { mut rooms, omitted } =
-        select_rooms(previous_rooms, sync.rooms, changes.is_none())?;
+        select_rooms(previous_rooms, sync.rooms, sync.fresh)?;
     matrix::update_space_children(client, &mut rooms, &omitted).await;
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
@@ -111,7 +107,8 @@ async fn export(
         args.full,
         Some(SyncCheckpoint {
             token: &sync.next_batch,
-            changes: changes.as_ref(),
+            fresh: sync.fresh,
+            timeline: &timeline,
             omitted: &omitted,
         }),
     )?;

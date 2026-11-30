@@ -58,7 +58,8 @@ pub struct RoomInfo {
 pub struct Inventory {
     pub rooms: Vec<RoomInfo>,
     pub next_batch: String,
-    pub changes: Option<BTreeMap<OwnedRoomId, Vec<TimelineEvent>>>,
+    pub fresh: bool,
+    pub timeline: BTreeMap<OwnedRoomId, Vec<TimelineEvent>>,
 }
 
 fn room_name(room: &Room) -> Option<String> {
@@ -91,10 +92,9 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
     let updates = sync.rooms;
     let duplicate = matches!(cached_token, Some(StateStoreDataValue::SyncToken(token)) if token == sync.next_batch);
     let mut rooms = Vec::new();
-    let mut changes = since
-        .filter(|since| !duplicate || *since == sync.next_batch)
-        .map(|_| BTreeMap::new());
-    if duplicate && changes.is_none() {
+    let fresh = since.is_none() || (duplicate && since != Some(sync.next_batch.as_str()));
+    let mut timeline = BTreeMap::new();
+    if duplicate && fresh {
         for room in client.rooms() {
             let membership = match room.state() {
                 RoomState::Joined => Membership::Joined,
@@ -124,18 +124,14 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
             });
         };
         for (id, update) in updates.joined {
-            if let Some(changes) = &mut changes
-                && (update.timeline.limited || !update.timeline.events.is_empty())
-            {
-                changes.insert(id.clone(), update.timeline.events);
+            if update.timeline.limited || !update.timeline.events.is_empty() {
+                timeline.insert(id.clone(), update.timeline.events);
             }
             add(&mut rooms, id, Membership::Joined);
         }
         for (id, update) in updates.left {
-            if let Some(changes) = &mut changes
-                && (update.timeline.limited || !update.timeline.events.is_empty())
-            {
-                changes.insert(id.clone(), update.timeline.events);
+            if update.timeline.limited || !update.timeline.events.is_empty() {
+                timeline.insert(id.clone(), update.timeline.events);
             }
             add(&mut rooms, id, Membership::Left);
         }
@@ -157,7 +153,8 @@ pub async fn inventory(client: &Client, since: Option<&str>) -> Result<Inventory
     Ok(Inventory {
         rooms,
         next_batch: sync.next_batch,
-        changes,
+        fresh,
+        timeline,
     })
 }
 
@@ -375,7 +372,10 @@ impl Event {
         }))
     }
 
-    pub fn redacts(&self) -> Option<&str> {
+    pub fn redaction_target(&self) -> Option<&str> {
+        if self.status == EventStatus::Redacted {
+            return Some(self.event_id.as_str());
+        }
         if self.event_type != "m.room.redaction" || self.status != EventStatus::Readable {
             return None;
         }

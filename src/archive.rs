@@ -163,7 +163,8 @@ pub struct RoomProgress {
 
 pub struct SyncCheckpoint<'a> {
     pub token: &'a str,
-    pub changes: Option<&'a BTreeMap<OwnedRoomId, Vec<Event>>>,
+    pub fresh: bool,
+    pub timeline: &'a BTreeMap<OwnedRoomId, Vec<Event>>,
     pub omitted: &'a BTreeSet<OwnedRoomId>,
 }
 
@@ -483,7 +484,7 @@ impl Archive {
                 "pending sync belongs to a different archive revision"
             );
             if let Some(sync) = sync {
-                self.retain_rooms_on_resume(&run, sync.omitted)?;
+                self.resume(&run, sync)?;
             }
             return Ok(run);
         }
@@ -504,7 +505,10 @@ impl Archive {
             "INSERT INTO runs (id, account, homeserver, started, base_run_id, full_scan, sync_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![run.id, self.account, self.homeserver, run.started, run.base_run_id, run.full_scan, run.sync_token],
         )?;
-        let changes = sync.as_ref().and_then(|sync| sync.changes);
+        let changes = sync
+            .as_ref()
+            .filter(|sync| !sync.fresh)
+            .map(|sync| sync.timeline);
         for room in inventory {
             let delta = changes.and_then(|changes| changes.get(&room.id));
             let omitted = sync
@@ -542,12 +546,14 @@ impl Archive {
             for (room, events) in changes {
                 delta::store(&tx, &run, room.as_str(), events)?;
             }
+        } else if let Some(sync) = sync {
+            stage_sync_redactions(&tx, &run, sync.timeline)?;
         }
         tx.commit()?;
         Ok(run)
     }
 
-    fn retain_rooms_on_resume(&mut self, run: &Run, omitted: &BTreeSet<OwnedRoomId>) -> Result<()> {
+    fn resume(&mut self, run: &Run, sync: SyncCheckpoint<'_>) -> Result<()> {
         let previous = self.published_snapshot()?;
         let tx = self.db.transaction()?;
         for entry in previous.iter().flat_map(|snapshot| &snapshot.rooms) {
@@ -564,13 +570,14 @@ impl Archive {
                 ],
             )?;
         }
-        for room in omitted {
+        for room in sync.omitted {
             tx.execute(
                 "UPDATE rooms SET check_history = 0, error = ?3
                  WHERE run_id = ?1 AND room_id = ?2 AND json_extract(info, '$.membership') IN ('joined','left')",
                 params![run.id, room.as_str(), OMITTED_ROOM],
             )?;
         }
+        stage_sync_redactions(&tx, run, sync.timeline)?;
         tx.commit()?;
         Ok(())
     }
@@ -819,6 +826,26 @@ impl Archive {
     }
 }
 
+fn stage_sync_redactions(
+    tx: &rusqlite::Transaction<'_>,
+    run: &Run,
+    timeline: &BTreeMap<OwnedRoomId, Vec<Event>>,
+) -> Result<()> {
+    let mut has_room =
+        tx.prepare("SELECT EXISTS(SELECT 1 FROM rooms WHERE run_id = ?1 AND room_id = ?2)")?;
+    for (room, events) in timeline {
+        let mut targets = events.iter().filter_map(Event::redaction_target).peekable();
+        if targets.peek().is_some()
+            && has_room.query_row(params![run.id, room.as_str()], |row| row.get::<_, bool>(0))?
+        {
+            for target in targets {
+                record_redaction(tx, &run.id, room.as_str(), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn store_event(tx: &rusqlite::Transaction<'_>, run: &str, room: &str, event: &Event) -> Result<()> {
     let id = event.event_id.as_str();
     tx.execute(
@@ -834,11 +861,11 @@ fn store_event(tx: &rusqlite::Transaction<'_>, run: &str, room: &str, event: &Ev
             serde_json::to_string(event)?,
         ],
     )?;
-    if event.status == EventStatus::Redacted {
-        return record_redaction(tx, run, room, id);
-    }
-    if let Some(target) = event.redacts() {
+    if let Some(target) = event.redaction_target() {
         record_redaction(tx, run, room, target)?;
+        if target == id {
+            return Ok(());
+        }
     }
     let redacted = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM redactions WHERE run_id = ?1 AND room_id = ?2 AND target = ?3)",

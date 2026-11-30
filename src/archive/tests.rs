@@ -171,7 +171,8 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
                 false,
                 Some(SyncCheckpoint {
                     token: &token,
-                    changes: Some(&changes),
+                    fresh: false,
+                    timeline: &changes,
                     omitted: &Default::default(),
                 }),
             )
@@ -212,7 +213,8 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
             false,
             Some(SyncCheckpoint {
                 token: "rename",
-                changes: Some(&changes),
+                fresh: false,
+                timeline: &changes,
                 omitted: &Default::default(),
             }),
         )
@@ -326,7 +328,8 @@ async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
                 false,
                 Some(SyncCheckpoint {
                     token: "prepared-token",
-                    changes: None,
+                    fresh: true,
+                    timeline: &Default::default(),
                     omitted: &Default::default(),
                 }),
             )
@@ -437,6 +440,105 @@ fn redaction_target_arriving_after_its_tombstone_is_never_published_readable() {
         .unwrap();
     assert_eq!(target.status, EventStatus::Redacted);
     assert!(target.body.is_empty());
+}
+
+#[test]
+fn resumed_export_applies_new_redactions_before_publishing() {
+    check_resumed_export_redactions(false);
+    check_resumed_export_redactions(true);
+}
+
+fn check_resumed_export_redactions(fresh: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!main:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let inline_target = message(&room, "$inline", 3);
+    let later = message(&room, "$later", 6);
+    let redaction = Event::from_raw(
+        &room.id,
+        json!({
+            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 4,
+            "type": "m.room.redaction", "content": {"redacts": "$new"}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let mut raw = inline_target.raw.clone();
+    raw["content"] = json!({});
+    raw["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+    let redacted_inline = Event::from_raw(&room.id, raw).unwrap().unwrap();
+
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let omitted = BTreeSet::new();
+    let baseline = archive
+        .start(
+            rooms,
+            false,
+            Some(SyncCheckpoint {
+                token: "s1",
+                fresh: true,
+                timeline: &Default::default(),
+                omitted: &omitted,
+            }),
+        )
+        .unwrap();
+    archive.commit_page(&baseline, &room.id, &[], None).unwrap();
+    finish(&mut archive, &baseline);
+    let changes = BTreeMap::from([(
+        room.id.clone(),
+        vec![message(&room, "$new", 2), inline_target],
+    )]);
+    let pending = archive
+        .start(
+            rooms,
+            false,
+            Some(SyncCheckpoint {
+                token: "s2",
+                fresh: false,
+                timeline: &changes,
+                omitted: &omitted,
+            }),
+        )
+        .unwrap();
+    archive.commit_page(&pending, &room.id, &[], None).unwrap();
+    drop(archive);
+
+    let later_id = later.event_id.clone();
+    let changes = BTreeMap::from([(room.id.clone(), vec![redaction, redacted_inline, later])]);
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    assert_eq!(archive.published_token().unwrap().as_deref(), Some("s1"));
+    let resumed = archive
+        .start(
+            rooms,
+            false,
+            Some(SyncCheckpoint {
+                token: "s3",
+                fresh,
+                timeline: &changes,
+                omitted: &omitted,
+            }),
+        )
+        .unwrap();
+    assert_eq!(resumed.id, pending.id);
+    assert!(archive.rooms(&resumed).unwrap()[0].done);
+    let published = finish(&mut archive, &resumed);
+    assert_eq!(archive.published_token().unwrap().as_deref(), Some("s2"));
+    published.rooms[0]
+        .visit_events(&root, |event| {
+            assert_eq!(event.status, EventStatus::Redacted);
+            assert_eq!(event.raw["content"], json!({}));
+            Ok(())
+        })
+        .unwrap();
+    let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+    for id in ["$new", "$inline"] {
+        let id = matrix_sdk::ruma::EventId::parse(id).unwrap();
+        let indexed = reader.message(&room.id, &id).unwrap().unwrap();
+        assert_eq!(indexed.status, EventStatus::Redacted);
+        assert!(indexed.body.is_empty());
+    }
+    assert!(reader.message(&room.id, &later_id).unwrap().is_none());
 }
 
 #[test]
@@ -667,7 +769,8 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
                 full,
                 Some(SyncCheckpoint {
                     token: "invite-test",
-                    changes: (!full).then_some(&changes),
+                    fresh: full,
+                    timeline: &changes,
                     omitted: &selection.omitted,
                 }),
             )
