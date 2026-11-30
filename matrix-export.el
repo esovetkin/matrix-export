@@ -69,6 +69,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 (defvar-local matrix-export--unread-reply-threads nil)
 (defvar-local matrix-export--context-bounds nil)
 (defvar-local matrix-export--context-entries nil)
+(defvar-local matrix-export--pending-selection nil)
 (defvar-local matrix-export--command nil)
 (defvar-local matrix-export--status "")
 
@@ -619,9 +620,15 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (matrix-export--reset-unread-replies)
   (setq tabulated-list-entries nil
         matrix-export--context-bounds nil
-        matrix-export--context-entries nil)
+        matrix-export--context-entries nil
+        matrix-export--pending-selection nil)
   (tabulated-list-print)
   (matrix-export--refresh-selection))
+
+(defun matrix-export--pending-selection-id ()
+  (when (and matrix-export--pending-selection
+             (= (cdr matrix-export--pending-selection) (point)))
+    (car matrix-export--pending-selection)))
 
 (defun matrix-export-refresh ()
   "Reload the current Matrix search and saved read and fold state."
@@ -630,6 +637,9 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
   (matrix-export--load-read-state t)
   (setq matrix-export--status " Searching…")
   (force-mode-line-update)
+  (setq matrix-export--pending-selection
+        (when-let* ((id (or (matrix-export--pending-selection-id) (tabulated-list-get-id))))
+          (cons id (point))))
   (let ((first t)
         (count 0)
         tail)
@@ -637,8 +647,10 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
      (append (list "search" "--stream" (concat "--query=" matrix-export--query))
              (when matrix-export--threaded (list "--threads")))
      (lambda (_)
-       (when first
-         (matrix-export--clear-results))
+       (cond (first (matrix-export--clear-results))
+             (matrix-export--pending-selection
+              (setq matrix-export--pending-selection nil)
+              (matrix-export--refresh-selection)))
        (matrix-export--result-status count nil))
      (lambda (rows)
        (when first
@@ -646,6 +658,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
          (matrix-export--reset-unread-replies))
        (let* ((entries (mapcar #'matrix-export--tabulated-row rows))
               (first-batch first)
+              (selected (matrix-export--pending-selection-id))
               (continued (matrix-export--index-unread-replies entries)))
          (if first
              (progn
@@ -662,7 +675,16 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
              (matrix-export--refresh-unread-rows ids)))
          (setq tail (last entries)
                count (+ count (length entries)))
-         (matrix-export--refresh-selection first-batch)
+         (let ((restored
+                (when selected
+                  (or (equal selected (tabulated-list-get-id))
+                      (when-let* ((entry (assoc selected entries))
+                                  (position (text-property-any (point-min) (point-max)
+                                                               'tabulated-list-id (car entry))))
+                        (goto-char position))))))
+           (setq matrix-export--pending-selection
+                 (when (and selected (not restored)) (cons selected (point))))
+           (matrix-export--refresh-selection (or first-batch restored)))
          (matrix-export--result-status count t)
          (when (and first-batch (get-buffer-window (current-buffer)))
            (redisplay))))
@@ -824,13 +846,15 @@ An empty query shows all messages."
   (force-mode-line-update))
 
 (defun matrix-export--follow-selection (&optional reload-preview)
-  (when (buffer-live-p matrix-export--preview)
-    (let ((id (tabulated-list-get-id)))
-      (with-current-buffer matrix-export--preview
-        (when (and (matrix-export--message-pane)
-                   (or (and reload-preview id)
-                       (not (equal id matrix-export--preview-id))))
-          (matrix-export--load-preview id))))))
+  (unless (matrix-export--pending-selection-id)
+    (setq matrix-export--pending-selection nil)
+    (when (buffer-live-p matrix-export--preview)
+      (let ((id (tabulated-list-get-id)))
+        (with-current-buffer matrix-export--preview
+          (when (and (matrix-export--message-pane)
+                     (or (and reload-preview id)
+                         (not (equal id matrix-export--preview-id))))
+            (matrix-export--load-preview id)))))))
 
 (defun matrix-export--row-range ()
   (when (tabulated-list-get-id)
@@ -866,6 +890,8 @@ An empty query shows all messages."
                  (with-current-buffer matrix-export--preview
                    (matrix-export--message-pane)))))
     (unless id (user-error "No message on this line"))
+    (unless (equal id (matrix-export--pending-selection-id))
+      (setq matrix-export--pending-selection nil))
     (unless (and pane (eq (window-frame pane) (selected-frame)))
       (let ((new-pane (split-window (selected-window) nil 'below)))
         (when pane
