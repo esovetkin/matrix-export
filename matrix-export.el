@@ -443,9 +443,9 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
       (set-buffer-modified-p nil)
       (matrix-export--refresh-selection))))
 
-(defun matrix-export--refresh-selection ()
+(defun matrix-export--refresh-selection (&optional reload-preview)
   (hl-line-highlight)
-  (matrix-export--follow-selection))
+  (matrix-export--follow-selection reload-preview))
 
 (defun matrix-export--row-group (&optional position)
   (let ((entry (tabulated-list-get-entry position)))
@@ -643,7 +643,7 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
              (matrix-export--refresh-unread-rows ids)))
          (setq tail (last entries)
                count (+ count (length entries)))
-         (matrix-export--refresh-selection)
+         (matrix-export--refresh-selection first-batch)
          (matrix-export--result-status count t)
          (when (and first-batch (get-buffer-window (current-buffer)))
            (redisplay))))
@@ -804,12 +804,13 @@ An empty query shows all messages."
     (matrix-export--cancel))
   (force-mode-line-update))
 
-(defun matrix-export--follow-selection ()
+(defun matrix-export--follow-selection (&optional reload-preview)
   (when (buffer-live-p matrix-export--preview)
     (let ((id (tabulated-list-get-id)))
       (with-current-buffer matrix-export--preview
         (when (and (matrix-export--message-pane)
-                   (not (equal id matrix-export--preview-id)))
+                   (or (and reload-preview id)
+                       (not (equal id matrix-export--preview-id))))
           (matrix-export--load-preview id))))))
 
 (defun matrix-export--row-range ()
@@ -1018,9 +1019,6 @@ An empty query shows all messages."
     (unless success
       (matrix-export--sync-notice title))
     (when (or success partial)
-      (when (buffer-live-p matrix-export--preview)
-        (with-current-buffer matrix-export--preview
-          (setq matrix-export--preview-id t)))
       (condition-case problem
           (matrix-export-refresh)
         (error (message "Matrix refresh failed: %s" (error-message-string problem)))))

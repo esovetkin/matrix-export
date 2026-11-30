@@ -463,6 +463,49 @@
             (should (equal (buffer-string) "[\"!room:example.test\",\"$new\"]\n"))))
       (delete-directory directory t))))
 
+(ert-deftest matrix-export-refresh-reloads-the-selected-preview-once ()
+  (let* ((directory (make-temp-file "matrix-preview-" t))
+         (matrix-export-read-state-file (expand-file-name "read.jsonl" directory))
+         (matrix-export-fold-state-file (expand-file-name "folds.jsonl" directory))
+         (matrix-export--read-state nil)
+         (matrix-export--fold-state nil)
+         (row '((room_id . "!room:example.test") (event_id . "$message")
+                (from . "Alice") (room . "Room") (thread . "old body")))
+         (id '("!room:example.test" . "$message"))
+         (body "old body")
+         (loads 0)
+         search-batch)
+    (unwind-protect
+        (save-window-excursion
+          (with-temp-buffer
+            (switch-to-buffer (current-buffer))
+            (matrix-export-search-mode)
+            (setq tabulated-list-entries (list (matrix-export--tabulated-row row)))
+            (tabulated-list-print)
+            (goto-char (point-min))
+            (cl-letf (((symbol-function 'matrix-export--request)
+                       (lambda (args done &optional batch _on-error)
+                         (if (equal (car args) "search")
+                             (setq search-batch batch)
+                           (cl-incf loads)
+                           (funcall done `((room . "Room")
+                                           (url . "https://matrix.to/#/!room:example.test/$message")
+                                           (body . ,body)))))))
+              (matrix-export-open-message)
+              (should (string-suffix-p body (with-current-buffer matrix-export--preview
+                                             (buffer-string))))
+              (setq body "edited body")
+              (matrix-export-refresh)
+              (funcall search-batch (list (cons (cons 'thread body) row)))
+              (should (equal (tabulated-list-get-id) id))
+              (should (string-suffix-p body (with-current-buffer matrix-export--preview
+                                             (buffer-string))))
+              (funcall search-batch
+                       '(((room_id . "!room:example.test") (event_id . "$next")
+                          (from . "Bob") (room . "Room") (thread . "Next"))))
+              (should (= loads 2)))))
+      (delete-directory directory t))))
+
 (ert-deftest matrix-export-preview-renders-the-referenced-message ()
   (with-temp-buffer
     (matrix-export-message-mode)
