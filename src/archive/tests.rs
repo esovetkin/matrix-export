@@ -440,6 +440,73 @@ fn redaction_target_arriving_after_its_tombstone_is_never_published_readable() {
 }
 
 #[test]
+fn full_rescans_preserve_known_redactions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().join("archive");
+    let room = info("!main:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
+    let target = message(&room, "$target", 2);
+    let redaction = Event::from_raw(
+        &room.id,
+        json!({
+            "event_id": "$redaction", "sender": ACCOUNT, "origin_server_ts": 5,
+            "type": "m.room.redaction", "content": {"redacts": "$target"}
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let run = archive.start(rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &room.id,
+            &[message(&room, "$target", 2), redaction],
+            None,
+        )
+        .unwrap();
+    let snapshot = finish(&mut archive, &run);
+
+    let check_redacted = |snapshot: &PublishedArchive| {
+        let reader = search::Reader::open(root, Some(ACCOUNT)).unwrap();
+        let indexed = reader.message(&room.id, &target.event_id).unwrap().unwrap();
+        assert_eq!(indexed.status, EventStatus::Redacted);
+        assert!(indexed.body.is_empty());
+        snapshot.rooms[0]
+            .visit_events(root, |event| {
+                if event.event_id == target.event_id {
+                    assert_eq!(event.status, EventStatus::Redacted);
+                    assert_eq!(event.raw["content"], json!({}));
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    check_redacted(&snapshot);
+
+    let replacement = message(&room, "$replacement", 3);
+    for event in [&target, &replacement, &target] {
+        let run = archive.start(rooms, true, None).unwrap();
+        archive
+            .commit_page(&run, &room.id, std::slice::from_ref(event), None)
+            .unwrap();
+        let snapshot = finish(&mut archive, &run);
+        assert_eq!(snapshot.rooms[0].events, 1);
+        if event.event_id == target.event_id {
+            check_redacted(&snapshot);
+        } else {
+            let reader = search::Reader::open(root, Some(ACCOUNT)).unwrap();
+            assert!(
+                reader
+                    .message(&room.id, &target.event_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn compaction_pruning_can_be_retried_after_interruption() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

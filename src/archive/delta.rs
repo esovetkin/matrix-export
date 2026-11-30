@@ -28,14 +28,14 @@ CREATE TEMP VIEW inherited_rooms AS
 SELECT run_id, room_id FROM staged_rooms WHERE inherits;
 
 CREATE TEMP VIEW pending_room_events AS
-SELECT r.run_id, e.room_id, e.event_id, e.timestamp, e.rank, e.record, 1 AS inherited
+SELECT r.run_id, e.room_id, e.event_id, e.timestamp, e.rank, e.record
 FROM inherited_rooms r JOIN events e ON e.run_id = 'current' AND e.room_id = r.room_id
 WHERE NOT EXISTS (
     SELECT 1 FROM events p WHERE p.run_id = r.run_id AND p.room_id = r.room_id
         AND p.event_id = e.event_id AND p.rank >= e.rank
 )
 UNION ALL
-SELECT p.run_id, p.room_id, p.event_id, p.timestamp, p.rank, p.record, r.inherits
+SELECT p.run_id, p.room_id, p.event_id, p.timestamp, p.rank, p.record
 FROM events p JOIN staged_rooms r USING (run_id, room_id)
 WHERE p.run_id <> 'current' AND (NOT r.inherits OR NOT EXISTS (
     SELECT 1 FROM events e WHERE e.run_id = 'current' AND e.room_id = p.room_id
@@ -50,7 +50,7 @@ SELECT run_id, room_id, event_id, timestamp,
 FROM (
     SELECT e.*, e.rank < 2 AND EXISTS (
         SELECT 1 FROM redactions t WHERE t.room_id = e.room_id AND t.target = e.event_id
-            AND (t.run_id = e.run_id OR (e.inherited AND t.run_id = 'current'))
+            AND t.run_id IN (e.run_id, 'current')
     ) AS redacted
     FROM pending_room_events e
 );
@@ -403,15 +403,11 @@ impl Archive {
             WHERE e.run_id = ?1 AND e.room_id = c.room_id AND e.event_id = c.event_id",
             [run],
         )?;
-        for table in ["events", "redactions"] {
-            tx.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE run_id = 'current'
-                AND room_id IN (SELECT room_id FROM removed_rooms)"
-                ),
-                [],
-            )?;
-        }
+        tx.execute(
+            "DELETE FROM events WHERE run_id = 'current'
+            AND room_id IN (SELECT room_id FROM removed_rooms)",
+            [],
+        )?;
         tx.execute("INSERT INTO events
             SELECT 'current', room_id, event_id, timestamp, rank, record FROM commit_events WHERE 1
             ON CONFLICT DO UPDATE SET timestamp = excluded.timestamp, rank = excluded.rank, record = excluded.record
