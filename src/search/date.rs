@@ -56,11 +56,17 @@ fn parse_endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> 
     }
     if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
         let millis = instant.timestamp_millis();
-        return if end {
-            millis.checked_add(if input.contains('.') { 1 } else { 1000 })
-        } else {
-            Some(millis)
-        };
+        if !end {
+            return Some(millis);
+        }
+        let digits = input.split_once('.').map_or(0, |(_, fraction)| {
+            fraction
+                .bytes()
+                .take(3)
+                .take_while(u8::is_ascii_digit)
+                .count()
+        });
+        return millis.checked_add(10_i64.pow(3 - digits as u32));
     }
 
     let input = input.replace('_', " ");
