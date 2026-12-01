@@ -1,8 +1,10 @@
 # matrix-export: xapian index of your matrix messages and an MCP server
 
-Export the accessible history of a Matrix account locally, index it with xapian index.
+Export the accessible history of a Matrix account locally and index it with the [xapian index](https://en.wikipedia.org/wiki/Xapian).
 
 It discovers joined rooms and discoverable rooms you've left, including DMs and group rooms. Each room file includes messages from all senders, including retained edits and thread replies.
+
+The tool includes matrix-search major mode for emacs, that can be used in a similar way notmuch works for mails.
 
 ## Install and run
 
