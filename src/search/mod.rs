@@ -198,7 +198,7 @@ fn rebuild(
     archive::private_dir(&directory)?;
     let result = build_generation(root, path, &directory, active, snapshot, interrupted);
     if result.is_ok() {
-        cleanup(path, active)?;
+        retire_generations(path, active);
     } else if pointer(path).is_ok_and(|current| current != Some(active)) {
         let _ = fs::remove_dir_all(&directory);
     }
@@ -288,7 +288,7 @@ pub(crate) fn cleanup_local(root: &Path) -> Result<()> {
 }
 
 fn cleanup(path: &Path, active: Pointer) -> Result<()> {
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(path).with_context(|| format!("listing {}", path.display()))? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(id) = name
@@ -301,15 +301,26 @@ fn cleanup(path: &Path, active: Pointer) -> Result<()> {
         if id == active.generation || !entry.file_type()?.is_dir() {
             continue;
         }
-        match File::open(entry.path().join("lease")) {
-            Ok(lease) if FileExt::try_lock_exclusive(&lease).is_ok() => {
-                fs::remove_dir_all(entry.path())?
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => fs::remove_dir_all(entry.path())?,
+        let directory = entry.path();
+        let remove = || {
+            fs::remove_dir_all(&directory)
+                .with_context(|| format!("removing retired generation {}", directory.display()))
+        };
+        match File::open(directory.join("lease")) {
+            Ok(lease) if FileExt::try_lock_exclusive(&lease).is_ok() => remove()?,
+            Err(error) if error.kind() == ErrorKind::NotFound => remove()?,
             _ => {}
         }
     }
     Ok(())
+}
+
+fn retire_generations(path: &Path, active: Pointer) {
+    if let Err(error) = cleanup(path, active) {
+        eprintln!(
+            "Warning: search index is current, but retired generation cleanup could not be completed: {error:#}"
+        );
+    }
 }
 
 fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>> {
@@ -349,7 +360,10 @@ pub fn ensure_current(
 ) -> Result<()> {
     let path = writer_root(archive.root())?;
     match index_for(archive.root(), snapshot)? {
-        Some(active) => cleanup(&path, active),
+        Some(active) => {
+            retire_generations(&path, active);
+            Ok(())
+        }
         None => rebuild(archive.root(), &path, snapshot, interrupted).map(|_| ()),
     }
 }
@@ -429,7 +443,8 @@ pub fn advance_to(
         validated_source(root, current)?;
         transaction.metadata(METADATA, &serde_json::to_vec(&Catalog::from(current))?)?;
         transaction.commit()?;
-        cleanup(&path, active)
+        retire_generations(&path, active);
+        Ok(())
     } else {
         ensure_current(archive, current, interrupted)
     }

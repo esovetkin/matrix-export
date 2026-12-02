@@ -382,6 +382,81 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
 }
 
 #[test]
+fn current_and_incremental_index_updates_tolerate_retirement_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let rooms = [room(&ROOM_ID, "Main", Membership::Joined)];
+    let run = archive.start(&rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[message(&ROOM_ID, "$original", 1, "original message")],
+            None,
+        )
+        .unwrap();
+    archive.publish(&run, None).unwrap();
+    let before = archive.published_snapshot().unwrap().unwrap();
+    ensure_current(&archive, &before, None).unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    let path = index_root(&root);
+    let old = generation(&path, reader.revision.generation);
+    rebuild(&root, &path, &before, None).unwrap();
+    assert!(old.is_dir());
+    assert_eq!(search_count(&reader, "original"), 1);
+    drop(reader);
+
+    let active = pointer(&path).unwrap().unwrap();
+    let revision = Reader::open(&root, None).unwrap().revision;
+    let permissions = fs::metadata(&old).unwrap().permissions();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o500)).unwrap();
+    let already_current = ensure_current(&archive, &before, None);
+    if old.exists() {
+        fs::set_permissions(&old, permissions.clone()).unwrap();
+    }
+    already_current.unwrap();
+    assert_eq!(pointer(&path).unwrap(), Some(active));
+    assert_eq!(Reader::open(&root, None).unwrap().revision, revision);
+
+    let run = archive.start(&rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[message(&ROOM_ID, "$new", 2, "new message")],
+            None,
+        )
+        .unwrap();
+    archive.publish(&run, None).unwrap();
+    let current = archive.published_snapshot().unwrap().unwrap();
+    assert!(Reader::open(&root, None).is_err());
+    if !old.exists() {
+        archive::private_dir(&old).unwrap();
+        fs::write(old.join("lease"), b"").unwrap();
+    }
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o500)).unwrap();
+    let updated = advance_to(&archive, Some(&before), &current, None);
+    if old.exists() {
+        fs::set_permissions(&old, permissions).unwrap();
+    }
+    updated.unwrap();
+    assert_eq!(pointer(&path).unwrap(), Some(active));
+    let reader = Reader::open(&root, None).unwrap();
+    assert!(reader.revision.same_generation(revision));
+    assert_ne!(reader.revision, revision);
+    assert_eq!(ids(&reader, &ROOM_ID), expected(&["$original", "$new"]));
+    assert_eq!(search_count(&reader, "new"), 1);
+
+    ensure_current(&archive, &current, None).unwrap();
+    assert!(!old.exists());
+    assert_eq!(pointer(&path).unwrap(), Some(active));
+    assert_eq!(Reader::open(&root, None).unwrap().revision, reader.revision);
+}
+
+#[test]
 fn published_deltas_match_rebuild_and_recover_after_interruption() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

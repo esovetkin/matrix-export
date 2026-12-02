@@ -592,6 +592,55 @@ fn compaction_succeeds_with_a_damaged_index_pointer() {
 }
 
 #[test]
+fn index_rebuild_succeeds_when_retired_generation_cannot_be_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    publish(&root, false);
+    let indexed = cli(&config, &["index", "rebuild"]);
+    let expected = cli(&config, &["search", "--query", "review plan"]);
+    let index = root.join("search");
+    let pointer = index.join("current.json");
+    let active: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    let old = index.join(format!(
+        "generation-{}",
+        active["generation"].as_str().unwrap()
+    ));
+    let permissions = fs::metadata(&old).unwrap().permissions();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = matrix_export(&config).args(["index", "rebuild"]).output();
+    let retained = old.exists();
+    if retained {
+        fs::set_permissions(&old, permissions).unwrap();
+    }
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, indexed);
+    if retained {
+        let warning = String::from_utf8(result.stderr).unwrap();
+        assert!(warning.contains("search index is current"), "{warning}");
+        assert!(warning.contains("retired generation cleanup"), "{warning}");
+        assert!(warning.contains(old.to_str().unwrap()), "{warning}");
+        assert!(warning.contains("Permission denied"), "{warning}");
+    }
+    let replacement: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    assert_ne!(active, replacement);
+    assert_eq!(
+        cli(&config, &["search", "--query", "review plan"]),
+        expected
+    );
+
+    assert_eq!(cli(&config, &["index", "rebuild"]), indexed);
+    assert!(!old.exists());
+    assert_eq!(
+        cli(&config, &["search", "--query", "review plan"]),
+        expected
+    );
+}
+
+#[test]
 fn thread_fallbacks_do_not_appear_as_explicit_replies() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
