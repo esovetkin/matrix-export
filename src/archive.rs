@@ -417,21 +417,23 @@ impl Archive {
         Ok(())
     }
     pub fn missing_threads(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<OwnedEventId>> {
-        let mut stmt = self.db.prepare(r#"WITH effective AS (
-            SELECT event_id,record FROM pending_events p WHERE p.room_id=?2
-                AND NOT EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id AND e.rank>p.rank)
-            UNION ALL SELECT e.event_id,e.record FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
-                WHERE e.room_id=?2 AND (NOT ?3 OR p.event_id IS NOT NULL)
-                AND (p.event_id IS NULL OR p.rank<e.rank)
+        let mut stmt = self.db.prepare(&format!(r#"WITH effective AS (
+            SELECT p.event_id,CASE WHEN e.rank>p.rank THEN e.record ELSE p.record END AS record,
+                coalesce(({pending_count}),({published_count})) AS thread_count
+                FROM pending_events p LEFT JOIN events e USING(room_id,event_id) WHERE p.room_id=?2
+            UNION ALL SELECT e.event_id,e.record,({published_count}) FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
+                WHERE e.room_id=?2 AND NOT ?3 AND p.event_id IS NULL
             ), visible AS (
-                SELECT event_id,record FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
+                SELECT event_id,record,thread_count FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
                 AND NOT EXISTS(SELECT 1 FROM redactions WHERE room_id=?2 AND target=e.event_id)
             ), replies AS (
                 SELECT json_extract(record,'$.raw.content."m.relates_to".event_id') root,count(*) total FROM visible
                 WHERE json_extract(record,'$.raw.content."m.relates_to".rel_type')='m.thread' GROUP BY root
             ) SELECT e.event_id FROM visible e LEFT JOIN replies r ON e.event_id=r.root
             WHERE EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)
-                AND json_extract(e.record,'$.raw.unsigned."m.relations"."m.thread".count')>coalesce(r.total,0) ORDER BY e.event_id"#)?;
+                AND e.thread_count>coalesce(r.total,0) ORDER BY e.event_id"#,
+            pending_count=storage::thread_count("p.record"),
+            published_count=storage::thread_count("e.record")))?;
         let mut rows = stmt.query(params![run.id, id.as_str(), run.full_scan])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {

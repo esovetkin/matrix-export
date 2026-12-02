@@ -362,6 +362,33 @@ pub struct Publication {
     pub event_rooms: Vec<String>,
 }
 
+const THREAD_COUNT: &str = r#"$.raw.unsigned."m.relations"."m.thread".count"#;
+
+pub(super) fn thread_count(record: &str) -> String {
+    let count = format!("json_extract({record},'{THREAD_COUNT}')");
+    format!(
+        "CASE WHEN json_type({record},'{THREAD_COUNT}')='integer' AND typeof({count})='integer' AND {count}>=0 THEN {count} END"
+    )
+}
+
+fn merged_record(previous: &str, latest: &str) -> String {
+    let old_count = thread_count(&format!("{previous}.record"));
+    let new_count = thread_count(&format!("{latest}.record"));
+    let with_count = |source: &str, count: &str| {
+        format!(
+            "json_patch({source}.record,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',{count}))))))"
+        )
+    };
+    format!(
+        "CASE WHEN {latest}.record IS NOT NULL AND ({previous}.record IS NULL OR {latest}.rank>={previous}.rank)
+            THEN CASE WHEN ({new_count}) IS NULL AND ({old_count}) IS NOT NULL THEN {} ELSE {latest}.record END
+            ELSE CASE WHEN ({new_count}) IS NOT NULL AND ({old_count}) IS NOT ({new_count}) THEN {} ELSE {previous}.record END
+        END",
+        with_count(latest, &old_count),
+        with_count(previous, &new_count)
+    )
+}
+
 pub fn publish(
     db: &mut Connection,
     run_id: Uuid,
@@ -378,7 +405,7 @@ pub fn publish(
         base == previous.revision.map(|id| id.to_string()),
         "pending run has a different base revision"
     );
-    tx.execute_batch("
+    tx.execute_batch(&format!("
         CREATE TEMP TABLE inherited(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT INTO inherited SELECT r.room_id FROM pending_rooms r JOIN pending_run p USING(run_id)
         WHERE p.full_scan=0 OR r.error IS NOT NULL OR r.done=0
@@ -398,8 +425,7 @@ pub fn publish(
                      THEN p.timestamp ELSE e.timestamp END AS timestamp,
                 CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
                      THEN p.rank ELSE e.rank END AS rank,
-                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
-                     THEN p.record ELSE e.record END AS record
+                {record} AS record
             FROM candidate_ids c LEFT JOIN pending_events p USING(room_id,event_id)
             LEFT JOIN inherited i USING(room_id)
             LEFT JOIN events e ON e.room_id=c.room_id AND e.event_id=c.event_id AND
@@ -411,7 +437,7 @@ pub fn publish(
         ), effective AS (
             SELECT room_id,event_id,timestamp,
                 CASE WHEN redact AND rank<2 THEN 2 ELSE rank END AS rank,
-                CASE WHEN redact AND rank<2 THEN json_set(record,'$.status','redacted','$.raw.content',json('{}')) ELSE record END AS record
+                CASE WHEN redact AND rank<2 THEN json_set(record,'$.status','redacted','$.raw.content',json('{{}}')) ELSE record END AS record
             FROM redacted
         )
         SELECT f.* FROM effective f LEFT JOIN events e USING(room_id,event_id)
@@ -440,7 +466,7 @@ pub fn publish(
             WHEN events=0 THEN 'empty'
             ELSE 'complete' END
             WHERE room_id IN (SELECT room_id FROM changed_rooms);
-    ")?;
+    ", record=merged_record("e", "p")))?;
     let changed_rooms = {
         let mut stmt = tx.prepare("SELECT room_id FROM changed_rooms ORDER BY room_id")?;
         stmt.query_map([], |r| r.get(0))?
@@ -480,6 +506,20 @@ pub fn publish(
 }
 
 pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()> {
+    let mut upsert = db.prepare_cached(&format!(
+        "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(room_id,event_id) DO UPDATE SET
+            timestamp=CASE WHEN excluded.rank>=pending_events.rank THEN excluded.timestamp ELSE pending_events.timestamp END,
+            rank=max(excluded.rank,pending_events.rank),record={}",
+        merged_record("pending_events", "excluded")
+    ))?;
+    let mut discard_unchanged = db.prepare_cached(&format!(
+        "DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
+        AND (SELECT full_scan FROM pending_run)=0
+        AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
+            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND e.record=({}))",
+        merged_record("e", "p")
+    ))?;
     for event in events {
         ensure!(
             event.room_id.as_str() == room,
@@ -492,12 +532,13 @@ pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()>
         } else {
             serde_json::to_string(event)?
         };
-        db.execute(
-            "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,?5)
-            ON CONFLICT(room_id,event_id) DO UPDATE SET timestamp=excluded.timestamp,rank=excluded.rank,record=excluded.record
-            WHERE excluded.rank>=pending_events.rank",
-            params![room,event.event_id.as_str(),event.origin_server_ts,event.status as i32,record],
-        )?;
+        upsert.execute(params![
+            room,
+            event.event_id.as_str(),
+            event.origin_server_ts,
+            event.status as i32,
+            record
+        ])?;
         if let Some(target) = event.redaction_target() {
             stage_redaction(db, room, target)?;
         }
@@ -507,11 +548,7 @@ pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()>
             AND EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?1 AND target=?2)",
             params![room,event.event_id.as_str()],
         )?;
-        db.execute("DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
-            AND (SELECT full_scan FROM pending_run)=0
-            AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
-                AND (e.rank>p.rank OR (e.rank=p.rank AND e.record=p.record AND e.timestamp=p.timestamp)))",
-            params![room,event.event_id.as_str()])?;
+        discard_unchanged.execute(params![room, event.event_id.as_str()])?;
     }
     Ok(())
 }

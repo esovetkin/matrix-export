@@ -423,6 +423,159 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
 }
 
 #[test]
+fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
+    for full_scan in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let room = info("!thread:example.test");
+        let rooms = std::slice::from_ref(&room);
+        let count_path = "/unsigned/m.relations/m.thread/count";
+        let parent = |count, encrypted: bool| {
+            let mut event = message(&room, "$root", 1);
+            event.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":count}}});
+            if encrypted {
+                event.raw["type"] = json!("m.room.encrypted");
+                event.raw["content"] = json!({"ciphertext":"fixture"});
+            }
+            Event::from_raw(&room.id, event.raw).unwrap().unwrap()
+        };
+        let reply = |id, timestamp| {
+            let mut event = message(&room, id, timestamp);
+            event.raw["content"]["m.relates_to"] =
+                json!({"rel_type":"m.thread","event_id":"$root"});
+            event
+        };
+        let root_id = matrix_sdk::ruma::event_id!("$root");
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let run = archive.start(rooms, false, None).unwrap();
+        archive
+            .commit_page(&run, &room.id, &[parent(1, false), reply("$one", 2)], None)
+            .unwrap();
+        let initial = finish(&mut archive, &run);
+
+        let run = archive.start(rooms, full_scan, None).unwrap();
+        archive
+            .commit_page(&run, &room.id, &[parent(2, true), reply("$one", 2)], None)
+            .unwrap();
+        drop(archive);
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let run = archive.start(rooms, full_scan, None).unwrap();
+        assert_eq!(archive.missing_threads(&run, &room.id).unwrap(), [root_id]);
+        archive
+            .commit_thread(&run, &room.id, &[reply("$two", 3)])
+            .unwrap();
+        assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+        let increased = finish(&mut archive, &run);
+        assert_ne!(initial.run_id, increased.run_id);
+        assert_eq!(increased.rooms[0].events, 3);
+        assert_eq!(increased.rooms[0].status, "complete");
+        let stored = increased
+            .reader()
+            .event(&room.id, root_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, EventStatus::Readable);
+        assert_eq!(stored.raw.pointer(count_path), Some(&json!(2)));
+        assert_eq!(stored.raw["content"]["body"], "$root");
+        let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+        assert_eq!(
+            reader.message(&room.id, root_id).unwrap().unwrap().body,
+            "$root"
+        );
+        drop(reader);
+
+        let run = archive.start(rooms, full_scan, None).unwrap();
+        let mut events = vec![parent(1, true), reply("$one", 2)];
+        if !full_scan {
+            let mut redacted = reply("$two", 3);
+            redacted.status = EventStatus::Redacted;
+            events.push(redacted);
+        }
+        archive.commit_page(&run, &room.id, &events, None).unwrap();
+        assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+        let decreased = finish(&mut archive, &run);
+        assert_ne!(increased.run_id, decreased.run_id);
+        assert_eq!(decreased.rooms[0].status, "complete");
+        assert_eq!(decreased.rooms[0].undecryptable, 0);
+        assert_eq!(decreased.rooms[0].events, if full_scan { 2 } else { 3 });
+        let stored = decreased
+            .reader()
+            .event(&room.id, root_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, EventStatus::Readable);
+        assert_eq!(stored.raw.pointer(count_path), Some(&json!(1)));
+        assert_eq!(stored.raw["content"]["body"], "$root");
+        let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+        assert_eq!(
+            reader.message(&room.id, root_id).unwrap().unwrap().body,
+            "$root"
+        );
+        drop(reader);
+
+        let run = archive.start(rooms, full_scan, None).unwrap();
+        let mut no_count = parent(0, true);
+        no_count.raw.as_object_mut().unwrap().remove("unsigned");
+        archive
+            .commit_page(&run, &room.id, &[no_count, reply("$one", 2)], None)
+            .unwrap();
+        assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+        assert!(decreased.same_source(&finish(&mut archive, &run)));
+    }
+}
+
+#[test]
+fn thread_count_updates_survive_multiple_pending_representations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!thread:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let root_id = matrix_sdk::ruma::event_id!("$root");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive.start(rooms, false, None).unwrap();
+    let parent = |count: serde_json::Value, encrypted: bool| {
+        let mut event = message(&room, "$root", 1);
+        event.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":count}}});
+        if encrypted {
+            event.raw["type"] = json!("m.room.encrypted");
+            event.raw["content"] = json!({"ciphertext":"fixture"});
+        }
+        Event::from_raw(&room.id, event.raw).unwrap().unwrap()
+    };
+    archive
+        .commit_page(&run, &room.id, &[parent(json!(0), false)], Some("next"))
+        .unwrap();
+    assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+    archive
+        .commit_page(&run, &room.id, &[parent(json!(2), true)], None)
+        .unwrap();
+    assert_eq!(archive.missing_threads(&run, &room.id).unwrap(), [root_id]);
+    for invalid in [json!(null), json!(-1), json!("0"), json!(false), json!(0.5)] {
+        archive
+            .commit_thread(&run, &room.id, &[parent(invalid, true)])
+            .unwrap();
+        assert_eq!(archive.missing_threads(&run, &room.id).unwrap(), [root_id]);
+    }
+    archive
+        .commit_thread(&run, &room.id, &[message(&room, "$root", 1)])
+        .unwrap();
+    assert_eq!(archive.missing_threads(&run, &room.id).unwrap(), [root_id]);
+    archive
+        .commit_thread(&run, &room.id, &[parent(json!(0), true)])
+        .unwrap();
+    assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+    let snapshot = finish(&mut archive, &run);
+    let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+    assert_eq!(stored.status, EventStatus::Readable);
+    assert_eq!(stored.raw["content"]["body"], "$root");
+    assert_eq!(
+        stored.raw.pointer("/unsigned/m.relations/m.thread/count"),
+        Some(&json!(0))
+    );
+    assert_eq!(snapshot.rooms[0].status, "complete");
+}
+
+#[test]
 fn full_rescans_preserve_known_redactions() {
     let temp = tempfile::tempdir().unwrap();
     let root = &temp.path().join("archive");
