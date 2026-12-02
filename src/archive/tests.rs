@@ -535,7 +535,9 @@ fn thread_count_updates_survive_multiple_pending_representations() {
     let run = archive.start(rooms, false, None).unwrap();
     let parent = |count: serde_json::Value, encrypted: bool| {
         let mut event = message(&room, "$root", 1);
-        event.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":count}}});
+        event.raw["unsigned"] = json!({"m.relations":{"m.thread":{
+            "count":count,"latest_event":{"event_id":"$bundled","content":{"body":"not an archived reply"}}
+        }}});
         if encrypted {
             event.raw["type"] = json!("m.room.encrypted");
             event.raw["content"] = json!({"ciphertext":"fixture"});
@@ -569,10 +571,224 @@ fn thread_count_updates_survive_multiple_pending_representations() {
     assert_eq!(stored.status, EventStatus::Readable);
     assert_eq!(stored.raw["content"]["body"], "$root");
     assert_eq!(
-        stored.raw.pointer("/unsigned/m.relations/m.thread/count"),
-        Some(&json!(0))
+        stored.raw.pointer("/unsigned/m.relations/m.thread"),
+        Some(&json!({"count":0}))
     );
     assert_eq!(snapshot.rooms[0].status, "complete");
+}
+
+#[test]
+fn redacting_bundled_thread_replies_drops_embedded_bodies() {
+    for (full_scan, observe_root) in [(false, true), (true, true), (false, false), (true, false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let room = info("!thread:example.test");
+        let rooms = std::slice::from_ref(&room);
+        let root_id = matrix_sdk::ruma::event_id!("$root");
+        let removed_id = matrix_sdk::ruma::event_id!("$removed");
+        let bundle_path = "/unsigned/m.relations/m.thread";
+        let reply = |id, timestamp| {
+            let mut event = message(&room, id, timestamp);
+            event.raw["content"]["m.relates_to"] =
+                json!({"rel_type":"m.thread","event_id":"$root"});
+            event
+        };
+        let removed = || {
+            let mut event = reply("$removed", 3);
+            event.raw["content"]["body"] = json!("obsolete bundled plaintext");
+            event
+        };
+        let parent = |count, latest: Event, encrypted: bool| {
+            let mut raw = message(&room, "$root", 1).raw;
+            raw["unsigned"] = json!({
+                "age": 42,
+                "m.relations": {
+                    "m.thread": {"count":count,"latest_event":latest.raw,"current_user_participated":true},
+                    "m.annotation": {"chunk":[]}
+                }
+            });
+            if encrypted {
+                raw["type"] = json!("m.room.encrypted");
+                raw["content"] = json!({"ciphertext":"fixture"});
+            }
+            Event::from_raw(&room.id, raw).unwrap().unwrap()
+        };
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let run = archive.start(rooms, false, None).unwrap();
+        let old_root = parent(2, removed(), false);
+        archive
+            .commit_page(
+                &run,
+                &room.id,
+                &[parent(2, removed(), false), reply("$one", 2), removed()],
+                None,
+            )
+            .unwrap();
+        let initial = finish(&mut archive, &run);
+        let stored = initial.reader().event(&room.id, root_id).unwrap().unwrap();
+        assert_eq!(stored.raw.pointer(bundle_path), Some(&json!({"count":2})));
+        assert_eq!(stored.raw["unsigned"]["age"], 42);
+        assert_eq!(
+            stored.raw["unsigned"]["m.relations"]["m.annotation"],
+            json!({"chunk":[]})
+        );
+        drop(initial);
+
+        // Simulate an archive written by an earlier exporter.
+        archive
+            .db
+            .execute(
+                "UPDATE events SET record=?1 WHERE room_id=?2 AND event_id=?3",
+                params![
+                    serde_json::to_string(&old_root).unwrap(),
+                    room.id.as_str(),
+                    root_id.as_str()
+                ],
+            )
+            .unwrap();
+
+        let redaction = Event::from_raw(
+            &room.id,
+            json!({
+                "event_id":"$redaction","origin_server_ts":4,"sender":ACCOUNT,
+                "type":"m.room.redaction","content":{"redacts":removed_id.as_str()}
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let run = archive.start(rooms, full_scan, None).unwrap();
+        let mut events = vec![reply("$one", 2), redaction];
+        if observe_root {
+            events.push(parent(1, reply("$one", 2), true));
+        }
+        archive.commit_page(&run, &room.id, &events, None).unwrap();
+        if observe_root {
+            assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+        } else {
+            archive
+                .room_error(&run, &room.id, "thread history unavailable")
+                .unwrap();
+        }
+        let snapshot = finish(&mut archive, &run);
+        assert_eq!(snapshot.rooms[0].undecryptable, 0);
+        assert_eq!(
+            snapshot.rooms[0].status,
+            if observe_root { "complete" } else { "partial" }
+        );
+        let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+        assert_eq!(stored.status, EventStatus::Readable);
+        assert_eq!(stored.raw["content"]["body"], "$root");
+        assert_eq!(
+            stored.raw.pointer(bundle_path),
+            Some(&json!({"count": if observe_root { 1 } else { 2 }}))
+        );
+        assert!(
+            !serde_json::to_string(&event_values(&snapshot, &room))
+                .unwrap()
+                .contains("obsolete bundled plaintext")
+        );
+        let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+        assert_eq!(
+            reader.message(&room.id, root_id).unwrap().unwrap().body,
+            "$root"
+        );
+        if full_scan && observe_root {
+            assert!(
+                snapshot
+                    .reader()
+                    .event(&room.id, removed_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(reader.message(&room.id, removed_id).unwrap().is_none());
+        } else {
+            let removed = snapshot
+                .reader()
+                .event(&room.id, removed_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(removed.status, EventStatus::Redacted);
+            assert_eq!(removed.raw["content"], json!({}));
+            let indexed = reader.message(&room.id, removed_id).unwrap().unwrap();
+            assert_eq!(indexed.status, EventStatus::Redacted);
+            assert!(indexed.body.is_empty());
+        }
+        snapshot.reader().validate_all().unwrap();
+    }
+}
+
+#[test]
+fn sync_timeline_and_replayed_pages_keep_only_valid_thread_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!thread:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let parent = |count: serde_json::Value, body: &str| {
+        let mut event = message(&room, "$root", 1);
+        event.raw["unsigned"] = json!({"m.relations":{"m.thread":{
+            "count":count,"latest_event":{"event_id":"$bundled","content":{"body":body}}
+        }}});
+        event
+    };
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let timeline = BTreeMap::from([(room.id.clone(), vec![parent(json!(0), "discard this body")])]);
+    let run = archive
+        .start(
+            rooms,
+            false,
+            Some(SyncCheckpoint {
+                token: "first",
+                fresh: false,
+                timeline: &timeline,
+                omitted: &Default::default(),
+            }),
+        )
+        .unwrap();
+    let saved: String = archive
+        .db
+        .query_row("SELECT sync_events FROM pending_rooms", [], |r| r.get(0))
+        .unwrap();
+    assert!(!saved.contains("discard this body"));
+    archive.reset_room(&run, &room.id).unwrap();
+    archive.commit_page(&run, &room.id, &[], None).unwrap();
+    let initial = finish(&mut archive, &run);
+    let id = matrix_sdk::ruma::event_id!("$root");
+    let bundle = "/unsigned/m.relations/m.thread";
+    assert_eq!(
+        initial
+            .reader()
+            .event(&room.id, id)
+            .unwrap()
+            .unwrap()
+            .raw
+            .pointer(bundle),
+        Some(&json!({"count":0}))
+    );
+    let run = archive.start(rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &room.id,
+            &[parent(json!(0), "different bundled body")],
+            None,
+        )
+        .unwrap();
+    assert!(initial.same_source(&finish(&mut archive, &run)));
+
+    let run = archive.start(rooms, false, None).unwrap();
+    let mut invalid = parent(json!(-1), "invalid aggregate body");
+    invalid.event_id = matrix_sdk::ruma::EventId::parse("$invalid").unwrap();
+    invalid.raw["event_id"] = json!("$invalid");
+    archive
+        .commit_page(&run, &room.id, &[invalid], None)
+        .unwrap();
+    let snapshot = finish(&mut archive, &run);
+    let stored = snapshot
+        .reader()
+        .event(&room.id, matrix_sdk::ruma::event_id!("$invalid"))
+        .unwrap()
+        .unwrap();
+    assert!(stored.raw.pointer(bundle).is_none());
 }
 
 #[test]

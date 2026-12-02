@@ -339,7 +339,8 @@ impl Archive {
             let check_history = room.membership.accessible() && !omitted && (changes.is_none() || delta.is_some() ||
                 !tx.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id=?1 AND done=1 AND error IS NULL AND json_extract(info,'$.membership')=?2)", params![room.id.as_str(),room.membership.as_str()], |r| r.get::<_,bool>(0))?);
             let events = delta.map_or(&[][..], Vec::as_slice);
-            tx.execute("INSERT INTO pending_rooms(room_id,run_id,info,done,check_history,sync_events,error) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![room.id.as_str(),run.id,serde_json::to_string(room)?,room.membership.accessible() && !check_history && !omitted,check_history,serde_json::to_string(events)?,error])?;
+            tx.execute(&format!("INSERT INTO pending_rooms(room_id,run_id,info,done,check_history,sync_events,error) VALUES(?1,?2,?3,?4,?5,(SELECT json_group_array(json({})) FROM json_each(?6)),?7)",
+                storage::normalize_thread_bundle("value")), params![room.id.as_str(),run.id,serde_json::to_string(room)?,room.membership.accessible() && !check_history && !omitted,check_history,serde_json::to_string(events)?,error])?;
             storage::stage_events(&tx, room.id.as_str(), events)?;
         }
         if let Some(sync) = sync {

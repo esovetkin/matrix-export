@@ -397,12 +397,22 @@ pub struct Publication {
     pub event_rooms: Vec<String>,
 }
 
+const THREAD_BUNDLE: &str = r#"$.raw.unsigned."m.relations"."m.thread""#;
 const THREAD_COUNT: &str = r#"$.raw.unsigned."m.relations"."m.thread".count"#;
 
 pub(super) fn thread_count(record: &str) -> String {
     let count = format!("json_extract({record},'{THREAD_COUNT}')");
     format!(
         "CASE WHEN json_type({record},'{THREAD_COUNT}')='integer' AND typeof({count})='integer' AND {count}>=0 THEN {count} END"
+    )
+}
+
+pub(super) fn normalize_thread_bundle(record: &str) -> String {
+    let count = thread_count(record);
+    format!(
+        "CASE WHEN json_type({record},'{THREAD_BUNDLE}') IS NULL THEN {record}
+            WHEN ({count}) IS NULL THEN json_remove({record},'{THREAD_BUNDLE}')
+            ELSE json_set({record},'{THREAD_BUNDLE}',json_object('count',({count}))) END"
     )
 }
 
@@ -452,6 +462,8 @@ pub fn publish(
         INSERT OR IGNORE INTO candidate_ids SELECT room_id,target FROM pending_redactions;
         INSERT OR IGNORE INTO candidate_ids SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
             WHERE NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
+        INSERT OR IGNORE INTO candidate_ids SELECT room_id,event_id FROM events
+            WHERE record IS NOT ({normalize});
         CREATE TEMP TABLE changed_events(room_id TEXT,event_id TEXT,timestamp INTEGER,rank INTEGER,record TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
         INSERT INTO changed_events
         WITH selected AS (
@@ -474,8 +486,10 @@ pub fn publish(
                 CASE WHEN redact AND rank<2 THEN 2 ELSE rank END AS rank,
                 CASE WHEN redact AND rank<2 THEN json_set(record,'$.status','redacted','$.raw.content',json('{{}}')) ELSE record END AS record
             FROM redacted
+        ), normalized AS (
+            SELECT room_id,event_id,timestamp,rank,({normalize}) AS record FROM effective
         )
-        SELECT f.* FROM effective f LEFT JOIN events e USING(room_id,event_id)
+        SELECT f.* FROM normalized f LEFT JOIN events e USING(room_id,event_id)
         WHERE f.timestamp IS NOT e.timestamp OR f.rank IS NOT e.rank OR f.record IS NOT e.record;
         CREATE TEMP TABLE changed_rooms(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT OR IGNORE INTO changed_rooms SELECT room_id FROM changed_events;
@@ -501,7 +515,7 @@ pub fn publish(
             WHEN events=0 THEN 'empty'
             ELSE 'complete' END
             WHERE room_id IN (SELECT room_id FROM changed_rooms);
-    ", record=merged_record("e", "p")))?;
+    ", record=merged_record("e", "p"), normalize=normalize_thread_bundle("record")))?;
     let changed_rooms = {
         let mut stmt = tx.prepare("SELECT room_id FROM changed_rooms ORDER BY room_id")?;
         stmt.query_map([], |r| r.get(0))?
@@ -542,11 +556,12 @@ pub fn publish(
 
 pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()> {
     let mut upsert = db.prepare_cached(&format!(
-        "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,?5)
+        "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,({normalize}))
         ON CONFLICT(room_id,event_id) DO UPDATE SET
             timestamp=CASE WHEN excluded.rank>=pending_events.rank THEN excluded.timestamp ELSE pending_events.timestamp END,
-            rank=max(excluded.rank,pending_events.rank),record={}",
-        merged_record("pending_events", "excluded")
+            rank=max(excluded.rank,pending_events.rank),record={merged}",
+        normalize=normalize_thread_bundle("?5"),
+        merged=merged_record("pending_events", "excluded")
     ))?;
     let mut discard_unchanged = db.prepare_cached(&format!(
         "DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
