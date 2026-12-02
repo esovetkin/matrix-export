@@ -158,6 +158,146 @@ fn previous_index_version_requires_a_rebuild() {
 }
 
 #[test]
+fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_content() {
+    use matrix_sdk::ruma::event_id;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let rooms = [room(&ROOM_ID, "Main", Membership::Joined)];
+    let root_id = event_id!("$root");
+    let reply_id = event_id!("$reply");
+    let encrypted = |id, when, kind, target| {
+        event(
+            &ROOM_ID,
+            id,
+            when,
+            "m.room.encrypted",
+            json!({
+                "ciphertext": "fixtureciphertext",
+                "body": "untrustedbody",
+                "msgtype":"m.file",
+                "filename":"untrustedfilename",
+                "m.new_content":{"msgtype":"m.text","body":"untrustededit"},
+                "m.relates_to":{"rel_type":kind,"event_id":target,"m.in_reply_to":{"event_id":"$root"}}
+            }),
+        )
+    };
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
+    let mut parent = message(&ROOM_ID, "$root", 1, "unique root phrase");
+    parent.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":1}}});
+    let mut redacted = encrypted("$redacted", 6, "m.thread", "$root");
+    redacted.status = EventStatus::Redacted;
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[
+                parent,
+                encrypted("$reply", 2, "m.thread", "$root"),
+                encrypted("$edit", 3, "m.replace", "$root"),
+                encrypted("$self", 4, "m.thread", "$self"),
+                encrypted("$invalid", 5, "m.thread", "not-an-event-id"),
+                redacted,
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(archive.missing_threads(&run, &ROOM_ID).unwrap().is_empty());
+    archive.publish(&run, None).unwrap();
+    let before = archive.published_snapshot().unwrap().unwrap();
+    assert_eq!(before.rooms[0].undecryptable, 4);
+    ensure_current(&archive, &before, None).unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    assert_eq!(reader.thread_size(&ROOM_ID, root_id).unwrap(), 2);
+    let parent = reader.message(&ROOM_ID, root_id).unwrap().unwrap();
+    assert_eq!(parent.thread.as_deref(), Some(root_id));
+    assert_eq!(parent.body, "unique root phrase");
+    assert!(!parent.edited);
+    let (replies, more) = reader.timeline(&ROOM_ID, Some(root_id), None).unwrap();
+    assert!(!more);
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert_eq!(reply.event_id, reply_id);
+    assert_eq!(reply.status, EventStatus::Undecryptable);
+    assert_eq!(reply.thread.as_deref(), Some(root_id));
+    assert!(reply.body.is_empty());
+    for id in ["$reply", "$edit", "$self", "$invalid", "$redacted"] {
+        let message = reader
+            .message(&ROOM_ID, EventId::parse(id).unwrap().as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message.thread.as_deref(),
+            (id == "$reply").then_some(root_id)
+        );
+        assert!(message.body.is_empty());
+        assert!(message.reply_to.is_none());
+        assert!(message.attachment_name.is_none());
+        assert!(!message.attachment && !message.edited);
+    }
+    assert_eq!(
+        search_count(
+            &reader,
+            "untrustedbody OR fixtureciphertext OR untrustededit"
+        ),
+        0
+    );
+    assert_eq!(search_count(&reader, "attachment:untrustedfilename"), 0);
+    let original_revision = reader.revision;
+    drop(reader);
+
+    let run = archive.start(&rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[related("$reply", 2, "m.thread", "$root", "now readable")],
+            None,
+        )
+        .unwrap();
+    archive.publish(&run, None).unwrap();
+    let after = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, Some(&before), &after, None).unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    assert!(reader.revision.same_generation(original_revision));
+    assert_eq!(reader.thread_size(&ROOM_ID, root_id).unwrap(), 2);
+    let (replies, _) = reader.timeline(&ROOM_ID, Some(root_id), None).unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].event_id, reply_id);
+    assert_eq!(replies[0].status, EventStatus::Readable);
+    assert_eq!(replies[0].body, "now readable");
+    assert_eq!(replies[0].thread.as_deref(), Some(root_id));
+    assert_eq!(search_count(&reader, "now readable"), 1);
+    drop(reader);
+
+    let run = archive.start(&rooms, false, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[redaction("$remove-reply", "$reply")],
+            None,
+        )
+        .unwrap();
+    archive.publish(&run, None).unwrap();
+    let current = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, Some(&after), &current, None).unwrap();
+    let reader = Reader::open(&root, None).unwrap();
+    let removed = reader.message(&ROOM_ID, reply_id).unwrap().unwrap();
+    assert_eq!(removed.status, EventStatus::Redacted);
+    assert!(removed.thread.is_none());
+    assert!(removed.body.is_empty());
+    assert!(
+        reader
+            .timeline(&ROOM_ID, Some(root_id), None)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
 fn search_filters_by_room_display_name_id_and_date_across_batches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

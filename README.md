@@ -68,11 +68,11 @@ matrix-export search --query 'date:"yesterday"'
 matrix-export message --room='!room:example.org' --event='$event'
 ```
 
-These commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt.
+These commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt. Encrypted placeholders appear in threads when a valid thread relationship is visible in the encrypted event's metadata; that relationship is not authenticated decrypted content, and no encrypted body, edit, attachment or explicit reply preview is inferred from it.
 
 The Xapian index is stored under `<output>/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive. Failure to remove retired index generations after a successful build or update produces a warning without invalidating the current index.
 
-Search requires index format v4. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
+Search requires index format v6. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
 
 ## Search from an agent with MCP
 

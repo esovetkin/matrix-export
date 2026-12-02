@@ -146,6 +146,16 @@ fn relation(content: &Value) -> Option<Relation<'_>> {
     })
 }
 
+fn thread_root(event: &Event) -> Option<OwnedEventId> {
+    if event.status != EventStatus::Readable
+        && !(event.status == EventStatus::Undecryptable && event.event_type == "m.room.encrypted")
+    {
+        return None;
+    }
+    let relation = relation(&event.raw["content"])?;
+    (relation.kind == "m.thread" && relation.target != event.event_id).then_some(relation.target)
+}
+
 fn explicit_reply_to(content: &Value) -> Option<OwnedEventId> {
     let relation = content.get("m.relates_to")?;
     if relation["rel_type"].as_str() == Some("m.thread")
@@ -219,13 +229,8 @@ impl RoomRelations {
         let relation = (event.status == EventStatus::Readable)
             .then(|| relation(content))
             .flatten();
-        if let Some(Relation {
-            kind: "m.thread",
-            target,
-        }) = &relation
-            && *target != event.event_id
-        {
-            self.roots.insert(target.clone());
+        if let Some(root) = thread_root(&event) {
+            self.roots.insert(root);
         }
         if event.status == EventStatus::Readable
             && event
@@ -322,24 +327,18 @@ pub fn visit(
             return Ok(());
         }
         let mut text = String::new();
-        let mut thread = relations
-            .roots
-            .contains(&event.event_id)
-            .then(|| event.event_id.clone());
+        let thread = thread_root(&event).or_else(|| {
+            relations
+                .roots
+                .contains(&event.event_id)
+                .then(|| event.event_id.clone())
+        });
         let mut reply_to = None;
         let mut edited = false;
         let mut attachment = false;
         let mut attachment_name = None;
         if event.status == EventStatus::Readable {
             let content = &event.raw["content"];
-            if let Some(Relation {
-                kind: "m.thread",
-                target,
-            }) = relation(content)
-                && target != event.event_id
-            {
-                thread = Some(target);
-            }
             reply_to = explicit_reply_to(content);
             if let Some(replacement) = latest.remove(&event.event_id) {
                 let spool = relations.spool.as_mut().unwrap();

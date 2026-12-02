@@ -711,6 +711,106 @@ fn thread_fallbacks_do_not_appear_as_explicit_replies() {
 }
 
 #[test]
+fn encrypted_thread_replies_appear_in_cli_and_emacs_stream_before_and_after_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    for recovered in [false, true] {
+        let mut reply = event(MAIN, "$reply", BOB, 2, "recovered thread reply");
+        if !recovered {
+            reply["type"] = json!("m.room.encrypted");
+            reply["status"] = json!("undecryptable");
+            reply["raw"]["content"] = json!({
+                "ciphertext":"private sentinel ciphertext",
+                "msgtype":"m.file","body":"private sentinel body",
+                "filename":"untrusted.pdf"
+            });
+        }
+        relation(&mut reply, "m.thread", "$root");
+        let events = vec![
+            event(MAIN, "$root", ACCOUNT, 1, "unique root phrase"),
+            reply,
+        ];
+        write_fixture(
+            &root,
+            json!({
+                "run_id":uuid::Uuid::new_v4(),
+                "rooms":[{
+                    "room":{"id":MAIN,"name":"Thread project","membership":"joined",
+                            "via":[],"space_children":[],"member_names":{}},
+                    "records":event_records(&root,&events),
+                    "status":if recovered {"complete"} else {"partial"},
+                    "events":events.len(),"undecryptable":u8::from(!recovered)
+                }]
+            }),
+        );
+        cli(&config, &["index", "rebuild"]);
+        let reply_body = if recovered {
+            "recovered thread reply"
+        } else {
+            "[Encrypted event · no local key]"
+        };
+        for query in ["", "unique root phrase"] {
+            for stream in [false, true] {
+                let output = cli_output(
+                    matrix_export(&config)
+                        .args(["search", "--threads", "--query", query])
+                        .args(if stream { &["--stream"][..] } else { &[][..] }),
+                );
+                let rows: Vec<Value> = if stream {
+                    output
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .flat_map(|line| serde_json::from_slice::<Vec<Value>>(line).unwrap())
+                        .collect()
+                } else {
+                    serde_json::from_slice(&output).unwrap()
+                };
+                assert_eq!(rows.len(), 2);
+                for (i, id) in ["$root", "$reply"].into_iter().enumerate() {
+                    assert_eq!(rows[i]["event_id"], id);
+                    assert_eq!(rows[i]["reply"], i == 1);
+                    assert_eq!(
+                        rows[i]["thread_info"],
+                        json!({"root":"$root","position":i+1,"total":2})
+                    );
+                }
+                assert_eq!(rows[1]["thread"], reply_body);
+            }
+        }
+        let detail: Value = serde_json::from_slice(&cli(
+            &config,
+            &["message", "--room", MAIN, "--event", "$reply"],
+        ))
+        .unwrap();
+        assert_eq!(detail["body"], reply_body);
+        let mut client = Client::start(matrix_export(&config));
+        let detail = client.get(MAIN, "$reply");
+        assert_eq!(detail["thread_root_event_id"], "$root");
+        assert_eq!(
+            detail["status"],
+            if recovered {
+                "readable"
+            } else {
+                "undecryptable"
+            }
+        );
+        assert_eq!(detail["body"], reply_body);
+        assert_eq!(detail["has_attachment"], false);
+        assert_eq!(detail["edited"], false);
+        assert_eq!(detail["reply_to_event_id"], Value::Null);
+        assert!(ids(&client.search("private sentinel", 10, None)).is_empty());
+        assert_eq!(
+            ids(&client.search("recovered thread reply", 10, None)).len(),
+            usize::from(recovered)
+        );
+        client.finish();
+    }
+}
+
+#[test]
 fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
