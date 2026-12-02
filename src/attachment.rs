@@ -20,7 +20,8 @@ use crate::{
     Args, LocalArgs,
     archive::{PublishedArchive, PublishedRoom, verify_private_dir},
     auth::Auth,
-    matrix::{self, Event, EventStatus},
+    event::{Event, EventStatus, MessageContent, ReplacementDecision},
+    matrix,
 };
 
 const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
@@ -58,7 +59,7 @@ async fn run_with_auth(
     verify_private_dir(&root)?;
     let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
-    resolve_attachment(&root, &snapshot, room, event)?;
+    resolve_attachment(&snapshot, room, event)?;
     let directory = match directory {
         Some(directory) => std::path::absolute(directory)?,
         None => dirs::download_dir()
@@ -87,7 +88,7 @@ async fn run_with_auth(
     let auth = open_auth(&args).await?;
     let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
         .context("no published Matrix archive")?;
-    let resolved = resolve_attachment(&root, &current, room, event)?;
+    let resolved = resolve_attachment(&current, room, event)?;
     let source_homeserver = current.homeserver.clone();
     drop(current);
     let client = auth
@@ -110,15 +111,19 @@ async fn run_with_auth(
         ),
         None => error,
     })?;
-    save(&root, &directory, display_name(content(&resolved)), &bytes)
+    save(
+        &root,
+        &directory,
+        resolved.content().attachment_name(),
+        &bytes,
+    )
 }
 
 fn resolve_attachment(
-    _root: &Path,
     snapshot: &PublishedArchive,
     room: &RoomId,
     event: &EventId,
-) -> Result<Event> {
+) -> Result<ResolvedMessage> {
     let room = snapshot
         .rooms
         .iter()
@@ -126,22 +131,32 @@ fn resolve_attachment(
         .context("room is unavailable in the local archive")?;
     let event = attachment_event(snapshot.reader(), room, event)?;
     ensure!(
-        event.event_type == "m.sticker"
-            || (event.event_type == "m.room.message"
-                && matches!(
-                    content(&event)["msgtype"].as_str(),
-                    Some("m.image" | "m.video" | "m.audio" | "m.file")
-                )),
+        event.content().attachment(),
         "no attachment on this message"
     );
     Ok(event)
+}
+
+struct ResolvedMessage {
+    event: Event,
+    edited: bool,
+}
+
+impl ResolvedMessage {
+    fn content(&self) -> MessageContent<'_> {
+        if self.edited {
+            self.event.replacement().unwrap().1
+        } else {
+            self.event.message_content().unwrap()
+        }
+    }
 }
 
 fn attachment_event(
     reader: &crate::archive::storage::PublishedRead,
     room: &PublishedRoom,
     id: &EventId,
-) -> Result<Event> {
+) -> Result<ResolvedMessage> {
     let original = reader
         .event(&room.room.id, id)?
         .context("message is unavailable in the local archive")?;
@@ -149,55 +164,44 @@ fn attachment_event(
         original.status == EventStatus::Readable,
         "message has no readable attachment"
     );
-    if original
-        .raw
-        .pointer("/content/m.relates_to/rel_type")
-        .and_then(serde_json::Value::as_str)
-        == Some("m.replace")
+    if let Some((target, _)) = original.replacement()
+        && let Some(target) = reader.event(&room.room.id, &target)?
+        && target.edit_identity().accepts(&original.edit_identity())
     {
-        return Ok(original);
+        return Ok(ResolvedMessage {
+            event: original,
+            edited: true,
+        });
     }
+    let identity = original.edit_identity();
     let mut latest = None;
     reader.visit_edits(&room.room.id, id, |event| {
-        if latest.is_none()
-            && event.sender == original.sender
-            && event.event_type == original.event_type
-            && event.replacement().is_some_and(|(target, _)| target == id)
+        let candidate = event.edit_identity();
+        if identity.select_replacement(&candidate, latest.as_ref().map(|(_, identity)| identity))
+            == ReplacementDecision::Latest
         {
-            latest = Some(event);
+            latest = Some((event, candidate));
         }
         Ok(())
     })?;
-    Ok(latest.unwrap_or(original))
+    Ok(match latest {
+        Some((event, _)) => ResolvedMessage {
+            event,
+            edited: true,
+        },
+        None => ResolvedMessage {
+            event: original,
+            edited: false,
+        },
+    })
 }
 
-fn content(event: &Event) -> &serde_json::Value {
-    let content = &event.raw["content"];
-    if event.event_type == "m.room.message"
-        && content
-            .pointer("/m.relates_to/rel_type")
-            .and_then(serde_json::Value::as_str)
-            == Some("m.replace")
-    {
-        &content["m.new_content"]
-    } else {
-        content
-    }
-}
-
-pub(crate) fn display_name(content: &serde_json::Value) -> Option<&str> {
-    content
-        .get("filename")
-        .or_else(|| content.get("body"))
-        .and_then(serde_json::Value::as_str)
-}
-
-async fn download<F, Fut>(event: &Event, fetch: F) -> Result<Vec<u8>>
+async fn download<F, Fut>(event: &ResolvedMessage, fetch: F) -> Result<Vec<u8>>
 where
     F: FnOnce(MediaRequestParameters) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, SdkError>>,
 {
-    let content = content(event);
+    let content = event.content().raw;
     const TOO_LARGE: &str = "attachment exceeds the 32 MiB limit";
     ensure!(
         content
@@ -326,7 +330,10 @@ mod tests {
         let descriptor = encryptor.finish();
         let mut file = serde_json::to_value(&descriptor).unwrap();
         file["url"] = json!("mxc://example.test/encrypted");
-        let encrypted = event(json!({"msgtype": "m.file", "file": file}));
+        let encrypted = ResolvedMessage {
+            event: event(json!({"msgtype": "m.file", "file": file})),
+            edited: false,
+        };
         let downloaded = download(&encrypted, |request| async move {
             assert!(matches!(request.source, MediaSource::Encrypted(_)));
             let mut read = Cursor::new(ciphertext);
@@ -339,10 +346,13 @@ mod tests {
         .unwrap();
         assert_eq!(downloaded, bytes);
 
-        let too_large = event(json!({
-            "msgtype": "m.file", "url": "mxc://example.test/large",
-            "info": {"size": MAX_MEDIA_BYTES + 1}
-        }));
+        let too_large = ResolvedMessage {
+            event: event(json!({
+                "msgtype": "m.file", "url": "mxc://example.test/large",
+                "info": {"size": MAX_MEDIA_BYTES + 1}
+            })),
+            edited: false,
+        };
         let error = download(&too_large, |_| async {
             panic!("Oversized attachment must be rejected before downloading");
         })
@@ -477,14 +487,14 @@ mod tests {
         archive.commit_page(&run, &room.id, &events, None).unwrap();
         archive.publish(&run, None).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
-        let event = resolve_attachment(&root, &snapshot, &room.id, event_id!("$original")).unwrap();
-        assert_eq!(event.event_id, "$replacement");
+        let event = resolve_attachment(&snapshot, &room.id, event_id!("$original")).unwrap();
+        assert_eq!(event.event.event_id, "$replacement");
         let bytes = download(&event, |request| {
             assert!(matches!(request.source, MediaSource::Plain(url) if url.as_str() == "mxc://example.test/replacement"));
             ready(Ok(b"downloaded".to_vec()))
         }).await.unwrap();
         let directory = temp.path().join("Downloads/matrix-export");
-        let name = display_name(content(&event));
+        let name = event.content().attachment_name();
         let saved = save(&root, &directory, name, &bytes).unwrap();
         assert_eq!(saved, directory.join("report.pdf"));
         assert_eq!(fs::read(saved).unwrap(), bytes);
@@ -498,5 +508,174 @@ mod tests {
         assert!(save(&root, &inside, name, &bytes).is_err());
         assert!(!inside.exists());
         assert!(!root.join("objects/media").exists());
+    }
+    #[test]
+    fn indexed_and_downloadable_content_agree_across_edits_and_redactions() {
+        use crate::search;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let account = "@alice:example.test";
+        let room: RoomInfo = serde_json::from_value(json!({
+            "id": "!room:example.test", "name":"Room","membership":"joined",
+            "via":[],"space_children":[],"member_names":{}
+        }))
+        .unwrap();
+        let event = |id: &str, time: i64, sender: &str, kind: &str, content| {
+            Event::from_raw(&room.id,json!({
+                "event_id":id,"sender":sender,"origin_server_ts":time,"type":kind,"content":content
+            })).unwrap().unwrap()
+        };
+        let attachment = |name: &str| json!({"msgtype":"m.file","body":name,"url":format!("mxc://example.test/{name}")});
+        let edit = |name: &str, replacement| {
+            let mut content = attachment(name);
+            content["m.relates_to"] = json!({"rel_type":"m.replace","event_id":"$root"});
+            content["m.new_content"] = replacement;
+            content
+        };
+        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
+        let apply = |archive: &mut Archive, events: &[Event]| {
+            let before = archive.published_snapshot().unwrap();
+            let run = archive
+                .start(std::slice::from_ref(&room), false, None)
+                .unwrap();
+            archive.commit_page(&run, &room.id, events, None).unwrap();
+            archive.publish(&run, None).unwrap();
+            let snapshot = archive.published_snapshot().unwrap().unwrap();
+            search::advance_to(archive, before.as_ref(), &snapshot, None).unwrap();
+            snapshot
+        };
+        let snapshot = apply(
+            &mut archive,
+            &[
+                event(
+                    "$root",
+                    1,
+                    account,
+                    "m.room.message",
+                    attachment("original"),
+                ),
+                event(
+                    "$a",
+                    2,
+                    account,
+                    "m.room.message",
+                    edit("a-fallback", attachment("a")),
+                ),
+                event(
+                    "$z",
+                    2,
+                    account,
+                    "m.room.message",
+                    edit("z-fallback", attachment("z")),
+                ),
+                event(
+                    "$spoofed",
+                    4,
+                    "@bob:example.test",
+                    "m.room.message",
+                    edit("spoofed-fallback", attachment("spoofed")),
+                ),
+                event(
+                    "$malformed",
+                    5,
+                    account,
+                    "m.room.message",
+                    edit("malformed-fallback", json!({"msgtype":"m.file"})),
+                ),
+                event(
+                    "$wrong-type",
+                    6,
+                    account,
+                    "m.sticker",
+                    edit("sticker-fallback", attachment("sticker")),
+                ),
+            ],
+        );
+        let assert_attachment =
+            |snapshot: &PublishedArchive, id: &EventId, selected: &str, name: &str| {
+                let resolved = resolve_attachment(snapshot, &room.id, id).unwrap();
+                assert_eq!(resolved.event.event_id.as_str(), selected);
+                let content = resolved.content();
+                assert_eq!(content.attachment_name(), Some(name));
+                assert_eq!(content.raw["url"], format!("mxc://example.test/{name}"));
+                let indexed = search::Reader::open(&root, None)
+                    .unwrap()
+                    .message(&room.id, id)
+                    .unwrap()
+                    .unwrap();
+                assert!(indexed.attachment);
+                assert_eq!(indexed.attachment_name.as_deref(), Some(name));
+                assert_eq!(indexed.body, content.body());
+            };
+        assert_attachment(&snapshot, event_id!("$root"), "$z", "z");
+        for (id, name) in [
+            (event_id!("$spoofed"), "spoofed-fallback"),
+            (event_id!("$malformed"), "malformed-fallback"),
+            (event_id!("$wrong-type"), "sticker-fallback"),
+        ] {
+            assert_attachment(&snapshot, id, id.as_str(), name);
+        }
+        let snapshot = apply(
+            &mut archive,
+            &[event(
+                "$redact-z",
+                7,
+                account,
+                "m.room.redaction",
+                json!({"redacts":"$z"}),
+            )],
+        );
+        assert_attachment(&snapshot, event_id!("$root"), "$a", "a");
+        let snapshot = apply(
+            &mut archive,
+            &[event(
+                "$text",
+                8,
+                account,
+                "m.room.message",
+                edit(
+                    "text-fallback",
+                    json!({"msgtype":"m.text","body":"no attachment now"}),
+                ),
+            )],
+        );
+        assert!(resolve_attachment(&snapshot, &room.id, event_id!("$root")).is_err());
+        let reader = search::Reader::open(&root, None).unwrap();
+        let indexed = reader
+            .message(&room.id, event_id!("$root"))
+            .unwrap()
+            .unwrap();
+        assert!(indexed.edited && !indexed.attachment);
+        assert_eq!(indexed.body, "no attachment now");
+        drop(reader);
+        let snapshot = apply(
+            &mut archive,
+            &[event(
+                "$redact-root",
+                9,
+                account,
+                "m.room.redaction",
+                json!({"redacts":"$root"}),
+            )],
+        );
+        assert!(resolve_attachment(&snapshot, &room.id, event_id!("$root")).is_err());
+        let reader = search::Reader::open(&root, None).unwrap();
+        let root_message = reader
+            .message(&room.id, event_id!("$root"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_message.status, EventStatus::Redacted);
+        assert!(root_message.body.is_empty() && !root_message.attachment);
+        assert_attachment(&snapshot, event_id!("$a"), "$a", "a-fallback");
+        let before = reader.timeline(&room.id, None, None).unwrap();
+        drop(archive);
+        search::rebuild_local(&root, None).unwrap();
+        assert_eq!(
+            search::Reader::open(&root, None)
+                .unwrap()
+                .timeline(&room.id, None, None)
+                .unwrap(),
+            before
+        );
     }
 }

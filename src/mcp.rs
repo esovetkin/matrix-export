@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::{
-    matrix::EventStatus,
+    event::EventStatus,
     search::{
         Message, Reader, Revision, Room, SearchQuery, UnsupportedNgramWildcard,
         presentation::{RoomLabels, message_preview, room_labels, sender_display_name},

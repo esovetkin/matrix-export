@@ -13,7 +13,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::matrix::{Event, RoomInfo};
+use crate::{
+    event::{Event, ThreadGap},
+    matrix::RoomInfo,
+};
 
 pub mod maintenance;
 pub(crate) mod storage;
@@ -223,6 +226,7 @@ impl Archive {
         let lock = writer_lock(root)?;
         require_archive_file(root)?;
         let db = if root.join(storage::FILE).try_exists()? {
+            storage::preflight(root, Some(account), Some(homeserver))?;
             storage::open(root, true)?
         } else {
             storage::initialize(root, account, homeserver)?
@@ -339,8 +343,8 @@ impl Archive {
             let check_history = room.membership.accessible() && !omitted && (changes.is_none() || delta.is_some() ||
                 !tx.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id=?1 AND done=1 AND error IS NULL AND json_extract(info,'$.membership')=?2)", params![room.id.as_str(),room.membership.as_str()], |r| r.get::<_,bool>(0))?);
             let events = delta.map_or(&[][..], Vec::as_slice);
-            tx.execute(&format!("INSERT INTO pending_rooms(room_id,run_id,info,done,check_history,sync_events,error) VALUES(?1,?2,?3,?4,?5,(SELECT json_group_array(json({})) FROM json_each(?6)),?7)",
-                storage::normalize_thread_bundle("value")), params![room.id.as_str(),run.id,serde_json::to_string(room)?,room.membership.accessible() && !check_history && !omitted,check_history,serde_json::to_string(events)?,error])?;
+            let checkpoint: Vec<_> = events.iter().cloned().map(Event::normalized).collect();
+            tx.execute("INSERT INTO pending_rooms(room_id,run_id,info,done,check_history,sync_events,error) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![room.id.as_str(),run.id,serde_json::to_string(room)?,room.membership.accessible() && !check_history && !omitted,check_history,serde_json::to_string(&checkpoint)?,error])?;
             storage::stage_events(&tx, room.id.as_str(), events)?;
         }
         if let Some(sync) = sync {
@@ -421,34 +425,11 @@ impl Archive {
         Ok(self
             .thread_gaps(run, id)?
             .into_iter()
-            .map(|(root, _)| root)
+            .map(|gap| gap.root)
             .collect())
     }
-    fn thread_gaps(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<(OwnedEventId, bool)>> {
-        let mut stmt = self.db.prepare(&format!(r#"WITH effective AS (
-            SELECT p.event_id,CASE WHEN e.rank>p.rank THEN e.record ELSE p.record END AS record,
-                coalesce(({pending_count}),({published_count})) AS thread_count,
-                ({pending_count}) IS NULL AS historical_count
-                FROM pending_events p LEFT JOIN events e USING(room_id,event_id) WHERE p.room_id=?2
-            UNION ALL SELECT e.event_id,e.record,({published_count}),0 FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
-                WHERE e.room_id=?2 AND NOT ?3 AND p.event_id IS NULL
-            ), visible AS (
-                SELECT event_id,record,thread_count,historical_count FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
-                AND NOT EXISTS(SELECT 1 FROM redactions WHERE room_id=?2 AND target=e.event_id)
-            ), replies AS (
-                SELECT json_extract(record,'$.raw.content."m.relates_to".event_id') root,count(*) total FROM visible
-                WHERE json_extract(record,'$.raw.content."m.relates_to".rel_type')='m.thread' GROUP BY root
-            ) SELECT e.event_id,e.historical_count AND coalesce(r.total,0)=0 FROM visible e LEFT JOIN replies r ON e.event_id=r.root
-            WHERE EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)
-                AND e.thread_count>coalesce(r.total,0) ORDER BY e.event_id"#,
-            pending_count=storage::thread_count("p.record"),
-            published_count=storage::thread_count("e.record")))?;
-        let mut rows = stmt.query(params![run.id, id.as_str(), run.full_scan])?;
-        let mut roots = Vec::new();
-        while let Some(row) = rows.next()? {
-            roots.push((row.get::<_, String>(0)?.try_into()?, row.get(1)?));
-        }
-        Ok(roots)
+    fn thread_gaps(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<ThreadGap>> {
+        storage::thread_gaps(&self.db, id.as_str(), &run.id, run.full_scan)
     }
     pub fn reconcile_empty_thread(
         &self,
@@ -459,11 +440,10 @@ impl Archive {
         if self
             .thread_gaps(run, id)?
             .iter()
-            .any(|(event, historical)| event == root && *historical)
+            .any(|gap| gap.root == *root && gap.can_reconcile_empty())
         {
             self.db.execute(
-                r#"UPDATE pending_events SET record=json_patch(record,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',0))))))
-                    WHERE room_id=?1 AND event_id=?2"#,
+                "UPDATE pending_events SET thread_count=0 WHERE room_id=?1 AND event_id=?2",
                 params![id.as_str(), root.as_str()],
             )?;
         }

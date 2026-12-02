@@ -194,7 +194,7 @@ fn write_fixture(root: &Path, data: Value) {
         db.execute_batch(include_str!("../src/archive/schema.sql"))
             .unwrap();
         db.execute_batch(
-            "PRAGMA application_id=1296126552; PRAGMA user_version=6; PRAGMA journal_mode=WAL;",
+            "PRAGMA application_id=1296126552; PRAGMA user_version=7; PRAGMA journal_mode=WAL;",
         )
         .unwrap();
         db.execute(
@@ -251,14 +251,33 @@ fn write_fixture(root: &Path, data: Value) {
                 "redacted" => 2,
                 _ => 0,
             };
+            let mut record = event.clone();
+            let count = record
+                .pointer("/raw/unsigned/m.relations/m.thread/count")
+                .and_then(Value::as_i64);
+            if let Some(unsigned) = record
+                .pointer_mut("/raw/unsigned")
+                .and_then(Value::as_object_mut)
+            {
+                unsigned.remove("m.relations");
+            }
+            if rank == 2 {
+                record["raw"]["content"] = json!({});
+            }
+            let relation = record.pointer("/raw/content/m.relates_to");
+            let kind = relation.and_then(|r| r["rel_type"].as_str());
+            let target = relation.and_then(|r| r["event_id"].as_str());
             tx.execute(
-                "INSERT INTO events VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO events(room_id,event_id,timestamp,rank,record,thread_count,thread_root,replacement_target) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     id,
                     event["event_id"].as_str().unwrap(),
                     event["origin_server_ts"].as_i64().unwrap(),
                     rank,
-                    event.to_string()
+                    record.to_string(),
+                    count.filter(|_| rank<2),
+                    target.filter(|_| kind==Some("m.thread") && rank<2),
+                    target.filter(|_| kind==Some("m.replace") && rank==1)
                 ],
             )
             .unwrap();

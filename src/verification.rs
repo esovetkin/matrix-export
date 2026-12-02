@@ -20,8 +20,9 @@ use crate::{
     Args,
     archive::{Archive, private_dir},
     auth::{Auth, import_keys},
+    event::{Event, EventStatus},
     export::run_with_auth,
-    matrix::{Event, EventStatus, Membership, RoomInfo},
+    matrix::{Membership, RoomInfo},
 };
 
 fn room(id: &str, membership: Membership) -> RoomInfo {

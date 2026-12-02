@@ -463,7 +463,8 @@ mod tests {
     use super::*;
     use crate::{
         archive::Archive,
-        matrix::{Event, Membership, RoomInfo, update_member_names},
+        event::Event,
+        matrix::{Membership, RoomInfo, update_member_names},
         search::{advance_to, ensure_current},
     };
 

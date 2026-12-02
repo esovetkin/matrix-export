@@ -3,14 +3,15 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use crate::event::Event;
+use anyhow::Result;
 use matrix_sdk::{
     Client, DynStateStore, Error as SdkError, HttpError, RoomState, StateStoreExt,
     config::{SyncSettings, SyncToken},
     deserialized_responses::{SyncOrStrippedState, TimelineEvent},
     room::{Messages, MessagesOptions, Room},
     ruma::{
-        OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
+        OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
         api::client::{error::ErrorKind, filter::FilterDefinition},
         events::{room::member::RoomMemberEventContent, space::child::SpaceChildEventContent},
         presence::PresenceState,
@@ -19,7 +20,6 @@ use matrix_sdk::{
     store::{StateStoreDataKey, StateStoreDataValue},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,92 +296,8 @@ where
     request().await
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventStatus {
-    Readable = 1,
-    Undecryptable = 0,
-    Redacted = 2,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Event {
-    pub room_id: OwnedRoomId,
-    pub event_id: OwnedEventId,
-    pub sender: String,
-    #[serde(rename = "type")]
-    pub event_type: String,
-    pub origin_server_ts: i64,
-    pub status: EventStatus,
-    pub raw: Value,
-}
-
 impl Event {
-    pub(crate) fn replacement(&self) -> Option<(OwnedEventId, &Value)> {
-        if self.status != EventStatus::Readable
-            || self
-                .raw
-                .pointer("/content/m.relates_to/rel_type")?
-                .as_str()?
-                != "m.replace"
-        {
-            return None;
-        }
-        let target = OwnedEventId::try_from(
-            self.raw
-                .pointer("/content/m.relates_to/event_id")?
-                .as_str()?,
-        )
-        .ok()?;
-        let content = &self.raw["content"]["m.new_content"];
-        (target != self.event_id && content["msgtype"].is_string() && content["body"].is_string())
-            .then_some((target, content))
-    }
-
     pub fn from_timeline(room_id: &OwnedRoomId, event: &TimelineEvent) -> Result<Option<Self>> {
         Self::from_raw(room_id, serde_json::from_str(event.raw().json().get())?)
-    }
-
-    pub fn from_raw(room_id: &OwnedRoomId, raw: Value) -> Result<Option<Self>> {
-        if raw.get("state_key").is_some() {
-            return Ok(None);
-        }
-        let field = |name| {
-            raw.get(name)
-                .and_then(Value::as_str)
-                .with_context(|| format!("timeline event missing {name}"))
-        };
-        let event_type = field("type")?.to_owned();
-        let status = if raw.pointer("/unsigned/redacted_because").is_some() {
-            EventStatus::Redacted
-        } else if event_type == "m.room.encrypted" {
-            EventStatus::Undecryptable
-        } else {
-            EventStatus::Readable
-        };
-        Ok(Some(Self {
-            room_id: room_id.clone(),
-            event_id: OwnedEventId::try_from(field("event_id")?).context("invalid event ID")?,
-            sender: field("sender")?.to_owned(),
-            event_type,
-            origin_server_ts: raw["origin_server_ts"]
-                .as_i64()
-                .context("timeline event missing numeric timestamp")?,
-            status,
-            raw,
-        }))
-    }
-
-    pub fn redaction_target(&self) -> Option<&str> {
-        if self.status == EventStatus::Redacted {
-            return Some(self.event_id.as_str());
-        }
-        if self.event_type != "m.room.redaction" || self.status != EventStatus::Readable {
-            return None;
-        }
-        self.raw
-            .pointer("/content/redacts")
-            .and_then(Value::as_str)
-            .or_else(|| self.raw.get("redacts").and_then(Value::as_str))
     }
 }

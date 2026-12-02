@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     archive::{self, Archive, PublishedArchive, PublishedRoom},
-    matrix::EventStatus,
+    event::EventStatus,
 };
 
 use project::{MESSAGE, REPLY, ROOM, key, message_key, room_key, thread_key};
@@ -31,7 +31,7 @@ pub(crate) use query::SearchQuery;
 pub(crate) use xapian::UnsupportedNgramWildcard;
 use xapian::{Order, Query, Transaction};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const METADATA: &str = "matrix_export";
 const PAGE_SIZE: u32 = 50;
 
@@ -174,8 +174,9 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 }
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
-    require_snapshot(root, account)?;
+    archive::storage::preflight(root, account, None)?;
     let _lock = archive::writer_lock(root)?;
+    archive::storage::upgrade_if_needed(root)?;
     rebuild_locked(root, account)
 }
 

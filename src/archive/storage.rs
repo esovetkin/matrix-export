@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use crate::matrix::{Event, RoomInfo};
+use crate::{
+    event::{self, CountEvidence, Event, ThreadGap},
+    matrix::RoomInfo,
+};
 use anyhow::{Context, Result, ensure};
 use matrix_sdk::ruma::{EventId, RoomId};
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags, params, types::ValueRef};
@@ -15,7 +18,7 @@ use uuid::Uuid;
 use super::{private_dir, try_lock, verify_private_dir};
 
 pub const FILE: &str = "archive.sqlite3";
-pub const VERSION: i64 = 6;
+pub const VERSION: i64 = 7;
 pub const APPLICATION_ID: i64 = 0x4d415258;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -58,6 +61,20 @@ fn configure(db: &Connection, write: bool) -> Result<()> {
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "secure_delete", true)?;
         db.create_scalar_function(
+            "redact_record",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                let mut event: Event = serde_json::from_str(&ctx.get::<String>(0)?)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+                event.redact();
+                serde_json::to_string(&event)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+            },
+        )?;
+        db.create_scalar_function(
             "event_records_equal",
             2,
             FunctionFlags::SQLITE_UTF8
@@ -71,26 +88,23 @@ fn configure(db: &Connection, write: bool) -> Result<()> {
                 let (ValueRef::Text(left), ValueRef::Text(right)) = (left, right) else {
                     return Ok(false);
                 };
-                let decode = |bytes: &[u8]| {
-                    serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
-                        rusqlite::Error::UserFunctionError(Box::new(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid archived event record",
-                        )))
-                    })
-                };
-                Ok(decode(left)? == decode(right)?)
+                event::records_equal(left, right).map_err(|_| {
+                    rusqlite::Error::UserFunctionError(Box::new(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid archived event record",
+                    )))
+                })
             },
         )?;
     }
     Ok(())
 }
 
-fn validate(db: &Connection) -> Result<()> {
+fn validate(db: &Connection) -> Result<i64> {
     let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        application == APPLICATION_ID && version == VERSION,
+        application == APPLICATION_ID && matches!(version, 6 | VERSION),
         "unsupported archive database format (application {application}, version {version})"
     );
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
@@ -102,13 +116,16 @@ fn validate(db: &Connection) -> Result<()> {
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('archive_state','rooms','events','redactions','pending_run','pending_rooms','pending_events','pending_redactions','pending_cursors')",
         [], |r|r.get(0))?;
     let indexes: u32 = db.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('event_order','pending_event_order')",
+        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('event_order','pending_event_order','event_replacements')",
         [], |r|r.get(0))?;
-    ensure!(tables == 9 && indexes == 2, "archive schema is incomplete");
-    Ok(())
+    ensure!(
+        tables == 9 && indexes == if version == 6 { 2 } else { 3 },
+        "archive schema is incomplete"
+    );
+    Ok(version)
 }
 
-pub fn open(root: &Path, write: bool) -> Result<Connection> {
+fn open_database(root: &Path, write: bool) -> Result<(Connection, i64)> {
     verify_private_dir(root)?;
     ensure!(
         private_file(&root.join(FILE))?,
@@ -124,13 +141,131 @@ pub fn open(root: &Path, write: bool) -> Result<Connection> {
     };
     let db = Connection::open_with_flags(root.join(FILE), flags)?;
     configure(&db, write)?;
-    validate(&db)?;
+    let version = validate(&db)?;
     identity(&db, None, None)?;
+    Ok((db, version))
+}
+
+pub fn preflight(root: &Path, account: Option<&str>, homeserver: Option<&str>) -> Result<()> {
+    let (db, _) = open_database(root, false)?;
+    identity(&db, account, homeserver)?;
+    Ok(())
+}
+
+pub fn upgrade_if_needed(root: &Path) -> Result<()> {
+    let (db, version) = open_database(root, false)?;
+    drop(db);
+    if version != VERSION {
+        drop(open(root, true)?);
+    }
+    Ok(())
+}
+
+pub fn open(root: &Path, write: bool) -> Result<Connection> {
+    let (mut db, version) = open_database(root, write)?;
     if write {
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
+        if version == 6 {
+            migrate_v6(&mut db)?;
+        }
+    } else {
+        ensure!(
+            version == VERSION,
+            "archive schema v6 requires an upgrade; run matrix-export index rebuild or sync"
+        );
     }
     Ok(db)
+}
+
+struct EncodedEvent {
+    record: String,
+    thread_count: Option<i64>,
+    thread_root: Option<matrix_sdk::ruma::OwnedEventId>,
+    replacement_target: Option<matrix_sdk::ruma::OwnedEventId>,
+}
+
+impl EncodedEvent {
+    fn new(event: Event) -> Result<Self> {
+        let mut event = event.normalized();
+        let thread_count = event.thread_count.take();
+        Ok(Self {
+            thread_count,
+            thread_root: event.thread_root(),
+            replacement_target: event.replacement().map(|(target, _)| target),
+            record: serde_json::to_string(&event)?,
+        })
+    }
+}
+
+fn migrate_v6(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    for table in ["events", "pending_events"] {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN thread_count INTEGER CHECK(thread_count IS NULL OR (rank<2 AND typeof(thread_count)='integer' AND thread_count>=0));
+            ALTER TABLE {table} ADD COLUMN thread_root TEXT CHECK(thread_root IS NULL OR (rank<2 AND thread_root<>event_id));
+            ALTER TABLE {table} ADD COLUMN replacement_target TEXT CHECK(replacement_target IS NULL OR (rank=1 AND replacement_target<>event_id));"
+        ))?;
+        let mut after = (String::new(), String::new());
+        loop {
+            let batch = {
+                let mut statement = tx.prepare(&format!(
+                    "SELECT room_id,event_id,record,timestamp,rank FROM {table}
+                    WHERE (room_id,event_id)>(?1,?2) ORDER BY room_id,event_id LIMIT 256"
+                ))?;
+                statement
+                    .query_map(params![after.0, after.1], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i32>(4)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut update = tx.prepare(&format!("UPDATE {table} SET record=?3,thread_count=?4,thread_root=?5,replacement_target=?6 WHERE room_id=?1 AND event_id=?2"))?;
+            for (room, id, record, timestamp, rank) in batch {
+                let event = decode_record(&room, &id, timestamp, rank, &record)?;
+                let encoded = EncodedEvent::new(event)?;
+                update.execute(params![
+                    room,
+                    id,
+                    encoded.record,
+                    encoded.thread_count,
+                    encoded.thread_root.as_deref().map(EventId::as_str),
+                    encoded.replacement_target.as_deref().map(EventId::as_str)
+                ])?;
+                after = (room, id);
+            }
+        }
+    }
+    let checkpoints = {
+        let mut stmt =
+            tx.prepare("SELECT room_id,sync_events FROM pending_rooms WHERE sync_events!='[]'")?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (room, raw) in checkpoints {
+        let events: Vec<_> = serde_json::from_str::<Vec<Event>>(&raw)?
+            .into_iter()
+            .map(Event::normalized)
+            .collect();
+        tx.execute(
+            "UPDATE pending_rooms SET sync_events=?2 WHERE room_id=?1",
+            params![room, serde_json::to_string(&events)?],
+        )?;
+    }
+    tx.execute_batch("CREATE INDEX event_replacements ON events(room_id,replacement_target) WHERE replacement_target IS NOT NULL;")?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connection> {
@@ -308,7 +443,7 @@ impl PublishedRead {
         mut visit: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         let mut statement = self.db.prepare(
-            "SELECT event_id,timestamp,rank,record FROM events WHERE room_id=?1 ORDER BY timestamp,event_id")?;
+            "SELECT event_id,timestamp,rank,record,thread_count,thread_root,replacement_target FROM events WHERE room_id=?1 ORDER BY timestamp,event_id")?;
         let mut rows = statement.query([room.as_str()])?;
         while let Some(row) = rows.next()? {
             visit(decode_event(room, row)?)?;
@@ -318,7 +453,7 @@ impl PublishedRead {
 
     pub fn event(&self, room: &RoomId, event: &EventId) -> Result<Option<Event>> {
         let mut statement = self.db.prepare(
-            "SELECT event_id,timestamp,rank,record FROM events WHERE room_id=?1 AND event_id=?2",
+            "SELECT event_id,timestamp,rank,record,thread_count,thread_root,replacement_target FROM events WHERE room_id=?1 AND event_id=?2",
         )?;
         let mut rows = statement.query(params![room.as_str(), event.as_str()])?;
         rows.next()?.map(|row| decode_event(room, row)).transpose()
@@ -331,10 +466,9 @@ impl PublishedRead {
         mut visit: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
         let mut statement = self.db.prepare(
-            r#"SELECT event_id,timestamp,rank,record FROM events
+            r#"SELECT event_id,timestamp,rank,record,thread_count,thread_root,replacement_target FROM events
             WHERE room_id=?1 AND rank=1
-            AND json_extract(record,'$.raw.content."m.relates_to".rel_type')='m.replace'
-            AND json_extract(record,'$.raw.content."m.relates_to".event_id')=?2
+            AND replacement_target=?2
             ORDER BY timestamp DESC,event_id DESC"#,
         )?;
         let mut rows = statement.query(params![room.as_str(), target.as_str()])?;
@@ -368,7 +502,7 @@ impl PublishedRead {
                     "m.room.message" | "m.sticker"
                 ));
                 undecryptable +=
-                    u64::from(event.status == crate::matrix::EventStatus::Undecryptable);
+                    u64::from(event.status == crate::event::EventStatus::Undecryptable);
                 oldest.get_or_insert(event.origin_server_ts);
                 newest = Some(event.origin_server_ts);
                 Ok(())
@@ -399,18 +533,42 @@ impl PublishedRead {
     }
 }
 
-fn decode_event(room: &RoomId, row: &rusqlite::Row<'_>) -> Result<Event> {
-    let event_id: String = row.get(0)?;
-    let timestamp: i64 = row.get(1)?;
-    let rank: i32 = row.get(2)?;
-    let event: Event = serde_json::from_str(&row.get::<_, String>(3)?)
+fn decode_record(room: &str, id: &str, timestamp: i64, rank: i32, record: &str) -> Result<Event> {
+    let event: Event = serde_json::from_str(record)
         .map_err(|_| anyhow::anyhow!("invalid archived event record"))?;
     ensure!(
-        event.room_id == room
-            && event.event_id.as_str() == event_id
+        event.room_id.as_str() == room
+            && event.event_id.as_str() == id
             && event.origin_server_ts == timestamp
             && event.status as i32 == rank,
         "archived event identity, timestamp or rank mismatch"
+    );
+    Ok(event)
+}
+
+fn decode_event(room: &RoomId, row: &rusqlite::Row<'_>) -> Result<Event> {
+    let mut event = decode_record(
+        room.as_str(),
+        row.get_ref(0)?.as_str()?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get_ref(3)?.as_str()?,
+    )?;
+    ensure!(
+        event.thread_count.is_none() && event.raw.pointer("/unsigned/m.relations").is_none(),
+        "archived event has unnormalized aggregation metadata"
+    );
+    event.thread_count = row.get(4)?;
+    let thread: Option<String> = row.get(5)?;
+    let replacement: Option<String> = row.get(6)?;
+    ensure!(
+        event.thread_root().as_deref().map(EventId::as_str) == thread.as_deref()
+            && event
+                .replacement()
+                .as_ref()
+                .map(|(target, _)| target.as_str())
+                == replacement.as_deref(),
+        "archived event relationship facts do not match content"
     );
     Ok(event)
 }
@@ -422,41 +580,112 @@ pub struct Publication {
     pub event_rooms: Vec<String>,
 }
 
-const THREAD_BUNDLE: &str = r#"$.raw.unsigned."m.relations"."m.thread""#;
-const THREAD_COUNT: &str = r#"$.raw.unsigned."m.relations"."m.thread".count"#;
+// Content and its derived facts travel together; counts are independent observations.
+const EVENT_COLUMNS: &str = "timestamp,rank,record,thread_count,thread_root,replacement_target";
 
-pub(super) fn thread_count(record: &str) -> String {
-    let count = format!("json_extract({record},'{THREAD_COUNT}')");
+fn merged_column(previous: &str, latest: &str, column: &str) -> String {
+    match column {
+        "thread_count" => format!(
+            "CASE WHEN max(coalesce({previous}.rank,-1),coalesce({latest}.rank,-1))<2 THEN coalesce({latest}.thread_count,{previous}.thread_count) END"
+        ),
+        _ => format!(
+            "CASE WHEN {latest}.rank>=coalesce({previous}.rank,-1) THEN {latest}.{column} ELSE {previous}.{column} END"
+        ),
+    }
+}
+
+fn merged_fields(previous: &str, latest: &str, columns: &str) -> String {
+    columns
+        .split(',')
+        .map(|column| format!("{} AS {column}", merged_column(previous, latest, column)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn redacted_column(column: &str) -> &str {
+    match column {
+        "rank" => "2",
+        "record" => "redact_record(record)",
+        "timestamp" => "timestamp",
+        _ => "NULL",
+    }
+}
+
+fn redacted_fields() -> String {
+    EVENT_COLUMNS
+        .split(',')
+        .map(|column| {
+            format!(
+                "CASE WHEN redact AND rank<2 THEN {} ELSE {column} END AS {column}",
+                redacted_column(column)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn redact_pending(db: &Connection, room: &str, target: &str) -> Result<()> {
+    let assignments = EVENT_COLUMNS
+        .split(',')
+        .filter(|column| *column != "timestamp")
+        .map(|column| format!("{column}={}", redacted_column(column)))
+        .collect::<Vec<_>>()
+        .join(",");
+    db.prepare_cached(&format!(
+        "UPDATE pending_events SET {assignments} WHERE room_id=?1 AND event_id=?2 AND rank<2
+        AND EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?1 AND target=?2)"
+    ))?
+    .execute(params![room, target])?;
+    Ok(())
+}
+
+fn same_event(previous: &str, latest: &str) -> String {
     format!(
-        "CASE WHEN json_type({record},'{THREAD_COUNT}')='integer' AND typeof({count})='integer' AND {count}>=0 THEN {count} END"
+        "{previous}.timestamp IS {latest}.timestamp AND {previous}.rank IS {latest}.rank
+        AND {previous}.thread_count IS {latest}.thread_count
+        AND {previous}.thread_root IS {latest}.thread_root
+        AND {previous}.replacement_target IS {latest}.replacement_target
+        AND event_records_equal({previous}.record,{latest}.record)"
     )
 }
 
-pub(super) fn normalize_thread_bundle(record: &str) -> String {
-    let count = thread_count(record);
-    format!(
-        "CASE WHEN json_type({record},'{THREAD_BUNDLE}') IS NULL THEN {record}
-            WHEN ({count}) IS NULL THEN json_remove({record},'{THREAD_BUNDLE}')
-            ELSE json_set({record},'{THREAD_BUNDLE}',json_object('count',({count}))) END"
-    )
-}
-
-fn merged_record(previous: &str, latest: &str) -> String {
-    let old_count = thread_count(&format!("{previous}.record"));
-    let new_count = thread_count(&format!("{latest}.record"));
-    let with_count = |source: &str, count: &str| {
-        format!(
-            "json_patch({source}.record,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',{count}))))))"
-        )
-    };
-    format!(
-        "CASE WHEN {latest}.record IS NOT NULL AND ({previous}.record IS NULL OR {latest}.rank>={previous}.rank)
-            THEN CASE WHEN ({new_count}) IS NULL AND ({old_count}) IS NOT NULL THEN {} ELSE {latest}.record END
-            ELSE CASE WHEN ({new_count}) IS NOT NULL AND ({old_count}) IS NOT ({new_count}) THEN {} ELSE {previous}.record END
-        END",
-        with_count(latest, &old_count),
-        with_count(previous, &new_count)
-    )
+pub(super) fn thread_gaps(
+    db: &Connection,
+    room: &str,
+    run: &str,
+    full: bool,
+) -> Result<Vec<ThreadGap>> {
+    let mut stmt = db.prepare(&format!("WITH effective AS (
+        SELECT p.event_id,{},p.thread_count IS NOT NULL AS current_count,1 AS root_observed
+        FROM pending_events p LEFT JOIN events e USING(room_id,event_id) WHERE p.room_id=?2
+        UNION ALL SELECT e.event_id,e.rank,e.thread_root,e.thread_count,0,0
+        FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
+        WHERE e.room_id=?2 AND NOT ?3 AND p.event_id IS NULL
+    ), visible AS (
+        SELECT * FROM effective e WHERE rank<2
+        AND NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
+        AND NOT EXISTS(SELECT 1 FROM redactions WHERE room_id=?2 AND target=e.event_id)
+    ), replies AS (
+        SELECT thread_root,count(*) total FROM visible WHERE thread_root IS NOT NULL GROUP BY thread_root
+    ) SELECT e.event_id,e.current_count,e.root_observed,coalesce(r.total,0) FROM visible e LEFT JOIN replies r ON e.event_id=r.thread_root
+    WHERE EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)
+    AND e.thread_count>coalesce(r.total,0) ORDER BY e.event_id", merged_fields("e","p", "rank,thread_root,thread_count")))?;
+    let mut rows = stmt.query(params![run, room, full])?;
+    let mut roots = Vec::new();
+    while let Some(row) = rows.next()? {
+        roots.push(ThreadGap {
+            root: row.get::<_, String>(0)?.try_into()?,
+            evidence: if row.get(1)? {
+                CountEvidence::Current
+            } else {
+                CountEvidence::Historical {
+                    root_observed: row.get(2)?,
+                }
+            },
+            known_replies: row.get(3)?,
+        });
+    }
+    Ok(roots)
 }
 
 pub fn publish(
@@ -487,17 +716,10 @@ pub fn publish(
         INSERT OR IGNORE INTO candidate_ids SELECT room_id,target FROM pending_redactions;
         INSERT OR IGNORE INTO candidate_ids SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
             WHERE NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
-        INSERT OR IGNORE INTO candidate_ids SELECT room_id,event_id FROM events
-            WHERE record IS NOT ({normalize});
-        CREATE TEMP TABLE changed_events(room_id TEXT,event_id TEXT,timestamp INTEGER,rank INTEGER,record TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
-        INSERT INTO changed_events
+        CREATE TEMP TABLE changed_events(room_id TEXT,event_id TEXT,timestamp INTEGER,rank INTEGER,record TEXT,thread_count INTEGER,thread_root TEXT,replacement_target TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
+        INSERT INTO changed_events(room_id,event_id,{columns})
         WITH selected AS (
-            SELECT c.room_id,c.event_id,
-                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
-                     THEN p.timestamp ELSE e.timestamp END AS timestamp,
-                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
-                     THEN p.rank ELSE e.rank END AS rank,
-                {record} AS record
+            SELECT c.room_id,c.event_id,{merged}
             FROM candidate_ids c LEFT JOIN pending_events p USING(room_id,event_id)
             LEFT JOIN inherited i USING(room_id)
             LEFT JOIN events e ON e.room_id=c.room_id AND e.event_id=c.event_id AND
@@ -507,15 +729,12 @@ pub fn publish(
                 OR EXISTS(SELECT 1 FROM pending_redactions t WHERE t.room_id=s.room_id AND t.target=s.event_id) AS redact
             FROM selected s
         ), effective AS (
-            SELECT room_id,event_id,timestamp,
-                CASE WHEN redact AND rank<2 THEN 2 ELSE rank END AS rank,
-                CASE WHEN redact AND rank<2 THEN json_set(record,'$.status','redacted','$.raw.content',json('{{}}')) ELSE record END AS record
+            SELECT room_id,event_id,{redacted_fields}
             FROM redacted
-        ), normalized AS (
-            SELECT room_id,event_id,timestamp,rank,({normalize}) AS record FROM effective
         )
-        SELECT f.* FROM normalized f LEFT JOIN events e USING(room_id,event_id)
-        WHERE f.timestamp IS NOT e.timestamp OR f.rank IS NOT e.rank OR NOT event_records_equal(f.record,e.record);
+        SELECT f.room_id,f.event_id,f.timestamp,f.rank,f.record,f.thread_count,f.thread_root,f.replacement_target
+        FROM effective f LEFT JOIN events e USING(room_id,event_id)
+        WHERE NOT ({same});
         CREATE TEMP TABLE changed_rooms(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT OR IGNORE INTO changed_rooms SELECT room_id FROM changed_events;
         INSERT OR IGNORE INTO changed_rooms SELECT p.room_id FROM pending_rooms p LEFT JOIN rooms r USING(room_id)
@@ -525,8 +744,8 @@ pub fn publish(
             ON CONFLICT(room_id) DO UPDATE SET info=excluded.info,error=excluded.error,done=excluded.done
             WHERE rooms.info IS NOT excluded.info OR rooms.error IS NOT excluded.error OR rooms.done IS NOT excluded.done;
         DELETE FROM events WHERE (room_id,event_id) IN (SELECT room_id,event_id FROM changed_events WHERE record IS NULL);
-        INSERT INTO events SELECT room_id,event_id,timestamp,rank,record FROM changed_events WHERE record IS NOT NULL
-            ON CONFLICT(room_id,event_id) DO UPDATE SET timestamp=excluded.timestamp,rank=excluded.rank,record=excluded.record;
+        INSERT INTO events(room_id,event_id,{columns}) SELECT room_id,event_id,{columns} FROM changed_events WHERE record IS NOT NULL
+            ON CONFLICT(room_id,event_id) DO UPDATE SET {assign};
         INSERT OR IGNORE INTO redactions SELECT room_id,target FROM pending_redactions;
         INSERT OR IGNORE INTO redactions SELECT room_id,event_id FROM pending_events WHERE rank=2;
         UPDATE rooms SET (events,messages,undecryptable,oldest_event_ts,newest_event_ts) =
@@ -540,7 +759,7 @@ pub fn publish(
             WHEN events=0 THEN 'empty'
             ELSE 'complete' END
             WHERE room_id IN (SELECT room_id FROM changed_rooms);
-    ", record=merged_record("e", "p"), normalize=normalize_thread_bundle("record")))?;
+    ", columns=EVENT_COLUMNS, redacted_fields=redacted_fields(), merged=merged_fields("e","p", EVENT_COLUMNS), same=same_event("f","e"), assign=EVENT_COLUMNS.split(',').map(|c|format!("{c}=excluded.{c}")).collect::<Vec<_>>().join(",")))?;
     let changed_rooms = {
         let mut stmt = tx.prepare("SELECT room_id FROM changed_rooms ORDER BY room_id")?;
         stmt.query_map([], |r| r.get(0))?
@@ -580,51 +799,49 @@ pub fn publish(
 }
 
 pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()> {
+    let assignments = EVENT_COLUMNS
+        .split(',')
+        .map(|column| {
+            format!(
+                "{column}={}",
+                merged_column("pending_events", "excluded", column)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let mut upsert = db.prepare_cached(&format!(
-        "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,({normalize}))
-        ON CONFLICT(room_id,event_id) DO UPDATE SET
-            timestamp=CASE WHEN excluded.rank>=pending_events.rank THEN excluded.timestamp ELSE pending_events.timestamp END,
-            rank=max(excluded.rank,pending_events.rank),record={merged}",
-        normalize=normalize_thread_bundle("?5"),
-        merged=merged_record("pending_events", "excluded")
+        "INSERT INTO pending_events(room_id,event_id,{EVENT_COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        ON CONFLICT(room_id,event_id) DO UPDATE SET {assignments}"
     ))?;
     let mut discard_unchanged = db.prepare_cached(&format!(
         "DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
         AND (SELECT full_scan FROM pending_run)=0
         AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
-            AND coalesce(({published_count}),0)=0
-            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND event_records_equal(e.record,({merged})))",
-        published_count=thread_count("e.record"),
-        merged=merged_record("e", "p")
+            AND coalesce(e.thread_count,0)=0
+            AND (SELECT {} FROM (SELECT {}) m))",
+        same_event("e", "m"),
+        merged_fields("e", "p", EVENT_COLUMNS)
     ))?;
     for event in events {
         ensure!(
             event.room_id.as_str() == room,
             "staged event has wrong room"
         );
-        let record = if event.status == crate::matrix::EventStatus::Redacted {
-            let mut value = serde_json::to_value(event)?;
-            value["raw"]["content"] = serde_json::json!({});
-            serde_json::to_string(&serde_json::from_value::<Event>(value)?)?
-        } else {
-            serde_json::to_string(event)?
-        };
+        let encoded = EncodedEvent::new(event.clone())?;
         upsert.execute(params![
             room,
             event.event_id.as_str(),
             event.origin_server_ts,
             event.status as i32,
-            record
+            encoded.record,
+            encoded.thread_count,
+            encoded.thread_root.as_deref().map(EventId::as_str),
+            encoded.replacement_target.as_deref().map(EventId::as_str)
         ])?;
         if let Some(target) = event.redaction_target() {
             stage_redaction(db, room, target)?;
         }
-        db.execute(
-            "UPDATE pending_events SET rank=2,record=json_set(record,'$.status','redacted','$.raw.content',json('{}'))
-            WHERE room_id=?1 AND event_id=?2 AND rank<2
-            AND EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?1 AND target=?2)",
-            params![room,event.event_id.as_str()],
-        )?;
+        redact_pending(db, room, event.event_id.as_str())?;
         discard_unchanged.execute(params![room, event.event_id.as_str()])?;
     }
     Ok(())
@@ -635,8 +852,7 @@ pub fn stage_redaction(db: &Connection, room: &str, target: &str) -> Result<()> 
         "INSERT OR IGNORE INTO pending_redactions VALUES(?1,?2)",
         params![room, target],
     )?;
-    db.execute("UPDATE pending_events SET rank=2,record=json_set(record,'$.status','redacted','$.raw.content',json('{}'))
-        WHERE room_id=?1 AND event_id=?2 AND rank<2", params![room,target])?;
+    redact_pending(db, room, target)?;
     Ok(())
 }
 
@@ -769,7 +985,7 @@ mod tests {
         let db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
         assert!(identity(&db, Some("@bob:example.test"), None).is_err());
         assert!(identity(&db, None, Some("https://other.test/")).is_err());
-        db.pragma_update(None, "user_version", 7).unwrap();
+        db.pragma_update(None, "user_version", VERSION + 1).unwrap();
         assert!(open(&root, false).is_err());
         db.pragma_update(None, "user_version", VERSION).unwrap();
         drop(db);
@@ -843,7 +1059,7 @@ mod tests {
             "event_id":"$one","sender":"@alice:example.test","origin_server_ts":1,"type":"m.room.message","content":{"body":"one","msgtype":"m.text"}
         })).unwrap().unwrap();
         db.execute(
-            "INSERT INTO pending_events VALUES(?1,'$one',1,1,?2)",
+            "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,'$one',1,1,?2)",
             params![room, serde_json::to_string(&event).unwrap()],
         )
         .unwrap();
@@ -907,7 +1123,7 @@ mod tests {
             .event(&room, matrix_sdk::ruma::event_id!("$one"))
             .unwrap()
             .unwrap();
-        assert_eq!(event.status, crate::matrix::EventStatus::Redacted);
+        assert_eq!(event.status, crate::event::EventStatus::Redacted);
         assert_eq!(event.raw["content"], serde_json::json!({}));
         reader.validate_all().unwrap();
     }

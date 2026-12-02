@@ -26,9 +26,13 @@ CREATE TABLE events (
     timestamp INTEGER NOT NULL,
     rank INTEGER NOT NULL CHECK (rank IN (0,1,2)),
     record TEXT NOT NULL CHECK (json_valid(record)),
+    thread_count INTEGER CHECK (thread_count IS NULL OR (rank<2 AND typeof(thread_count)='integer' AND thread_count>=0)),
+    thread_root TEXT CHECK (thread_root IS NULL OR (rank<2 AND thread_root<>event_id)),
+    replacement_target TEXT CHECK (replacement_target IS NULL OR (rank=1 AND replacement_target<>event_id)),
     PRIMARY KEY (room_id,event_id)
 ) WITHOUT ROWID;
 CREATE INDEX event_order ON events(room_id,timestamp,event_id);
+CREATE INDEX event_replacements ON events(room_id,replacement_target) WHERE replacement_target IS NOT NULL;
 CREATE TABLE redactions (
     room_id TEXT NOT NULL REFERENCES rooms(room_id),
     target TEXT NOT NULL,
@@ -59,6 +63,9 @@ CREATE TABLE pending_events (
     timestamp INTEGER NOT NULL,
     rank INTEGER NOT NULL CHECK (rank IN (0,1,2)),
     record TEXT NOT NULL CHECK (json_valid(record)),
+    thread_count INTEGER CHECK (thread_count IS NULL OR (rank<2 AND typeof(thread_count)='integer' AND thread_count>=0)),
+    thread_root TEXT CHECK (thread_root IS NULL OR (rank<2 AND thread_root<>event_id)),
+    replacement_target TEXT CHECK (replacement_target IS NULL OR (rank=1 AND replacement_target<>event_id)),
     PRIMARY KEY (room_id,event_id)
 ) WITHOUT ROWID;
 CREATE INDEX pending_event_order ON pending_events(room_id,timestamp,event_id);

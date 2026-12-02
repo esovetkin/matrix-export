@@ -7,7 +7,8 @@ use serde_json::json;
 use super::*;
 use crate::{
     archive::Archive,
-    matrix::{Event, Membership, RoomInfo},
+    event::Event,
+    matrix::{Membership, RoomInfo},
     search::{advance_to, ensure_current},
 };
 

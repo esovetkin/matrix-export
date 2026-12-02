@@ -3,10 +3,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::json;
 
 use super::*;
-use crate::{
-    matrix::{EventStatus, Membership},
-    search,
-};
+use crate::{event::EventStatus, matrix::Membership, search};
 
 const ACCOUNT: &str = "@alice:example.test";
 const SERVER: &str = "https://example.test/";
@@ -179,9 +176,16 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
                 .unwrap()
         };
         let baseline = stored_record(&archive);
-        let reordered: String = archive.db.query_row(
-            "SELECT json_patch(?1,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',?2))))))",
-            params![serde_json::to_string(&parent(None)).unwrap(),count], |r| r.get(0)).unwrap();
+        let mut fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&baseline).unwrap();
+        let raw = fields.remove("raw").unwrap();
+        let reordered = format!(
+            "{{\"raw\":{},{}",
+            raw,
+            serde_json::to_string(&fields)
+                .unwrap()
+                .trim_start_matches('{')
+        );
         assert_ne!(baseline, reordered);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&baseline).unwrap(),
@@ -574,7 +578,6 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
         let root = temp.path().join("archive");
         let room = info("!thread:example.test");
         let rooms = std::slice::from_ref(&room);
-        let count_path = "/unsigned/m.relations/m.thread/count";
         let parent = |count, encrypted: bool| {
             let mut event = message(&room, "$root", 1);
             event.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":count}}});
@@ -620,7 +623,7 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
             .unwrap()
             .unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
-        assert_eq!(stored.raw.pointer(count_path), Some(&json!(2)));
+        assert_eq!(stored.thread_count, Some(2));
         assert_eq!(stored.raw["content"]["body"], "$root");
         let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
         assert_eq!(
@@ -649,7 +652,7 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
             .unwrap()
             .unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
-        assert_eq!(stored.raw.pointer(count_path), Some(&json!(1)));
+        assert_eq!(stored.thread_count, Some(1));
         assert_eq!(stored.raw["content"]["body"], "$root");
         let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
         assert_eq!(
@@ -660,7 +663,7 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
 
         let run = archive.start(rooms, full_scan, None).unwrap();
         let mut no_count = parent(0, true);
-        no_count.raw.as_object_mut().unwrap().remove("unsigned");
+        no_count.thread_count = None;
         archive
             .commit_page(&run, &room.id, &[no_count, reply("$one", 2)], None)
             .unwrap();
@@ -681,7 +684,6 @@ async fn exhausted_empty_thread_reconciles_historical_count_across_rescans() {
         let rooms = std::slice::from_ref(&room);
         let root_id = matrix_sdk::ruma::event_id!("$root");
         let reply_id = matrix_sdk::ruma::event_id!("$reply");
-        let count_path = "/unsigned/m.relations/m.thread/count";
         let mut parent = message(&room, "$root", 1);
         let mut reply = message(&room, "$reply", 2);
         reply.raw["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root"});
@@ -748,7 +750,7 @@ async fn exhausted_empty_thread_reconciles_historical_count_across_rescans() {
             assert!(snapshot.rooms[0].error.is_none());
             assert_eq!(snapshot.rooms[0].events, if full_scan { 2 } else { 3 });
             let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
-            assert_eq!(stored.raw.pointer(count_path), Some(&json!(0)));
+            assert_eq!(stored.thread_count, Some(0));
             assert_eq!(stored.raw["content"]["body"], "$root");
             let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
             assert_eq!(
@@ -879,10 +881,7 @@ async fn empty_thread_backfill_does_not_override_current_count_or_incomplete_sca
             })
         );
         let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
-        assert_eq!(
-            stored.raw.pointer("/unsigned/m.relations/m.thread/count"),
-            Some(&json!(count))
-        );
+        assert_eq!(stored.thread_count, Some(count));
     }
 }
 
@@ -932,10 +931,8 @@ fn thread_count_updates_survive_multiple_pending_representations() {
     let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
     assert_eq!(stored.status, EventStatus::Readable);
     assert_eq!(stored.raw["content"]["body"], "$root");
-    assert_eq!(
-        stored.raw.pointer("/unsigned/m.relations/m.thread"),
-        Some(&json!({"count":0}))
-    );
+    assert_eq!(stored.thread_count, Some(0));
+    assert!(stored.raw.pointer("/unsigned/m.relations").is_none());
     assert_eq!(snapshot.rooms[0].status, "complete");
 }
 
@@ -977,7 +974,6 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
         };
         let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
         let run = archive.start(rooms, false, None).unwrap();
-        let old_root = parent(2, removed(), false);
         archive
             .commit_page(
                 &run,
@@ -988,26 +984,11 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
             .unwrap();
         let initial = finish(&mut archive, &run);
         let stored = initial.reader().event(&room.id, root_id).unwrap().unwrap();
-        assert_eq!(stored.raw.pointer(bundle_path), Some(&json!({"count":2})));
+        assert_eq!(stored.thread_count, Some(2));
+        assert!(stored.raw.pointer(bundle_path).is_none());
         assert_eq!(stored.raw["unsigned"]["age"], 42);
-        assert_eq!(
-            stored.raw["unsigned"]["m.relations"]["m.annotation"],
-            json!({"chunk":[]})
-        );
+        assert!(stored.raw.pointer("/unsigned/m.relations").is_none());
         drop(initial);
-
-        // Simulate an archive written by an earlier exporter.
-        archive
-            .db
-            .execute(
-                "UPDATE events SET record=?1 WHERE room_id=?2 AND event_id=?3",
-                params![
-                    serde_json::to_string(&old_root).unwrap(),
-                    room.id.as_str(),
-                    root_id.as_str()
-                ],
-            )
-            .unwrap();
 
         let redaction = Event::from_raw(
             &room.id,
@@ -1040,10 +1021,7 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
         let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
         assert_eq!(stored.raw["content"]["body"], "$root");
-        assert_eq!(
-            stored.raw.pointer(bundle_path),
-            Some(&json!({"count": if observe_root { 1 } else { 2 }}))
-        );
+        assert_eq!(stored.thread_count, Some(if observe_root { 1 } else { 2 }));
         assert!(
             !serde_json::to_string(&event_values(&snapshot, &room))
                 .unwrap()
@@ -1122,9 +1100,8 @@ fn sync_timeline_and_replayed_pages_keep_only_valid_thread_counts() {
             .event(&room.id, id)
             .unwrap()
             .unwrap()
-            .raw
-            .pointer(bundle),
-        Some(&json!({"count":0}))
+            .thread_count,
+        Some(0)
     );
     let run = archive.start(rooms, false, None).unwrap();
     archive
@@ -1616,4 +1593,255 @@ fn incremental_write_amplification_is_delta_bounded() {
     eprintln!(
         "8k-event WAL bytes: no-change {no_change}, new event {new_event}, metadata {metadata}, redaction {redacted}, full rescan {rescan}"
     );
+}
+
+#[test]
+fn sql_merge_matches_domain_policy_for_pending_and_published_events() {
+    use crate::event::tests::{observation, reference_merge};
+    use EventStatus::{Readable, Redacted, Undecryptable};
+
+    for full_scan in [false, true] {
+        for (old, observations) in [
+            (
+                (Readable, Some(3)),
+                vec![(Undecryptable, Some(5)), (Undecryptable, None)],
+            ),
+            (
+                (Readable, Some(3)),
+                vec![(Undecryptable, Some(1)), (Readable, None)],
+            ),
+            (
+                (Readable, Some(3)),
+                vec![(Undecryptable, Some(0)), (Readable, None)],
+            ),
+            (
+                (Undecryptable, Some(1)),
+                vec![(Readable, None), (Undecryptable, Some(2))],
+            ),
+            (
+                (Readable, None),
+                vec![(Readable, Some(0)), (Undecryptable, None)],
+            ),
+            ((Readable, None), vec![(Readable, None), (Readable, None)]),
+            (
+                (Readable, Some(2)),
+                vec![(Redacted, Some(1)), (Readable, Some(3))],
+            ),
+            (
+                (Redacted, None),
+                vec![(Readable, Some(2)), (Undecryptable, Some(0))],
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let room = info("!domain:example.test");
+            let rooms = std::slice::from_ref(&room);
+            let mut archive = Archive::open(&temp.path().join("archive"), ACCOUNT, SERVER).unwrap();
+            let run = archive.start(rooms, false, None).unwrap();
+            let mut expected = observation("$root", old.0, old.1, "original");
+            archive
+                .commit_page(&run, &room.id, &[expected.clone()], None)
+                .unwrap();
+            archive.publish(&run, None).unwrap();
+            let run = archive.start(rooms, full_scan, None).unwrap();
+            let mut pending = None;
+            for (i, (status, count)) in observations.into_iter().enumerate() {
+                let event = observation("$root", status, count, &format!("observation-{i}"));
+                expected = reference_merge(expected, event.clone());
+                pending = Some(match pending {
+                    Some(prior) => reference_merge(prior, event.clone()),
+                    None => event.clone(),
+                });
+                archive.commit_page(&run, &room.id, &[event], None).unwrap();
+                if full_scan {
+                    let (record, count): (String, Option<i64>) = archive
+                        .db
+                        .query_row(
+                            "SELECT record,thread_count FROM pending_events WHERE event_id='$root'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    let mut actual: Event = serde_json::from_str(&record).unwrap();
+                    actual.thread_count = count;
+                    assert_eq!(
+                        serde_json::to_value(actual).unwrap(),
+                        serde_json::to_value(pending.as_ref().unwrap()).unwrap()
+                    );
+                }
+                let missing = archive.missing_threads(&run, &room.id).unwrap();
+                assert_eq!(
+                    !missing.is_empty(),
+                    expected.thread_count.is_some_and(|n| n > 0)
+                );
+            }
+            archive.publish(&run, None).unwrap();
+            let snapshot = archive.published_snapshot().unwrap().unwrap();
+            let actual = snapshot
+                .reader()
+                .event(&room.id, matrix_sdk::ruma::event_id!("$root"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn v6_upgrade_preserves_pending_observations_and_removes_legacy_bundles() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!thread:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let root_id = matrix_sdk::ruma::event_id!("$root");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let mut parent = message(&room, "$root", 1);
+    parent.raw["unsigned"] = json!({"m.relations":{"m.thread":{"count":1,"latest_event":{"content":{"body":"obsolete body"}}}}});
+    let mut reply = message(&room, "$reply", 2);
+    reply.raw["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root"});
+    let run = archive.start(rooms, false, None).unwrap();
+    archive
+        .commit_page(&run, &room.id, &[parent.clone(), reply], None)
+        .unwrap();
+    let before = finish(&mut archive, &run);
+    let mut pending = parent.clone();
+    pending.raw["unsigned"]["m.relations"]["m.thread"]["count"] = json!(0);
+    let timeline = BTreeMap::from([(room.id.clone(), vec![pending.clone()])]);
+    let run = archive
+        .start(
+            rooms,
+            false,
+            Some(SyncCheckpoint {
+                token: "after-upgrade",
+                fresh: false,
+                timeline: &timeline,
+                omitted: &Default::default(),
+            }),
+        )
+        .unwrap();
+    archive
+        .commit_page(&run, &room.id, &[], Some("saved-cursor"))
+        .unwrap();
+    storage::stage_redaction(&archive.db, room.id.as_str(), "$reply").unwrap();
+    archive
+        .db
+        .execute(
+            "UPDATE events SET record=?1 WHERE event_id='$root'",
+            [serde_json::to_string(&parent).unwrap()],
+        )
+        .unwrap();
+    archive
+        .db
+        .execute(
+            "UPDATE pending_events SET record=?1 WHERE event_id='$root'",
+            [serde_json::to_string(&pending).unwrap()],
+        )
+        .unwrap();
+    archive
+        .db
+        .execute(
+            "UPDATE pending_rooms SET sync_events=?1",
+            [serde_json::to_string(&vec![pending]).unwrap()],
+        )
+        .unwrap();
+    drop(before);
+    archive
+        .db
+        .execute_batch(
+            "DROP INDEX event_replacements;
+        ALTER TABLE events DROP COLUMN thread_count;
+        ALTER TABLE events DROP COLUMN thread_root;
+        ALTER TABLE events DROP COLUMN replacement_target;
+        ALTER TABLE pending_events DROP COLUMN thread_count;
+        ALTER TABLE pending_events DROP COLUMN thread_root;
+        ALTER TABLE pending_events DROP COLUMN replacement_target;
+        PRAGMA user_version=6;",
+        )
+        .unwrap();
+    // A malformed legacy record must roll back the entire migration.
+    let original: String = archive
+        .db
+        .query_row(
+            "SELECT record FROM pending_events WHERE event_id='$root'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    archive
+        .db
+        .execute(
+            "UPDATE pending_events SET record='{}' WHERE event_id='$root'",
+            [],
+        )
+        .unwrap();
+    drop(archive);
+    assert!(Archive::open(&root, ACCOUNT, SERVER).is_err());
+    let raw = Connection::open(root.join(storage::FILE)).unwrap();
+    assert_eq!(
+        raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    assert!(raw.prepare("SELECT thread_count FROM events").is_err());
+    raw.execute(
+        "UPDATE pending_events SET record=?1 WHERE event_id='$root'",
+        [original],
+    )
+    .unwrap();
+    drop(raw);
+    assert!(storage::open(&root, false).is_err());
+    search::rebuild_local(&root, Some(ACCOUNT)).unwrap();
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    let published = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+    assert_eq!(published.thread_count, Some(1));
+    assert!(!published.raw.to_string().contains("obsolete body"));
+    let resumed = archive.start(rooms, false, None).unwrap();
+    assert_eq!(resumed.id, run.id);
+    assert_eq!(resumed.sync_token.as_deref(), Some("after-upgrade"));
+    let cursor: String = archive
+        .db
+        .query_row("SELECT cursor FROM pending_rooms", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(cursor, "saved-cursor");
+    assert!(
+        archive
+            .missing_threads(&resumed, &room.id)
+            .unwrap()
+            .is_empty()
+    );
+    archive.reset_room(&resumed, &room.id).unwrap();
+    archive.commit_page(&resumed, &room.id, &[], None).unwrap();
+    assert!(
+        archive
+            .missing_threads(&resumed, &room.id)
+            .unwrap()
+            .is_empty()
+    );
+    let snapshot = finish(&mut archive, &resumed);
+    assert_eq!(
+        snapshot
+            .reader()
+            .event(&room.id, root_id)
+            .unwrap()
+            .unwrap()
+            .thread_count,
+        Some(0)
+    );
+    assert_eq!(
+        snapshot
+            .reader()
+            .event(&room.id, matrix_sdk::ruma::event_id!("$reply"))
+            .unwrap()
+            .unwrap()
+            .status,
+        EventStatus::Redacted
+    );
+    assert_eq!(
+        archive.published_token().unwrap().as_deref(),
+        Some("after-upgrade")
+    );
+    snapshot.reader().validate_all().unwrap();
 }

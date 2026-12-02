@@ -1,6 +1,7 @@
 mod archive;
 mod attachment;
 mod auth;
+mod event;
 mod export;
 mod matrix;
 mod mcp;

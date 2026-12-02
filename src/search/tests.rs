@@ -4,7 +4,10 @@ use matrix_sdk::ruma::{OwnedRoomId, RoomId, room_id};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::matrix::{Event, Membership, RoomInfo};
+use crate::{
+    event::Event,
+    matrix::{Membership, RoomInfo},
+};
 
 const ACCOUNT: &str = "@alice:example.test";
 const HOMESERVER: &str = "https://example.test/";

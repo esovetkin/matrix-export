@@ -52,6 +52,7 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     } else {
         None
     };
+    storage::preflight(root, account, None)?;
     let db = storage::open(root, apply)?;
     storage::identity(&db, account, None)?;
     let pages: u64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;

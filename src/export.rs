@@ -15,7 +15,8 @@ use crate::{
     Args,
     archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_archive_file},
     auth::Auth,
-    matrix::{self, Event, EventStatus, Inventory, RoomInfo},
+    event::{Event, ThreadBackfill},
+    matrix::{self, Inventory, RoomInfo},
     search,
 };
 
@@ -27,9 +28,8 @@ pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
         .join(crate::archive::storage::FILE)
         .try_exists()?
     {
-        let db = crate::archive::storage::open(&args.output, false)?;
-        crate::archive::storage::identity(
-            &db,
+        crate::archive::storage::preflight(
+            &args.output,
             Some(args.user.as_str()),
             args.homeserver.as_ref().map(|url| url.as_str()),
         )?;
@@ -442,7 +442,7 @@ where
     for root in roots {
         let mut cursor = None;
         let mut seen = BTreeSet::new();
-        let mut empty = true;
+        let mut evidence = ThreadBackfill::default();
         loop {
             let page = match matrix::retry(|| fetch(root.clone(), cursor.clone())).await {
                 Ok(page) => page,
@@ -465,13 +465,10 @@ where
                     );
                 }
             };
-            empty &= records.len() == page.chunk.len()
-                && records
-                    .iter()
-                    .all(|record| record.status == EventStatus::Redacted);
+            evidence.observe_page(&records, page.chunk.len());
             archive.commit_thread(run, id, &records)?;
             let Some(next) = page.next_batch_token else {
-                if empty {
+                if evidence.confirms_empty() {
                     archive.reconcile_empty_thread(run, id, &root)?;
                 }
                 break;
