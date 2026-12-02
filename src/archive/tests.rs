@@ -274,6 +274,155 @@ fn check_resumed_export_redactions(fresh: bool) {
 }
 
 #[test]
+fn full_rescan_preserves_best_known_representation_of_returned_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!main:example.test");
+    let rooms = std::slice::from_ref(&room);
+    let encrypted = |id, timestamp| {
+        Event::from_raw(
+            &room.id,
+            json!({
+                "event_id": id, "sender": ACCOUNT, "origin_server_ts": timestamp,
+                "type": "m.room.encrypted", "content": {"ciphertext": "fixture"}
+            }),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive.start(rooms, false, None).unwrap();
+    let retained = message(&room, "$retained", 1);
+    let recovered = message(&room, "$recovered", 2);
+    let mut redacted = message(&room, "$redacted", 3).raw;
+    redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+    let redacted = Event::from_raw(&room.id, redacted).unwrap().unwrap();
+    archive
+        .commit_page(
+            &run,
+            &room.id,
+            &[
+                message(&room, "$retained", 1),
+                encrypted("$recovered", 2),
+                message(&room, "$redacted", 3),
+                message(&room, "$omitted", 4),
+            ],
+            None,
+        )
+        .unwrap();
+    let initial = finish(&mut archive, &run);
+    assert_eq!(initial.rooms[0].undecryptable, 1);
+    let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+    assert_eq!(
+        reader
+            .message(&room.id, &retained.event_id)
+            .unwrap()
+            .unwrap()
+            .body,
+        "$retained"
+    );
+    assert_eq!(
+        reader
+            .message(&room.id, &recovered.event_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        EventStatus::Undecryptable
+    );
+    drop(reader);
+
+    let run = archive.start(rooms, true, None).unwrap();
+    assert!(
+        archive
+            .commit_page(
+                &run,
+                &room.id,
+                &[encrypted("$retained", 1), recovered],
+                Some("next")
+            )
+            .unwrap()
+    );
+    assert!(
+        archive
+            .commit_page(
+                &run,
+                &room.id,
+                &[redacted, encrypted("$new-locked", 5)],
+                None
+            )
+            .unwrap()
+    );
+    let mixed = finish(&mut archive, &run);
+    assert_eq!(mixed.rooms[0].status, "partial");
+    assert!(mixed.rooms[0].error.is_none());
+    assert_eq!(mixed.rooms[0].events, 4);
+    assert_eq!(mixed.rooms[0].undecryptable, 1);
+    mixed.reader().validate_all().unwrap();
+    let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+    for (id, status, body) in [
+        ("$retained", EventStatus::Readable, "$retained"),
+        ("$recovered", EventStatus::Readable, "$recovered"),
+        ("$redacted", EventStatus::Redacted, ""),
+        ("$new-locked", EventStatus::Undecryptable, ""),
+    ] {
+        let id = matrix_sdk::ruma::EventId::parse(id).unwrap();
+        let stored = mixed.reader().event(&room.id, &id).unwrap().unwrap();
+        assert_eq!(stored.status, status);
+        if status == EventStatus::Readable {
+            assert_eq!(stored.raw["content"]["body"], body);
+        } else if status == EventStatus::Redacted {
+            assert_eq!(stored.raw["content"], json!({}));
+        }
+        let indexed = reader.message(&room.id, &id).unwrap().unwrap();
+        assert_eq!(indexed.status, status);
+        assert_eq!(indexed.body, body);
+    }
+    let omitted = matrix_sdk::ruma::event_id!("$omitted");
+    assert!(mixed.reader().event(&room.id, omitted).unwrap().is_none());
+    assert!(reader.message(&room.id, omitted).unwrap().is_none());
+    drop(reader);
+
+    let run = archive.start(rooms, true, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &room.id,
+            &[
+                encrypted("$retained", 1),
+                encrypted("$recovered", 2),
+                message(&room, "$redacted", 3),
+                encrypted("$new-locked", 5),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(mixed.same_source(&finish(&mut archive, &run)));
+
+    let run = archive.start(rooms, true, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            &room.id,
+            &[encrypted("$retained", 1), encrypted("$recovered", 2)],
+            None,
+        )
+        .unwrap();
+    let complete = finish(&mut archive, &run);
+    assert_eq!(complete.rooms[0].status, "complete");
+    assert_eq!(complete.rooms[0].events, 2);
+    assert_eq!(complete.rooms[0].undecryptable, 0);
+    let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
+    for id in ["$retained", "$recovered"] {
+        let indexed = reader
+            .message(&room.id, &matrix_sdk::ruma::EventId::parse(id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.status, EventStatus::Readable);
+        assert_eq!(indexed.body, id);
+    }
+}
+
+#[test]
 fn full_rescans_preserve_known_redactions() {
     let temp = tempfile::tempdir().unwrap();
     let root = &temp.path().join("archive");

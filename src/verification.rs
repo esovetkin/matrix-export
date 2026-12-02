@@ -775,6 +775,34 @@ fn detects_missing_thread_replies_and_deduplicates_backfill() {
         .unwrap();
     assert!(archive.missing_threads(&run, id).unwrap().is_empty());
     assert_eq!(archive.publish(&run, None).unwrap().rooms[0].messages, 3);
+
+    let encrypted =
+        |event_id, timestamp| {
+            Event::from_raw(id, json!({
+            "event_id": event_id, "origin_server_ts": timestamp, "sender": "@bob:example.test",
+            "type": "m.room.encrypted", "content": {"ciphertext": "fixture"}
+        })).unwrap().unwrap()
+        };
+    let run = archive.start(&rooms, true, None).unwrap();
+    archive
+        .commit_page(
+            &run,
+            id,
+            &[encrypted("$root", 10), encrypted("$one", 20)],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        archive.missing_threads(&run, id).unwrap()[0].as_str(),
+        "$root"
+    );
+    archive
+        .commit_thread(&run, id, &[encrypted("$two", 30)])
+        .unwrap();
+    assert!(archive.missing_threads(&run, id).unwrap().is_empty());
+    let manifest = archive.publish(&run, None).unwrap();
+    assert_eq!(manifest.rooms[0].messages, 3);
+    assert_eq!(manifest.rooms[0].undecryptable, 0);
 }
 
 #[tokio::test]

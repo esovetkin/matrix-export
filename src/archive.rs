@@ -419,9 +419,10 @@ impl Archive {
     pub fn missing_threads(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<OwnedEventId>> {
         let mut stmt = self.db.prepare(r#"WITH effective AS (
             SELECT event_id,record FROM pending_events p WHERE p.room_id=?2
-                AND (?3 OR NOT EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id AND e.rank>p.rank))
-            UNION ALL SELECT event_id,record FROM events e WHERE e.room_id=?2 AND NOT ?3
-                AND NOT EXISTS(SELECT 1 FROM pending_events p WHERE p.room_id=e.room_id AND p.event_id=e.event_id AND p.rank>=e.rank)
+                AND NOT EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id AND e.rank>p.rank)
+            UNION ALL SELECT e.event_id,e.record FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
+                WHERE e.room_id=?2 AND (NOT ?3 OR p.event_id IS NOT NULL)
+                AND (p.event_id IS NULL OR p.rank<e.rank)
             ), visible AS (
                 SELECT event_id,record FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
                 AND NOT EXISTS(SELECT 1 FROM redactions WHERE room_id=?2 AND target=e.event_id)

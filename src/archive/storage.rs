@@ -394,16 +394,16 @@ pub fn publish(
         INSERT INTO changed_events
         WITH selected AS (
             SELECT c.room_id,c.event_id,
-                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
                      THEN p.timestamp ELSE e.timestamp END AS timestamp,
-                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
                      THEN p.rank ELSE e.rank END AS rank,
-                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                CASE WHEN p.event_id IS NOT NULL AND (e.event_id IS NULL OR p.rank>=e.rank)
                      THEN p.record ELSE e.record END AS record
             FROM candidate_ids c LEFT JOIN pending_events p USING(room_id,event_id)
             LEFT JOIN inherited i USING(room_id)
             LEFT JOIN events e ON e.room_id=c.room_id AND e.event_id=c.event_id AND
-                (i.room_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM pending_rooms r WHERE r.room_id=c.room_id))
+                (p.event_id IS NOT NULL OR i.room_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM pending_rooms r WHERE r.room_id=c.room_id))
         ), redacted AS (
             SELECT s.*, EXISTS(SELECT 1 FROM redactions t WHERE t.room_id=s.room_id AND t.target=s.event_id)
                 OR EXISTS(SELECT 1 FROM pending_redactions t WHERE t.room_id=s.room_id AND t.target=s.event_id) AS redact
