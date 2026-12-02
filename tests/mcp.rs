@@ -488,6 +488,110 @@ fn compaction_ignores_unrelated_and_unreadable_external_backups() {
 }
 
 #[test]
+fn compaction_succeeds_with_a_damaged_index_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"archive\"\n").unwrap();
+    publish(&root, false);
+    cli(&config, &["index", "rebuild"]);
+    let expected = cli(&config, &["search", "--query", "review plan"]);
+    let database = root.join("archive.sqlite3");
+    let index = root.join("search");
+    let pointer = index.join("current.json");
+    let active: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    let generation = index.join(format!(
+        "generation-{}",
+        active["generation"].as_str().unwrap()
+    ));
+    let old = index.join(format!("generation-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("sentinel"), b"retired generation").unwrap();
+    let db = Connection::open(&database).unwrap();
+    let revision: String = db
+        .query_row("SELECT revision FROM archive_state", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+
+    for damaged in ["{", "{\"generation\":\"invalid\"}"] {
+        let db = Connection::open(&database).unwrap();
+        db.execute_batch("CREATE TABLE scratch(payload BLOB); INSERT INTO scratch VALUES(zeroblob(1048576)); DROP TABLE scratch; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let free: u64 = db
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap();
+        assert!(free > 0);
+        drop(db);
+        let before = fs::metadata(&database).unwrap().len();
+        fs::write(&pointer, damaged).unwrap();
+
+        let result = matrix_export(&config)
+            .args(["archive", "compact", "--apply"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("SQLite compaction completed successfully")
+        );
+        let warning = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            warning.contains("reading Xapian index pointer"),
+            "{warning}"
+        );
+        assert!(warning.contains("index rebuild"), "{warning}");
+        assert!(fs::metadata(&database).unwrap().len() < before);
+        assert_eq!(fs::read_to_string(&pointer).unwrap(), damaged);
+        assert!(generation.is_dir());
+        assert_eq!(
+            fs::read(old.join("sentinel")).unwrap(),
+            b"retired generation"
+        );
+
+        let db = Connection::open(&database).unwrap();
+        let after_revision: String = db
+            .query_row("SELECT revision FROM archive_state", [], |row| row.get(0))
+            .unwrap();
+        let free: u64 = db
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(after_revision, revision);
+        assert_eq!(free, 0);
+    }
+    let permissions = fs::metadata(&index).unwrap().permissions();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o000)).unwrap();
+    let index_readable = fs::read_dir(&index).is_ok();
+    let result = matrix_export(&config)
+        .args(["archive", "compact", "--apply"])
+        .output();
+    fs::set_permissions(&index, permissions).unwrap();
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    if !index_readable {
+        assert!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .contains("search: unavailable")
+        );
+        let warning = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            warning.contains("opening Xapian index pointer"),
+            "{warning}"
+        );
+        assert!(warning.contains("index rebuild"), "{warning}");
+    }
+    assert!(generation.is_dir());
+    assert!(old.is_dir());
+    cli(&config, &["index", "rebuild"]);
+    assert_eq!(
+        cli(&config, &["search", "--query", "review plan"]),
+        expected
+    );
+    assert!(!old.exists());
+}
+
+#[test]
 fn thread_fallbacks_do_not_appear_as_explicit_replies() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

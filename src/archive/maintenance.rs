@@ -59,11 +59,13 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     let page_size: u64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
     let pending: bool =
         db.query_row("SELECT EXISTS(SELECT 1 FROM pending_run)", [], |r| r.get(0))?;
+    let search_size = size(&root.join("search"))
+        .map(|bytes| format!("{bytes} bytes"))
+        .unwrap_or_else(|_| "unavailable".to_owned());
     println!(
-        "SQLite: {} bytes, WAL: {} bytes, search: {} bytes; {pages} pages, {free} free ({} reclaimable bytes), pending: {pending}",
+        "SQLite: {} bytes, WAL: {} bytes, search: {search_size}; {pages} pages, {free} free ({} reclaimable bytes), pending: {pending}",
         size(&root.join(storage::FILE))?,
         size(&root.join("archive.sqlite3-wal"))?,
-        size(&root.join("search"))?,
         free * page_size
     );
     report_external_backups(root);
@@ -83,7 +85,12 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
             busy == 0,
             "archive compacted, but readers prevent WAL truncation"
         );
-        crate::search::cleanup_local(root)?;
+        println!("SQLite compaction completed successfully.");
+        if let Err(error) = crate::search::cleanup_local(root) {
+            eprintln!(
+                "Warning: search index generation cleanup could not be completed: {error:#}. Run ./matrix-export index rebuild with the same archive options."
+            );
+        }
     }
     Ok(())
 }
