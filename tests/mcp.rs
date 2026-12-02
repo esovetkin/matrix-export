@@ -422,6 +422,72 @@ fn ids(page: &Value) -> Vec<(&str, &str)> {
 }
 
 #[test]
+fn compaction_ignores_unrelated_and_unreadable_external_backups() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let root = parent.join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let config = temp.path().join("export.toml");
+    fs::write(&config, "output = \"parent/archive\"\n").unwrap();
+    publish(&root, false);
+    cli(&config, &["index", "rebuild"]);
+    let matching = parent.join("archive.legacy-readable");
+    fs::create_dir(&matching).unwrap();
+    fs::write(matching.join("payload"), b"backup").unwrap();
+    for name in ["data.legacy-readable", ".v4-backup-unrelated"] {
+        fs::create_dir(parent.join(name)).unwrap();
+    }
+    let unrelated = parent.join("data.legacy-unrelated");
+    let blocked = parent.join("archive.legacy-blocked").join("nested");
+    for path in [&unrelated, &blocked] {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let blocked_readable = fs::read_dir(&blocked).is_ok();
+    let compact = |mode| {
+        matrix_export(&config)
+            .args(["archive", "compact", mode])
+            .output()
+            .unwrap()
+    };
+    let results = ["--dry-run", "--apply"].map(compact);
+    for path in [&unrelated, &blocked] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for result in results {
+        assert!(result.status.success(), "{result:?}");
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(output.contains(&format!("External backup {}: 6 bytes", matching.display())));
+        for name in [
+            "data.legacy-readable",
+            "data.legacy-unrelated",
+            ".v4-backup-unrelated",
+        ] {
+            assert!(!output.contains(name), "{output}");
+        }
+        if !blocked_readable {
+            assert!(!output.contains("archive.legacy-blocked"), "{output}");
+        }
+    }
+
+    let permissions = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+    let parent_readable = fs::read_dir(&parent).is_ok();
+    let results = ["--dry-run", "--apply"].map(compact);
+    fs::set_permissions(&parent, permissions).unwrap();
+    for result in results {
+        assert!(result.status.success(), "{result:?}");
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(output.contains("SQLite:"));
+        if !parent_readable {
+            assert!(!output.contains("External backup"), "{output}");
+        }
+    }
+    cli(&config, &["search", "--query", "review plan"]);
+}
+
+#[test]
 fn thread_fallbacks_do_not_appear_as_explicit_replies() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");

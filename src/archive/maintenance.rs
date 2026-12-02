@@ -21,6 +21,31 @@ fn size(path: &Path) -> Result<u64> {
     }
 }
 
+fn report_external_backups(root: &Path) {
+    let Ok(root) = root.canonicalize() else {
+        return;
+    };
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        return;
+    };
+    let mut prefix = name.to_os_string();
+    prefix.push(".legacy-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && let Ok(bytes) = size(&entry.path())
+        {
+            println!("External backup {}: {bytes} bytes", entry.path().display());
+        }
+    }
+}
+
 pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     let _lock = if apply {
         Some(writer_lock(root)?)
@@ -41,27 +66,7 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
         size(&root.join("search"))?,
         free * page_size
     );
-    if let Some(parent) = root.parent() {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if entry.file_type()?.is_dir()
-                && (name.starts_with("data.legacy-") || name.starts_with(".v4-backup-"))
-            {
-                println!(
-                    "External backup {}: {} bytes",
-                    entry.path().display(),
-                    size(&entry.path())?
-                );
-            }
-        }
-    }
+    report_external_backups(root);
     if apply {
         ensure!(
             fs2::available_space(root)? >= pages.saturating_mul(page_size).saturating_mul(2),
