@@ -9,7 +9,7 @@ use std::{
 use crate::matrix::{Event, RoomInfo};
 use anyhow::{Context, Result, ensure};
 use matrix_sdk::ruma::{EventId, RoomId};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, functions::FunctionFlags, params, types::ValueRef};
 use uuid::Uuid;
 
 use super::{private_dir, try_lock, verify_private_dir};
@@ -57,6 +57,31 @@ fn configure(db: &Connection, write: bool) -> Result<()> {
     if write {
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "secure_delete", true)?;
+        db.create_scalar_function(
+            "event_records_equal",
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                let (left, right) = (ctx.get_raw(0), ctx.get_raw(1));
+                if left == right {
+                    return Ok(true);
+                }
+                let (ValueRef::Text(left), ValueRef::Text(right)) = (left, right) else {
+                    return Ok(false);
+                };
+                let decode = |bytes: &[u8]| {
+                    serde_json::from_slice::<serde_json::Value>(bytes).map_err(|_| {
+                        rusqlite::Error::UserFunctionError(Box::new(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid archived event record",
+                        )))
+                    })
+                };
+                Ok(decode(left)? == decode(right)?)
+            },
+        )?;
     }
     Ok(())
 }
@@ -490,7 +515,7 @@ pub fn publish(
             SELECT room_id,event_id,timestamp,rank,({normalize}) AS record FROM effective
         )
         SELECT f.* FROM normalized f LEFT JOIN events e USING(room_id,event_id)
-        WHERE f.timestamp IS NOT e.timestamp OR f.rank IS NOT e.rank OR f.record IS NOT e.record;
+        WHERE f.timestamp IS NOT e.timestamp OR f.rank IS NOT e.rank OR NOT event_records_equal(f.record,e.record);
         CREATE TEMP TABLE changed_rooms(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT OR IGNORE INTO changed_rooms SELECT room_id FROM changed_events;
         INSERT OR IGNORE INTO changed_rooms SELECT p.room_id FROM pending_rooms p LEFT JOIN rooms r USING(room_id)
@@ -568,7 +593,7 @@ pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()>
         AND (SELECT full_scan FROM pending_run)=0
         AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
             AND coalesce(({published_count}),0)=0
-            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND e.record=({merged}))",
+            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND event_records_equal(e.record,({merged})))",
         published_count=thread_count("e.record"),
         merged=merged_record("e", "p")
     ))?;
@@ -1118,6 +1143,39 @@ mod tests {
             assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
             assert!(!root.join(FILE).exists());
             assert_eq!(fs::read(journal).unwrap(), b"existing journal");
+        }
+    }
+    #[test]
+    fn event_record_comparison_preserves_json_value_distinctions() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db, true).unwrap();
+        for (left, right, equal) in [
+            (
+                Some(r#"{"outer":[{"a":1,"b":2},3]}"#),
+                Some(r#"{"outer":[{"b":2,"a":1},3]}"#),
+                true,
+            ),
+            (
+                Some(r#"{"outer":[1,2]}"#),
+                Some(r#"{"outer":[2,1]}"#),
+                false,
+            ),
+            (Some(r#"{"count":1}"#), Some(r#"{"count":2}"#), false),
+            (Some(r#"{"count":1}"#), Some(r#"{"count":1.0}"#), false),
+            (Some(r#"{"count":0}"#), Some(r#"{"count":false}"#), false),
+            (Some(r#"{"value":null}"#), Some(r#"{}"#), false),
+            (Some("null"), None, false),
+            (None, None, true),
+        ] {
+            assert_eq!(
+                db.query_row(
+                    "SELECT event_records_equal(?1,?2)",
+                    params![left, right],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap(),
+                equal
+            );
         }
     }
 }

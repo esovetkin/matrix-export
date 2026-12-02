@@ -17,7 +17,7 @@ matrix-sdk = { version = "=0.16.0", default-features = false, features = ["e2e-e
 rand = "0.9"
 rmcp = { version = "3.11.0", default-features = false, features = ["server", "macros", "schemars", "transport-io"] }
 rustix = { version = "1", features = ["fs", "termios"] }
-rusqlite = "0.37"
+rusqlite = { version = "0.37", features = ["functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

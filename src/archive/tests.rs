@@ -136,6 +136,151 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
 }
 
 #[test]
+fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
+    for count in [0, 1] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let room = info("!thread:example.test");
+        let rooms = std::slice::from_ref(&room);
+        let parent = |advertised: Option<i64>| {
+            let mut event = message(&room, "$root", 1);
+            event.raw["unsigned"] = if let Some(count) = advertised {
+                json!({"m.relations":{"m.thread":{"count":count}},"transaction_id":"same-transaction"})
+            } else {
+                json!({"transaction_id":"same-transaction"})
+            };
+            event
+        };
+        let events = |advertised| {
+            let mut events = vec![parent(advertised)];
+            if count > 0 {
+                let mut reply = message(&room, "$reply", 2);
+                reply.raw["content"]["m.relates_to"] =
+                    json!({"rel_type":"m.thread","event_id":"$root"});
+                events.push(reply);
+            }
+            events
+        };
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let run = archive.start(rooms, false, None).unwrap();
+        archive
+            .commit_page(&run, &room.id, &events(Some(count)), None)
+            .unwrap();
+        let initial = finish(&mut archive, &run);
+        let index_revision = search::Reader::open(&root, None).unwrap().revision;
+        let stored_record = |archive: &Archive| -> String {
+            archive
+                .db
+                .query_row(
+                    "SELECT record FROM events WHERE room_id=?1 AND event_id='$root'",
+                    [room.id.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let baseline = stored_record(&archive);
+        let reordered: String = archive.db.query_row(
+            "SELECT json_patch(?1,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',?2))))))",
+            params![serde_json::to_string(&parent(None)).unwrap(),count], |r| r.get(0)).unwrap();
+        assert_ne!(baseline, reordered);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&baseline).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&reordered).unwrap()
+        );
+
+        for (i, (full_scan, advertised)) in [
+            (false, None),
+            (false, Some(count)),
+            (false, None),
+            (false, Some(count)),
+            (true, None),
+            (true, Some(count)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let token = format!("checkpoint-{i}");
+            let run = archive
+                .start(
+                    rooms,
+                    full_scan,
+                    Some(SyncCheckpoint {
+                        token: &token,
+                        fresh: true,
+                        timeline: &Default::default(),
+                        omitted: &Default::default(),
+                    }),
+                )
+                .unwrap();
+            archive
+                .commit_page(&run, &room.id, &events(advertised), None)
+                .unwrap();
+            let staged: i64 = archive
+                .db
+                .query_row("SELECT count(*) FROM pending_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(staged, if full_scan { 1 + count } else { count });
+            assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
+            let snapshot = finish(&mut archive, &run);
+            assert!(initial.same_source(&snapshot));
+            assert_eq!(
+                event_values(&initial, &room),
+                event_values(&snapshot, &room)
+            );
+            assert!(archive.changed_rooms().is_empty());
+            assert!(archive.event_rooms().is_empty());
+            assert_eq!(stored_record(&archive), baseline);
+            assert_eq!(
+                archive.published_token().unwrap().as_deref(),
+                Some(token.as_str())
+            );
+            assert_eq!(
+                search::Reader::open(&root, None).unwrap().revision,
+                index_revision
+            );
+        }
+
+        archive
+            .db
+            .execute(
+                "UPDATE events SET record=?1 WHERE room_id=?2 AND event_id='$root'",
+                params![reordered, room.id.as_str()],
+            )
+            .unwrap();
+        let run = archive.start(rooms, false, None).unwrap();
+        archive
+            .commit_page(&run, &room.id, &events(Some(count)), None)
+            .unwrap();
+        assert!(initial.same_source(&finish(&mut archive, &run)));
+        assert_eq!(stored_record(&archive), reordered);
+        assert!(archive.event_rooms().is_empty());
+        assert_eq!(
+            search::Reader::open(&root, None).unwrap().revision,
+            index_revision
+        );
+
+        let run = archive.start(rooms, false, None).unwrap();
+        let mut changed = parent(Some(count));
+        changed.raw["content"]["body"] = json!("changed root body");
+        archive
+            .commit_page(&run, &room.id, &[changed], None)
+            .unwrap();
+        let updated = finish(&mut archive, &run);
+        assert_ne!(updated.run_id, initial.run_id);
+        assert_eq!(archive.event_rooms(), &[room.id.to_string()]);
+        assert_eq!(
+            search::Reader::open(&root, None)
+                .unwrap()
+                .message(&room.id, matrix_sdk::ruma::event_id!("$root"))
+                .unwrap()
+                .unwrap()
+                .body,
+            "changed root body"
+        );
+    }
+}
+
+#[test]
 fn redaction_target_arriving_after_its_tombstone_is_never_published_readable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
