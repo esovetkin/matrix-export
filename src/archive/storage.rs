@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
     time::Duration,
 };
@@ -126,15 +126,32 @@ pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connec
         "invalid archive homeserver"
     );
     let path = root.join(FILE);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let existing = root.join(format!("{FILE}{suffix}"));
+        ensure!(
+            !exists(&existing)?,
+            "refusing to initialize over existing archive file {}",
+            existing.display()
+        );
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".archive-initializing-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)?;
+    let temporary = tempfile::Builder::new()
+        .prefix("archive-")
+        .suffix(".sqlite3")
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(staging.path())?;
+    #[cfg(test)]
+    initialization_crash_point("created");
+    let mut db = Connection::open_with_flags(temporary.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     configure(&db, true)?;
-    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-    ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
+    let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    ensure!(
+        mode.eq_ignore_ascii_case("delete"),
+        "could not select rollback journal for archive initialization"
+    );
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
@@ -143,13 +160,31 @@ pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connec
         "INSERT INTO archive_state(singleton,archive_id,account,homeserver) VALUES(1,?1,?2,?3)",
         params![Uuid::new_v4().to_string(), account, homeserver],
     )?;
+    #[cfg(test)]
+    initialization_crash_point("before-commit");
     tx.commit()?;
+    #[cfg(test)]
+    initialization_crash_point("after-commit");
+    validate(&db)?;
+    identity(&db, Some(account), Some(homeserver))?;
+    db.close()
+        .map_err(|(_, error)| error)
+        .context("closing initialized archive")?;
+    temporary.as_file().sync_all()?;
+    #[cfg(test)]
+    initialization_crash_point("before-install");
+    let installed = temporary
+        .persist_noclobber(&path)
+        .map_err(|error| error.error)
+        .context("installing initialized archive without replacing an existing file")?;
+    drop(installed);
+    #[cfg(test)]
+    initialization_crash_point("after-install");
+    drop(staging);
     File::open(root)?
         .sync_all()
         .context("syncing archive directory")?;
-    validate(&db)?;
-    identity(&db, None, None)?;
-    Ok(db)
+    open(root, true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -622,6 +657,17 @@ fn require_pending_room(db: &Connection, run_id: Uuid, room: &str) -> Result<()>
 }
 
 #[cfg(test)]
+fn initialization_crash_point(point: &str) {
+    if std::env::var("MATRIX_TEST_INITIALIZATION_CRASH").as_deref() == Ok(point) {
+        let marker = std::env::var_os("MATRIX_TEST_INITIALIZATION_MARKER").unwrap();
+        std::fs::write(marker, point).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(test)]
 fn publication_crash_point(point: &str) {
     if std::env::var("MATRIX_TEST_PUBLICATION_CRASH").as_deref() == Ok(point) {
         let marker = std::env::var_os("MATRIX_TEST_PUBLICATION_MARKER").unwrap();
@@ -635,6 +681,7 @@ fn publication_crash_point(point: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
     #[test]
     fn directory_lock_serializes_writers() {
@@ -824,6 +871,138 @@ mod tests {
     }
 
     #[test]
+    fn initialization_crash_worker() {
+        let Some(root) = std::env::var_os("MATRIX_TEST_INITIALIZATION_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let _archive =
+            crate::archive::Archive::open(&root, "@alice:example.test", "https://example.test/")
+                .unwrap();
+    }
+
+    #[test]
+    fn initialization_process_interruption_is_atomic_and_resumable() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        const ACCOUNT: &str = "@alice:example.test";
+        const SERVER: &str = "https://example.test/";
+        for point in [
+            "created",
+            "before-commit",
+            "after-commit",
+            "before-install",
+            "after-install",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("archive");
+            let marker = temp.path().join("marker");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "archive::storage::tests::initialization_crash_worker",
+                    "--nocapture",
+                ])
+                .env("MATRIX_TEST_INITIALIZATION_ROOT", &root)
+                .env("MATRIX_TEST_INITIALIZATION_MARKER", &marker)
+                .env("MATRIX_TEST_INITIALIZATION_CRASH", point)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !marker.exists() {
+                if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(10)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("initialization worker did not reach {point}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+
+            let installed = point == "after-install";
+            assert_eq!(root.join(FILE).exists(), installed, "{point}");
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(!root.join(format!("{FILE}{suffix}")).exists(), "{point}");
+            }
+            let previous = if installed {
+                let db = open(&root, false).unwrap();
+                let mode: String = db
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                    .unwrap();
+                assert_eq!(mode, "delete");
+                let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
+                reader.validate_all().unwrap();
+                assert_eq!(reader.identity.revision, None);
+                Some(reader.identity.archive_id)
+            } else {
+                None
+            };
+            let orphaned = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .as_encoded_bytes()
+                        .starts_with(b".archive-initializing-")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(orphaned.len(), 1, "{point}");
+            assert_eq!(
+                fs::metadata(&orphaned[0]).unwrap().permissions().mode() & 0o077,
+                0
+            );
+
+            let mut archive = crate::archive::Archive::open(&root, ACCOUNT, SERVER).unwrap();
+            let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
+            reader.validate_all().unwrap();
+            assert_eq!(reader.identity.homeserver, SERVER);
+            assert_eq!(reader.identity.revision, None);
+            assert!(reader.rooms().unwrap().is_empty());
+            assert_eq!(reader.sync_token().unwrap(), None);
+            if let Some(previous) = previous {
+                assert_eq!(reader.identity.archive_id, previous);
+            }
+            let archive_id = reader.identity.archive_id;
+            drop(reader);
+            assert_eq!(
+                fs::metadata(root.join(FILE)).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let db = open(&root, false).unwrap();
+            let mode: String = db
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            drop(db);
+
+            let rooms = [serde_json::from_value::<RoomInfo>(serde_json::json!({
+                "id":"!main:example.test","name":null,"membership":"joined",
+                "via":[],"space_children":[],"member_names":{}
+            }))
+            .unwrap()];
+            let run = archive.start(&rooms, false, None).unwrap();
+            archive.commit_page(&run, &rooms[0].id, &[], None).unwrap();
+            archive.publish(&run, None).unwrap();
+            drop(archive);
+            let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
+            reader.validate_all().unwrap();
+            assert_eq!(reader.identity.archive_id, archive_id);
+            assert_eq!(
+                reader.identity.revision,
+                Some(Uuid::parse_str(&run.id).unwrap())
+            );
+            assert_eq!(reader.rooms().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn publication_crash_worker() {
         let Some(root) = std::env::var_os("MATRIX_TEST_PUBLICATION_ROOT") else {
             return;
@@ -908,5 +1087,20 @@ mod tests {
         assert!(open(&root, true).is_err());
         assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn orphaned_archive_journals_are_not_replaced() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("archive");
+            let _lock = writer_lock(&root).unwrap();
+            let journal = root.join(format!("{FILE}{suffix}"));
+            fs::write(&journal, b"existing journal").unwrap();
+            fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
+            assert!(!root.join(FILE).exists());
+            assert_eq!(fs::read(journal).unwrap(), b"existing journal");
+        }
     }
 }
