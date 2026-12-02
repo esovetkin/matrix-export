@@ -58,7 +58,7 @@ async fn run_with_auth(
     verify_private_dir(&root)?;
     let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
-    let mut resolved = resolve_attachment(&root, &snapshot, room, event)?;
+    resolve_attachment(&root, &snapshot, room, event)?;
     let directory = match directory {
         Some(directory) => std::path::absolute(directory)?,
         None => dirs::download_dir()
@@ -83,18 +83,19 @@ async fn run_with_auth(
         recover_keys: false,
         full: false,
     };
+    drop(snapshot);
     let auth = open_auth(&args).await?;
     let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
         .context("no published Matrix archive")?;
-    if !snapshot.same_source(&current) {
-        resolved = resolve_attachment(&root, &current, room, event)?;
-    }
+    let resolved = resolve_attachment(&root, &current, room, event)?;
+    let source_homeserver = current.homeserver.clone();
+    drop(current);
     let client = auth
         .connect()
         .await
         .context("opening the Matrix session saved by sync")?;
     ensure!(
-        client.homeserver().as_str() == current.homeserver,
+        client.homeserver().as_str() == source_homeserver,
         "saved Matrix session uses a different homeserver"
     );
     let client = &client;
@@ -113,7 +114,7 @@ async fn run_with_auth(
 }
 
 fn resolve_attachment(
-    root: &Path,
+    _root: &Path,
     snapshot: &PublishedArchive,
     room: &RoomId,
     event: &EventId,
@@ -123,7 +124,7 @@ fn resolve_attachment(
         .iter()
         .find(|entry| entry.room.id == room)
         .context("room is unavailable in the local archive")?;
-    let event = attachment_event(root, room, event)?;
+    let event = attachment_event(snapshot.reader(), room, event)?;
     ensure!(
         event.event_type == "m.sticker"
             || (event.event_type == "m.room.message"
@@ -136,18 +137,14 @@ fn resolve_attachment(
     Ok(event)
 }
 
-fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<Event> {
-    let mut original = None;
-    let mut edits = Vec::new();
-    room.visit_events(root, |event| {
-        if event.event_id == id {
-            original = Some(event);
-        } else if event.replacement().is_some_and(|(target, _)| target == id) {
-            edits.push(event);
-        }
-        Ok(())
-    })?;
-    let original = original.context("message is unavailable in the local archive")?;
+fn attachment_event(
+    reader: &crate::archive::storage::PublishedRead,
+    room: &PublishedRoom,
+    id: &EventId,
+) -> Result<Event> {
+    let original = reader
+        .event(&room.room.id, id)?
+        .context("message is unavailable in the local archive")?;
     ensure!(
         original.status == EventStatus::Readable,
         "message has no readable attachment"
@@ -160,13 +157,18 @@ fn attachment_event(root: &Path, room: &PublishedRoom, id: &EventId) -> Result<E
     {
         return Ok(original);
     }
-    Ok(edits
-        .into_iter()
-        .filter(|edit| edit.sender == original.sender && edit.event_type == original.event_type)
-        .max_by(|left, right| {
-            (left.origin_server_ts, &left.event_id).cmp(&(right.origin_server_ts, &right.event_id))
-        })
-        .unwrap_or(original))
+    let mut latest = None;
+    reader.visit_edits(&room.room.id, id, |event| {
+        if latest.is_none()
+            && event.sender == original.sender
+            && event.event_type == original.event_type
+            && event.replacement().is_some_and(|(target, _)| target == id)
+        {
+            latest = Some(event);
+        }
+        Ok(())
+    })?;
+    Ok(latest.unwrap_or(original))
 }
 
 fn content(event: &Event) -> &serde_json::Value {

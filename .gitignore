@@ -3,3 +3,7 @@
 
 /data/
 /matrix-export.toml
+
+/data.legacy-*/
+/.v4-backup-*/
+/.migration-*/

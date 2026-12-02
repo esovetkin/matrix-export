@@ -13,7 +13,7 @@ use matrix_sdk::{
 
 use crate::{
     Args,
-    archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_staging_file},
+    archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_archive_file},
     auth::Auth,
     matrix::{self, Event, Inventory, RoomInfo},
     search,
@@ -21,8 +21,19 @@ use crate::{
 
 pub async fn run(args: &Args, interrupted: &AtomicBool) -> Result<bool> {
     private_dir(&args.output).context("opening archive directory")?;
-    require_staging_file(&args.output)?;
-    crate::archive::maintenance::recover_prepared(&args.output, Some(args.user.as_str()))?;
+    require_archive_file(&args.output)?;
+    if args
+        .output
+        .join(crate::archive::storage::FILE)
+        .try_exists()?
+    {
+        let db = crate::archive::storage::open(&args.output, false)?;
+        crate::archive::storage::identity(
+            &db,
+            Some(args.user.as_str()),
+            args.homeserver.as_ref().map(|url| url.as_str()),
+        )?;
+    }
     let auth = Auth::open(args)?;
     run_with_auth(args, &auth, interrupted).await
 }
@@ -71,13 +82,14 @@ async fn export(
         args.user.as_str(),
         client.homeserver().as_str(),
     )?;
-    let previous = archive.published_snapshot()?;
-    if let Some(previous) = &previous {
-        if !args.full {
-            archive.require_incremental_base(previous)?;
-        }
-        search::ensure_current(&archive, previous, Some(interrupted))
-            .context("indexing the existing archive")?;
+    let mut previous = archive.published_snapshot()?;
+    if let Some(previous) = previous.as_mut() {
+        previous.release_reader();
+    }
+    if let Some(previous) = &previous
+        && !args.full
+    {
+        archive.require_incremental_base(previous)?;
     }
     let published_token = archive.published_token()?;
     let since = if args.full {
@@ -213,7 +225,7 @@ async fn export(
             complete_threads(&mut archive, &run, &room, &info.id).await?;
         }
     }
-    let manifest = archive.publish(&run, recovery_error)?;
+    let publication = archive.publish(&run, recovery_error)?;
     let current = archive
         .published_snapshot()?
         .context("published archive is missing")?;
@@ -222,24 +234,28 @@ async fn export(
     archive
         .collect_after_index(&current)
         .context("archive and search index are current, but archive cleanup failed")?;
-    let failed_rooms = manifest
+    let failed_rooms = publication
         .rooms
         .iter()
         .filter(|room| matches!(room.status.as_str(), "inaccessible" | "partial"))
         .count();
-    let skipped = manifest
+    let skipped = publication
         .rooms
         .iter()
         .filter(|room| room.status == "skipped")
         .count();
-    let undecryptable: u64 = manifest.rooms.iter().map(|room| room.undecryptable).sum();
-    let messages: u64 = manifest.rooms.iter().map(|room| room.messages).sum();
-    for entry in &manifest.rooms {
+    let undecryptable: u64 = publication
+        .rooms
+        .iter()
+        .map(|room| room.undecryptable)
+        .sum();
+    let messages: u64 = publication.rooms.iter().map(|room| room.messages).sum();
+    for entry in &publication.rooms {
         if let Some(error) = &entry.error {
             eprintln!("{}: {error}", entry.room.id);
         }
     }
-    if let Some(error) = &manifest.recovery_error {
+    if let Some(error) = &publication.recovery_error {
         eprintln!("{error}");
     }
     if undecryptable > 0 && !args.recover_keys {
@@ -249,10 +265,10 @@ async fn export(
     }
     println!(
         "{} · {messages} messages across {} rooms, {failed_rooms} partial or inaccessible, {skipped} skipped, {undecryptable} undecryptable events",
-        args.output.join("manifest.json").display(),
-        manifest.rooms.len(),
+        args.output.join("archive.sqlite3").display(),
+        publication.rooms.len(),
     );
-    Ok(manifest.partial())
+    Ok(publication.partial())
 }
 
 pub(crate) async fn fetch_inventory<'a, F, Fut>(

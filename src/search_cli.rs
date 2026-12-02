@@ -729,7 +729,7 @@ mod tests {
                     .iter()
                     .zip(&current.rooms)
                     .all(|(before, after)| {
-                        before.room.id == after.room.id && before.path == after.path
+                        before.room.id == after.room.id && before.events == after.events
                     })
             );
             advance_to(&archive, Some(&previous), &current, None).unwrap();

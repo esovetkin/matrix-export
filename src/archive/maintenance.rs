@@ -1,367 +1,84 @@
-use fs2::available_space;
-use rusqlite::OpenFlags;
+use super::{storage, writer_lock};
+use anyhow::{Result, ensure};
+use std::{fs, path::Path};
 
-use super::*;
-
-pub(super) const TEMP_PREFIX: &str = ".matrix-export-tmp-";
-
-fn uuid_name(name: &str) -> bool {
-    uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
-}
-
-fn digest_name(name: &str) -> bool {
-    name.len() == 64
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
-pub(super) fn room_object_path(path: &Path) -> bool {
-    path.to_str()
-        .and_then(|path| path.strip_prefix("objects/rooms/"))
-        .is_some_and(digest_name)
-}
-
-fn object_temp(name: &str) -> bool {
-    name.strip_prefix(TEMP_PREFIX).is_some_and(|suffix| {
-        suffix.len() == 12 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-    })
-}
-
-fn managed_path(path: &Path) -> bool {
-    let parts = path
-        .iter()
-        .map(|part| part.to_str().unwrap_or(""))
-        .collect::<Vec<_>>();
-    match parts.as_slice() {
-        ["objects", "rooms", file] => digest_name(file) || object_temp(file),
-        [".export", file] => {
-            object_temp(file)
-                || ["-journal", "-wal", "-shm"]
-                    .iter()
-                    .any(|suffix| file.strip_suffix(suffix).is_some_and(object_temp))
-        }
-        ["snapshots", file] => file.strip_suffix(".json").is_some_and(uuid_name),
-        _ => false,
-    }
-}
-
-pub(super) fn regular_path(root: &Path, relative: &Path) -> Result<fs::Metadata> {
-    ensure!(
-        relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-            && !relative.as_os_str().is_empty(),
-        "invalid archive path {}",
-        relative.display()
-    );
-    let mut path = root.to_owned();
-    let mut parts = relative.iter().peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let stat =
-            fs::symlink_metadata(&path).with_context(|| format!("checking {}", path.display()))?;
-        if parts.peek().is_none() {
-            ensure!(
-                stat.is_file(),
-                "expected a regular file at {}",
-                path.display()
-            );
-            return Ok(stat);
-        }
-        ensure!(stat.is_dir(), "expected a directory at {}", path.display());
-    }
-    unreachable!()
-}
-
-#[derive(Default)]
-pub(super) struct LiveFiles {
-    paths: BTreeSet<PathBuf>,
-}
-
-impl LiveFiles {
-    pub(super) fn add(&mut self, root: &Path, relative: &Path) -> Result<()> {
-        regular_path(root, relative)?;
-        self.paths.insert(relative.to_owned());
-        Ok(())
-    }
-
-    pub(super) fn manifest(&mut self, root: &Path, manifest: &PublishedArchive) -> Result<()> {
-        for room in &manifest.rooms {
-            if let Some(path) = &room.path {
-                self.add(root, path)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn obsolete(&self, root: &Path) -> Result<(ArchiveFiles, Vec<PathBuf>)> {
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        for base in ["objects", "snapshots", ".export"] {
-            discover(root, Path::new(base), &mut files, &mut dirs)?;
-        }
-        files.retain(|(path, _)| !self.paths.contains(path));
-        Ok((files, dirs))
-    }
-
-    pub(super) fn collect(&self, root: &Path) -> Result<()> {
-        let (files, dirs) = self.obsolete(root)?;
-        let mut touched = BTreeSet::new();
-        for (path, _) in files {
-            fs::remove_file(root.join(&path))?;
-            if let Some(parent) = path.parent() {
-                touched.insert(parent.to_owned());
-            }
-        }
-        for dir in dirs {
-            match fs::remove_dir(root.join(&dir)) {
-                Ok(()) => {
-                    touched.remove(&dir);
-                    touched.insert(dir.parent().unwrap_or(Path::new("")).to_owned());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        for dir in touched {
-            File::open(root.join(dir))?.sync_all()?;
-        }
-        Ok(())
-    }
-}
-
-type ArchiveFiles = Vec<(PathBuf, u64)>;
-
-fn discover(
-    root: &Path,
-    relative: &Path,
-    files: &mut ArchiveFiles,
-    dirs: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let stat = match fs::symlink_metadata(root.join(relative)) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+fn size(path: &Path) -> Result<u64> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     };
-    if !stat.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(root.join(relative))? {
-        let entry = entry?;
-        let path = relative.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_file() && managed_path(&path) {
-            files.push((path, entry.metadata()?.len()));
-        } else if kind.is_dir() {
-            let parts = path
-                .iter()
-                .map(|part| part.to_str().unwrap_or(""))
-                .collect::<Vec<_>>();
-            if matches!(parts.as_slice(), ["objects", "rooms"]) {
-                discover(root, &path, files, dirs)?;
-                dirs.push(path);
-            }
+    if metadata.is_dir() {
+        let mut total = 0;
+        for entry in fs::read_dir(path)? {
+            total += size(&entry?.path())?;
         }
+        Ok(total)
+    } else if metadata.is_file() {
+        Ok(metadata.len())
+    } else {
+        Ok(0)
     }
-    Ok(())
-}
-
-fn validate_baseline(db: &Connection, snapshot: &PublishedArchive) -> Result<()> {
-    let account: Option<(String, String)> = db
-        .query_row(
-            "SELECT account, homeserver FROM runs WHERE id = ?1",
-            [super::delta::CURRENT],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    ensure!(
-        account.as_ref().is_some_and(
-            |(user, server)| user == &snapshot.account && server == &snapshot.homeserver
-        ),
-        "{MISSING_INCREMENTAL_BASE}"
-    );
-    for room in &snapshot.rooms {
-        if room.path.is_none() {
-            continue;
-        }
-        let count: u64 = db.query_row(
-            "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND room_id = ?2",
-            params![super::delta::CURRENT, room.room.id.as_str()],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            count == room.events,
-            "staging event count differs from the published archive"
-        );
-    }
-    Ok(())
-}
-
-fn readonly(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
-}
-
-fn prepare_replace(root: &Path, required: u64) -> Result<()> {
-    let dir = root.join(".export");
-    ensure!(
-        available_space(&dir)? >= required,
-        "insufficient free space to repack SQLite (need about {required} bytes)"
-    );
-    let db = Connection::open(root.join(STAGING_DB))?;
-    let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    if mode != "delete" {
-        let next: String = db.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
-        ensure!(
-            next == "delete",
-            "could not checkpoint staging before repacking"
-        );
-    }
-    drop(db);
-    for suffix in ["-wal", "-shm", "-journal"] {
-        ensure!(
-            !root.join(format!("{STAGING_DB}{suffix}")).try_exists()?,
-            "SQLite sidecar is still in use"
-        );
-    }
-    Ok(())
-}
-
-fn replace_staging(root: &Path, temp: tempfile::NamedTempFile, db: Connection) -> Result<()> {
-    let integrity: String = db.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
-    ensure!(
-        integrity == "ok",
-        "replacement staging failed integrity check: {integrity}"
-    );
-    db.close().map_err(|(_, error)| error)?;
-    temp.as_file().sync_all()?;
-    temp.persist(root.join(STAGING_DB))
-        .context("installing compacted staging database")?;
-    File::open(root.join(".export"))?.sync_all()?;
-    Ok(())
-}
-
-fn staging_temp(root: &Path) -> Result<tempfile::NamedTempFile> {
-    Ok(tempfile::Builder::new()
-        .prefix(TEMP_PREFIX)
-        .rand_bytes(12)
-        .tempfile_in(root.join(".export"))?)
 }
 
 pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
-    verify_private_dir(root)?;
-    verify_private_dir(&root.join(".export"))?;
-    let _writer = lock(&root.join(".export/writer.lock"))?;
-    regular_path(root, Path::new("manifest.json"))?;
-    let snapshot = PublishedArchive::load(root, account)?.context("no published Matrix archive")?;
-    require_staging_file(root)?;
-    let staging_size = regular_path(root, Path::new(STAGING_DB))?.len();
-    let db = readonly(&root.join(STAGING_DB))?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    require_staging_version(version)?;
-    let state = super::delta::checkpoint(&db)?;
-    let live = super::delta::live_files(&db, root, &snapshot)?;
-    let active = snapshot.run_id.to_string();
-    let pending = db.query_row("SELECT COUNT(*) FROM runs WHERE published = 0", [], |r| {
-        r.get::<_, usize>(0)
-    })?;
-    let free = db.pragma_query_value(None, "freelist_count", |r| r.get::<_, u64>(0))?;
-    let page = db.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
-    report(
-        root,
-        &live,
-        &active,
-        state.previous.as_deref(),
-        pending,
-        staging_size,
-        free * page,
-    )?;
+    let _lock = if apply {
+        Some(writer_lock(root)?)
+    } else {
+        None
+    };
+    let db = storage::open(root, apply)?;
+    storage::identity(&db, account, None)?;
+    let pages: u64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    let free: u64 = db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    let page_size: u64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    let pending: bool =
+        db.query_row("SELECT EXISTS(SELECT 1 FROM pending_run)", [], |r| r.get(0))?;
+    println!(
+        "SQLite: {} bytes, WAL: {} bytes, search: {} bytes; {pages} pages, {free} free ({} reclaimable bytes), pending: {pending}",
+        size(&root.join(storage::FILE))?,
+        size(&root.join("archive.sqlite3-wal"))?,
+        size(&root.join("search"))?,
+        free * page_size
+    );
+    if let Some(parent) = root.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type()?.is_dir()
+                && (name.starts_with("data.legacy-") || name.starts_with(".v4-backup-"))
+            {
+                println!(
+                    "External backup {}: {} bytes",
+                    entry.path().display(),
+                    size(&entry.path())?
+                );
+            }
+        }
+    }
     if apply {
         ensure!(
-            state.revision.as_deref() == Some(&active),
-            "resume sync to finish the prepared publication"
+            fs2::available_space(root)? >= pages.saturating_mul(page_size).saturating_mul(2),
+            "insufficient space to vacuum archive"
         );
-        validate_baseline(&db, &snapshot)?;
-        crate::search::verify_current_for_maintenance(root, &snapshot)?;
-        drop(db);
-        prepare_replace(root, staging_size.saturating_add(16 * 1024 * 1024))?;
-        let temp = staging_temp(root)?;
-        let source = readonly(&root.join(STAGING_DB))?;
-        source.execute(
-            "VACUUM INTO ?1",
-            [temp.path().to_str().context("invalid temporary path")?],
-        )?;
-        drop(source);
-        let compacted = Connection::open(temp.path())?;
-        validate_baseline(&compacted, &snapshot)?;
-        replace_staging(root, temp, compacted)?;
-        live.collect(root)?;
-        println!(
-            "Archive compacted. Staging now uses {} bytes.",
-            fs::metadata(root.join(STAGING_DB))?.len()
-        );
-    }
-    Ok(())
-}
-
-fn report(
-    root: &Path,
-    live: &LiveFiles,
-    active: &str,
-    previous: Option<&str>,
-    pending: usize,
-    staging_size: u64,
-    estimated_savings: u64,
-) -> Result<()> {
-    let (obsolete, _) = live.obsolete(root)?;
-    let protected_bytes = live.paths.iter().try_fold(0_u64, |sum, path| {
-        Ok::<_, anyhow::Error>(sum + regular_path(root, path)?.len())
-    })?;
-    println!("Active snapshot {active}");
-    println!("Previous snapshot {}", previous.unwrap_or("unavailable"));
-    println!("Pending operations {pending}");
-    println!(
-        "Protected files {} ({protected_bytes} bytes)",
-        live.paths.len()
-    );
-    println!(
-        "Obsolete files {} ({} bytes)",
-        obsolete.len(),
-        obsolete.iter().map(|(_, size)| size).sum::<u64>()
-    );
-    println!("Staging {staging_size} bytes (estimated savings {estimated_savings} bytes)");
-    Ok(())
-}
-
-pub(crate) fn recover_prepared(root: &Path, account: Option<&str>) -> Result<()> {
-    if !root.join(STAGING_DB).try_exists()? {
-        return Ok(());
-    }
-    let db = readonly(&root.join(STAGING_DB))?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != STAGING_VERSION {
-        if version != 0 || root.join("manifest.json").try_exists()? {
-            require_staging_version(version)?;
-        }
-        return Ok(());
-    }
-    let owner: Option<(String, String)> = db
-        .query_row(
-            "SELECT r.account, r.homeserver FROM prepared p JOIN runs r ON r.id = p.run_id",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    drop(db);
-    if let Some((user, server)) = owner {
+        let reader = storage::PublishedRead::open(root, account)?;
+        reader.validate_all()?;
+        drop(reader);
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        ensure!(busy == 0, "archive readers are busy; retry compaction");
+        db.execute_batch("VACUUM; PRAGMA optimize;")?;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         ensure!(
-            account.is_none_or(|account| account == user),
-            "prepared archive belongs to a different account"
+            busy == 0,
+            "archive compacted, but readers prevent WAL truncation"
         );
-        Archive::open(root, &user, &server)?;
+        crate::search::cleanup_local(root)?;
     }
     Ok(())
 }

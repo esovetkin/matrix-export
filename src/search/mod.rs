@@ -7,7 +7,7 @@ mod xapian;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{BufRead, BufReader, BufWriter, ErrorKind, Seek, Write},
     ops::ControlFlow,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -31,13 +31,14 @@ pub(crate) use query::SearchQuery;
 pub(crate) use xapian::UnsupportedNgramWildcard;
 use xapian::{Order, Query, Transaction};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const METADATA: &str = "matrix_export";
 const PAGE_SIZE: u32 = 50;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Catalog {
     version: u32,
+    archive_id: Uuid,
     source: Uuid,
     account: String,
     homeserver: String,
@@ -47,6 +48,7 @@ impl From<&PublishedArchive> for Catalog {
     fn from(snapshot: &PublishedArchive) -> Self {
         Self {
             version: VERSION,
+            archive_id: snapshot.archive_id,
             source: snapshot.run_id,
             account: snapshot.account.clone(),
             homeserver: snapshot.homeserver.clone(),
@@ -57,6 +59,7 @@ impl From<&PublishedArchive> for Catalog {
 impl Catalog {
     fn matches(&self, snapshot: &PublishedArchive) -> bool {
         self.version == VERSION
+            && self.archive_id == snapshot.archive_id
             && self.source == snapshot.run_id
             && self.account == snapshot.account
             && self.homeserver == snapshot.homeserver
@@ -96,12 +99,11 @@ fn checkpoint(interrupted: Option<&AtomicBool>) -> Result<()> {
 }
 
 fn index_root(root: &Path) -> PathBuf {
-    root.join(".export/search")
+    root.join("search")
 }
 
 fn writer_root(root: &Path) -> Result<PathBuf> {
     archive::private_dir(root)?;
-    archive::private_dir(&root.join(".export"))?;
     let path = index_root(root);
     archive::private_dir(&path)?;
     Ok(path)
@@ -173,8 +175,12 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
     require_snapshot(root, account)?;
+    let _lock = archive::writer_lock(root)?;
+    rebuild_locked(root, account)
+}
+
+pub(crate) fn rebuild_locked(root: &Path, account: Option<&str>) -> Result<Stats> {
     let path = writer_root(root)?;
-    let _lock = archive::lock(&root.join(".export/writer.lock"))?;
     let snapshot = require_snapshot(root, account)?;
     rebuild(root, &path, &snapshot, None)
 }
@@ -213,6 +219,7 @@ fn build_generation(
         .mode(0o600)
         .open(directory.join("lease"))?;
     lease.sync_all()?;
+    snapshot.reader().validate_all()?;
     let mut stats = Stats::default();
     let db = directory.join("db");
     archive::private_dir(&db)?;
@@ -223,7 +230,7 @@ fn build_generation(
         upsert_room(&transaction, &Room::from(room))?;
         stats.rooms += 1;
         project::visit(
-            root,
+            snapshot.reader(),
             path,
             room,
             || checkpoint(interrupted),
@@ -272,6 +279,14 @@ fn build_generation(
     Ok(stats)
 }
 
+pub(crate) fn cleanup_local(root: &Path) -> Result<()> {
+    let path = index_root(root);
+    if let Some(active) = pointer(&path)? {
+        cleanup(&path, active)?;
+    }
+    Ok(())
+}
+
 fn cleanup(path: &Path, active: Pointer) -> Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -318,6 +333,7 @@ fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>
     Ok(catalog.matches(expected).then_some(current))
 }
 
+#[cfg(test)]
 pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
     ensure!(
         index_for(root, snapshot)?.is_some(),
@@ -350,39 +366,64 @@ pub fn advance_to(
     let root = archive.root();
     let path = writer_root(root)?;
     if let Some(previous) = previous
+        && archive.previous_revision() == Some(previous.run_id)
         && let Some(active) = index_for(root, previous)?
     {
-        let old: BTreeMap<_, _> = previous
-            .rooms
-            .iter()
-            .map(|room| (&room.room.id, room))
-            .collect();
-        let new: BTreeMap<_, _> = current
-            .rooms
-            .iter()
-            .map(|room| (&room.room.id, room))
-            .collect();
-        let mut writer =
-            xapian::Writer::open(&generation(&path, active.generation).join("db"), false)?;
+        let db = generation(&path, active.generation).join("db");
+        let reader = xapian::Reader::open(&db)?;
+        let mut spool = BufWriter::new(tempfile::tempfile_in(&path)?);
+        for room in &current.rooms {
+            if archive
+                .changed_rooms()
+                .binary_search(&room.room.id.to_string())
+                .is_ok()
+            {
+                checkpoint(interrupted)?;
+                let info = Room::from(room);
+                let before = previous
+                    .rooms
+                    .iter()
+                    .find(|old| old.room.id == room.room.id)
+                    .map(Room::from);
+                if before.as_ref() != Some(&info) {
+                    write_operation(&mut spool, &IndexOperation::Room(info))?;
+                }
+                if archive
+                    .event_rooms()
+                    .binary_search(&room.room.id.to_string())
+                    .is_ok()
+                {
+                    delta_room(
+                        current.reader(),
+                        &path,
+                        &reader,
+                        &mut spool,
+                        room,
+                        interrupted,
+                    )?;
+                }
+            }
+        }
+        drop(reader);
+        spool.flush()?;
+        let mut spool = spool.into_inner()?;
+        spool.rewind()?;
+        let mut writer = xapian::Writer::open(&db, false)?;
         let state = writer.state(METADATA)?;
         ensure!(
             serde_json::from_slice::<Catalog>(&state.value)? == Catalog::from(previous),
             "Xapian index base changed while opening the writer"
         );
         let transaction = writer.begin()?;
-        for (id, &room) in &new {
-            let before = old.get(id).copied();
-            let info = Room::from(room);
-            if before.map(Room::from).as_ref() != Some(&info) {
-                upsert_room(&transaction, &info)?;
+        for line in BufReader::new(spool).lines() {
+            checkpoint(interrupted)?;
+            match serde_json::from_str::<IndexOperation>(&line?)? {
+                IndexOperation::Room(room) => upsert_room(&transaction, &room)?,
+                IndexOperation::Message(message) => {
+                    upsert_message(&transaction, &message, &serde_json::to_vec(&message)?)?
+                }
+                IndexOperation::Delete(key) => transaction.delete(&key)?,
             }
-            if before.and_then(|entry| entry.path.as_ref()) != room.path.as_ref() {
-                delta_room(root, &path, &transaction, before, Some(room), interrupted)?;
-            }
-        }
-        for (id, &room) in old.iter().filter(|(id, _)| !new.contains_key(*id)) {
-            delta_room(root, &path, &transaction, Some(room), None, interrupted)?;
-            transaction.delete(&room_document_key(id))?;
         }
         checkpoint(interrupted)?;
         validated_source(root, current)?;
@@ -394,47 +435,64 @@ pub fn advance_to(
     }
 }
 
+#[derive(Serialize, Deserialize)]
+enum IndexOperation {
+    Room(Room),
+    Message(Message),
+    Delete(String),
+}
+
+fn write_operation(output: &mut impl Write, operation: &IndexOperation) -> Result<()> {
+    serde_json::to_writer(&mut *output, operation)?;
+    output.write_all(b"\n")?;
+    Ok(())
+}
+
 fn delta_room(
-    root: &Path,
+    source: &archive::storage::PublishedRead,
     path: &Path,
-    tx: &Transaction<'_>,
-    old: Option<&PublishedRoom>,
-    new: Option<&PublishedRoom>,
+    reader: &xapian::Reader,
+    spool: &mut impl Write,
+    room: &PublishedRoom,
     interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
     let mut existing = BTreeMap::new();
-    if let Some(old) = old {
-        project::visit(
-            root,
-            path,
-            old,
-            || checkpoint(interrupted),
-            |message| {
-                let key = message_key(&message.room_id, &message.event_id);
-                let fingerprint = archive::hash(&serde_json::to_vec(&message)?);
-                existing.insert(key, fingerprint);
-                Ok(())
-            },
-        )?;
+    let term = room_key(&room.room.id);
+    let mut after = 0;
+    const BATCH: u32 = 1024;
+    loop {
+        checkpoint(interrupted)?;
+        let (last, rows) = reader.term_documents(&term, MESSAGE, after, BATCH)?;
+        let len = rows.len() as u32;
+        for data in rows {
+            let message: Message = serde_json::from_slice(&data)?;
+            existing.insert(
+                message_key(&message.room_id, &message.event_id),
+                archive::hash(&data),
+            );
+        }
+        if len < BATCH {
+            break;
+        }
+        ensure!(last > after, "Xapian document scan did not advance");
+        after = last;
     }
-    if let Some(new) = new {
-        project::visit(
-            root,
-            path,
-            new,
-            || checkpoint(interrupted),
-            |message| {
-                let key = message_key(&message.room_id, &message.event_id);
-                let data = serde_json::to_vec(&message)?;
-                if existing.remove(&key).as_deref() != Some(&archive::hash(&data)) {
-                    upsert_message(tx, &message, &data)?;
-                }
-                Ok(())
-            },
-        )?;
-    }
-    for key in existing.keys() {
-        tx.delete(key)?;
+    project::visit(
+        source,
+        path,
+        room,
+        || checkpoint(interrupted),
+        |message| {
+            let key = message_key(&message.room_id, &message.event_id);
+            let data = serde_json::to_vec(&message)?;
+            if existing.remove(&key).as_deref() != Some(&archive::hash(&data)) {
+                write_operation(spool, &IndexOperation::Message(message))?;
+            }
+            Ok(())
+        },
+    )?;
+    for key in existing.into_keys() {
+        write_operation(spool, &IndexOperation::Delete(key))?;
     }
     Ok(())
 }
@@ -454,7 +512,6 @@ impl Reader {
 
     fn open_snapshot(root: &Path, snapshot: PublishedArchive) -> Result<Self> {
         archive::verify_private_dir(root)?;
-        archive::verify_private_dir(&root.join(".export"))?;
         let path = index_root(root);
         archive::verify_private_dir(&path)?;
         for _ in 0..3 {
@@ -483,6 +540,7 @@ impl Reader {
                 catalog.matches(&snapshot),
                 "search index is stale, incompatible, or belongs to another archive"
             );
+            validated_source(root, &snapshot)?;
             return Ok(Self {
                 db,
                 _lease: lease,

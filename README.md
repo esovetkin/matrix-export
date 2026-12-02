@@ -34,30 +34,27 @@ Sync exports message history and attachment references. Download individual atta
 
 Network attachment requests wait up to three minutes for another download or sync using the same Matrix account profile.
 
-Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its local staging database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. A sync without a saved token fetches a fresh room inventory and can stop history pagination at an archived boundary. Each published snapshot contains cumulative history.
+Rerun the same command and options after Ctrl+C to resume. The exporter stores the Matrix sync token in its authoritative SQLite database. Once a token is available, it fetches history only for rooms with timeline or membership changes, new rooms, and rooms that need a retry. A sync without a saved token fetches a fresh room inventory and can stop history pagination at an archived boundary. Published history is visible through a consistent SQLite read transaction.
 
 ```sh
 matrix-export --non-interactive
 ```
 
-Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails or a refreshed room inventory omits an archived room, its previously published history stays available in the archive and search index. Invites skip history fetching and keep previously archived messages searchable. The manifest reports rooms whose history could not be refreshed. Completed room rescans can replace their history. The manifest records the base run ID for incremental exports.
+Run `matrix-export sync` for the same incremental export and search-index update. Use `--full` to look for older events that arrived behind the saved boundary or to retry historical decryption after importing keys. If a room scan fails or a refreshed room inventory omits an archived room, its previously published history stays available in the archive and search index. Invites skip history fetching and keep previously archived messages searchable. The published room summaries report rooms whose history could not be refreshed. Completed full room rescans can replace their history.
 
 ## Archive storage and maintenance
 
-Archives share unchanged room files across snapshots and store one committed event baseline in SQLite. A sync with no visible changes saves its checkpoint and keeps the current manifest and search revision. After a successful archive and index update, the exporter keeps the current and previous snapshots and collects files they no longer reference. An interrupted sync keeps its staged changes. If indexing fails, the exporter keeps the files for both snapshots until sync or `index rebuild` repairs the index.
+The archive stores committed events, room metadata, permanent redaction tombstones, the sync checkpoint and interrupted-run progress in `<output>/archive.sqlite3`. SQLite commits publish all visible changes and the checkpoint atomically. A token-only sync keeps the published revision and matching search index unchanged. The database uses WAL mode; journal sidecars are normal while connections are active.
 
 ```sh
 matrix-export archive compact --dry-run
 matrix-export archive compact --apply
 ```
 
-Both commands work offline. The dry run reports protected and reclaimable files and estimates SQLite savings. Apply compacts the database and removes obsolete managed files.
+Both commands work offline. Dry run reports SQLite and search sizes, page counts, reclaimable SQLite space and pending history. Apply checkpoints and vacuums SQLite, preserving published and pending data. A stale search index does not prevent compaction.
 
-Sync and compaction require SQLite staging schema v5. Published manifests require room files under `objects/rooms/<sha256>` and explicit `via`, `space_children`, and `member_names` room fields.
+For a backup, stop writers and checkpoint the database before copying it, or use SQLite's online backup mechanism. A consistent `archive.sqlite3` is sufficient to rebuild search offline using `matrix-export index rebuild`. Keep the SDK profile and keyring separately if transferring authentication and encryption state. SQLite transaction recovery does not replace independent backups for physical corruption or deletion. Redactions remove readable content from the logical archive and index; older bytes may remain in retained backups, filesystem snapshots, WAL frames or free pages. Physical erasure requires a separate retention policy.
 
-Apply requires a current search index and a matching staging database. If the index is stale, run `matrix-export index rebuild` and retry. After interrupting compaction, rerun the same command to finish reclaiming space.
-
-Stop sync and maintenance before copying an archive. For an offline search copy, keep `manifest.json` and the room files it references. The room files live under `objects/rooms/`. Rebuild search on the copy with `matrix-export index rebuild`. Rebuild uses the published snapshot and works with missing or unreadable staging. Sync handles prepared publications, and sync or archive compaction handles archive cleanup. To keep syncing the copy, copy the entire output directory, including the matching `.export/staging.sqlite3`, `snapshots/` when present, and files used by any interrupted run. If the staging baseline is missing or belongs to another snapshot, sync exits before publication.
 
 ## Search and browse locally
 
@@ -69,7 +66,7 @@ matrix-export message --room='!room:example.org' --event='$event'
 
 These commands work offline using `--config` and `--output`. With an explicit output directory, an account setting is optional. An ordinary sync builds a missing index and updates it after each publication. The index includes messages and threads in the current cumulative archive, including rooms you have left that are still present. It shows metadata placeholders for redacted messages and encrypted events the exporter could not decrypt.
 
-The Xapian index is stored under `<output>/.export/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
+The Xapian index is stored under `<output>/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive.
 
 Search requires index format v4. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
 
@@ -165,7 +162,7 @@ A quoted room filter such as `room:"!alerts"` searches room names when the index
 
 ## Read the archive
 
-Open `matrix-archive/manifest.json` for room membership, date ranges, counts, output paths, and problems. Follow its relative paths to the room JSON Lines files. Records are ordered by server timestamp in milliseconds, then by event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event.
+The `rooms` table in `archive.sqlite3` contains room membership, date ranges, counts and problems. The `events` table stores normalized event records, ordered for traversal by server timestamp in milliseconds, then event ID. Each record includes the Matrix event and an export status. A redacted record may contain only the surviving metadata. An undecryptable record preserves the encrypted event.
 
 History depends on what your account can access and what the homeserver retains. Pending invites and knocks are reported as skipped. The session and crypto store are outside the archive under the user's application state directory. The exporter uses the system keyring when `secret-tool` is available and falls back to a private session file.
 

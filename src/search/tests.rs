@@ -289,14 +289,18 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     archive.publish(&run, None).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
     archive::private_dir(&copy).unwrap();
-    fs::copy(src.join("manifest.json"), copy.join("manifest.json")).unwrap();
-    for entry in &snapshot.rooms {
-        if let Some(relative) = &entry.path {
-            fs::create_dir_all(copy.join(relative).parent().unwrap()).unwrap();
-            fs::copy(src.join(relative), copy.join(relative)).unwrap();
-        }
-    }
-    assert!(!copy.join(".export/staging.sqlite3").exists());
+    let db = archive::storage::open(&src, false).unwrap();
+    db.execute(
+        "VACUUM INTO ?1",
+        [copy.join("archive.sqlite3").to_str().unwrap()],
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        copy.join("archive.sqlite3"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     assert_eq!(
         rebuild_local(&copy, None).unwrap(),
         Stats {
@@ -304,33 +308,14 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
             messages: 6
         }
     );
-    let manifest = fs::read(copy.join("manifest.json")).unwrap();
-    let error = archive::require_staging_file(&copy).unwrap_err();
-    assert!(error.to_string().contains("staging baseline"));
-    assert!(!copy.join(".export/staging.sqlite3").exists());
-
-    let Err(error) = Archive::open(&copy, ACCOUNT, HOMESERVER) else {
-        panic!("archive without a staging baseline opened for sync");
-    };
-    assert!(error.to_string().contains("staging baseline"));
-    assert!(!copy.join(".export/staging.sqlite3").exists());
+    assert_eq!(
+        archive::storage::open(&copy, false)
+            .unwrap()
+            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "delete"
+    );
     archive.require_incremental_base(&snapshot).unwrap();
-    assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
-
-    let staging = copy.join(".export/staging.sqlite3");
-    let corrupt = [b'x'; 128];
-    fs::write(&staging, corrupt).unwrap();
-    fs::remove_file(index_root(&copy).join("current.json")).unwrap();
-    assert_eq!(
-        rebuild_local(&copy, None).unwrap(),
-        Stats {
-            rooms: 3,
-            messages: 6
-        }
-    );
-    assert_eq!(fs::read(&staging).unwrap(), corrupt);
-    assert_eq!(fs::read(copy.join("manifest.json")).unwrap(), manifest);
-
     let reader = Reader::open(&copy, None).unwrap();
     assert_eq!(
         ids(&reader, &ROOM_ID),
@@ -366,61 +351,32 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
     assert!(Reader::open(&copy, Some("@other:example.test")).is_err());
 
     let current = pointer(&index_root(&copy)).unwrap().unwrap();
-    let manifest_path = copy.join("manifest.json");
-    for missing in [false, true] {
-        let mut invalid: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
-        let entry = invalid["rooms"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|entry| entry["room"]["id"] == ROOM_ID.as_str())
-            .unwrap();
-        if missing {
-            entry.as_object_mut().unwrap().remove("path").unwrap();
-        } else {
-            entry["path"] = serde_json::Value::Null;
-        }
-        fs::write(&manifest_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-        let error = rebuild_local(&copy, None).unwrap_err().to_string();
-        assert!(
-            error.contains("missing room object path in manifest"),
-            "{error}"
-        );
-        assert!(error.contains(ROOM_ID.as_str()), "{error}");
-        assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
-        fs::write(&manifest_path, &manifest).unwrap();
-        assert_eq!(search_count(&Reader::open(&copy, None).unwrap(), "café"), 1);
-    }
-    let room = snapshot
-        .rooms
-        .iter()
-        .find(|room| room.room.id == *ROOM_ID)
-        .unwrap();
-    let path = copy.join(room.path.as_deref().unwrap());
-    let original = fs::read_to_string(&path).unwrap();
-    let altered = original.replacen("Café", "Decoy", 1);
-    assert_ne!(altered, original);
-    for (bytes, expected_error) in [
-        (altered.as_str(), "archive object digest mismatch"),
-        (
-            original.trim_end_matches('\n'),
-            "archive object digest mismatch",
-        ),
-        (
-            original.split_once('\n').unwrap().1,
-            "event count does not match",
-        ),
-        ("{invalid json}\n", "invalid event"),
-    ] {
-        fs::write(&path, bytes).unwrap();
-        let error = rebuild_local(&copy, None).unwrap_err().to_string();
-        assert!(error.contains(expected_error), "{error}");
-        assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
-        let reader = Reader::open(&copy, None).unwrap();
-        assert_eq!(search_count(&reader, "café"), 1);
-        assert_eq!(search_count(&reader, "decoy"), 0);
-    }
-    fs::write(&path, original).unwrap();
+    drop(reader);
+    let db = archive::storage::open(&copy, true).unwrap();
+    db.execute(
+        "UPDATE rooms SET events=events+1 WHERE room_id=?1",
+        [ROOM_ID.as_str()],
+    )
+    .unwrap();
+    assert!(rebuild_local(&copy, None).is_err());
+    assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
+    db.execute(
+        "UPDATE rooms SET events=events-1 WHERE room_id=?1",
+        [ROOM_ID.as_str()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE events SET timestamp=timestamp+1 WHERE room_id=?1",
+        [ROOM_ID.as_str()],
+    )
+    .unwrap();
+    assert!(rebuild_local(&copy, None).is_err());
+    assert_eq!(pointer(&index_root(&copy)).unwrap(), Some(current));
+    db.execute(
+        "UPDATE events SET timestamp=timestamp-1 WHERE room_id=?1",
+        [ROOM_ID.as_str()],
+    )
+    .unwrap();
     rebuild_local(&copy, None).unwrap();
     assert_ne!(pointer(&index_root(&copy)).unwrap(), Some(current));
 }
@@ -525,7 +481,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
             .iter()
             .map(|room| room.label().to_owned())
             .collect::<Vec<_>>(),
-        ["Renamed", "Renamed left"]
+        ["Empty", "Renamed", "Renamed left"]
     );
     assert_eq!(search_count(&reader, "obsolete OR private"), 0);
     assert_eq!(search_count(&reader, "valid OR readable"), 2);
@@ -643,31 +599,26 @@ fn representative_archive_deltas() {
     let root = temp.path().join("archive");
     let before = PublishedArchive::load(source, None).unwrap().unwrap();
     archive::private_dir(&root).unwrap();
-    fs::copy(source.join("manifest.json"), root.join("manifest.json")).unwrap();
-    for room in &before.rooms {
-        if let Some(path) = &room.path {
-            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-            fs::copy(source.join(path), root.join(path)).unwrap();
-        }
-    }
+    let sqlite = archive::storage::open(source, false).unwrap();
+    sqlite
+        .execute(
+            "VACUUM INTO ?1",
+            [root.join("archive.sqlite3").to_str().unwrap()],
+        )
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        root.join("archive.sqlite3"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    drop(sqlite);
     let start = Instant::now();
     let backfilled = rebuild_local(&root, None).unwrap();
     eprintln!(
         "representative bootstrap: {:.2?}; {backfilled:?}",
         start.elapsed()
     );
-    let sqlite = rusqlite::Connection::open_with_flags(
-        source.join(".export/staging.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    sqlite
-        .execute(
-            "VACUUM INTO ?1",
-            [root.join(".export/staging.sqlite3").to_str().unwrap()],
-        )
-        .unwrap();
-    drop(sqlite);
     let mut archive = Archive::open(&root, &before.account, &before.homeserver).unwrap();
     archive.require_incremental_base(&before).unwrap();
     let rooms = before

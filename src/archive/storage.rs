@@ -1,0 +1,875 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+
+use crate::matrix::{Event, RoomInfo};
+use anyhow::{Context, Result, ensure};
+use matrix_sdk::ruma::{EventId, RoomId};
+use rusqlite::{Connection, OpenFlags, params};
+use uuid::Uuid;
+
+use super::{private_dir, try_lock, verify_private_dir};
+
+pub const FILE: &str = "archive.sqlite3";
+pub const VERSION: i64 = 6;
+pub const APPLICATION_ID: i64 = 0x4d415258;
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+pub fn writer_lock(root: &Path) -> Result<File> {
+    private_dir(root)?;
+    let file = File::open(root)?;
+    try_lock(&file)?;
+    Ok(file)
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn private_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+                "{} must be a private regular file",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn configure(db: &Connection, write: bool) -> Result<()> {
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "temp_store", "MEMORY")?;
+    if write {
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "secure_delete", true)?;
+    }
+    Ok(())
+}
+
+fn validate(db: &Connection) -> Result<()> {
+    let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        application == APPLICATION_ID && version == VERSION,
+        "unsupported archive database format (application {application}, version {version})"
+    );
+    let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    ensure!(
+        matches!(mode.as_str(), "wal" | "delete" | "truncate" | "persist"),
+        "unsupported archive journal mode"
+    );
+    let tables: u32 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('archive_state','rooms','events','redactions','pending_run','pending_rooms','pending_events','pending_redactions','pending_cursors')",
+        [], |r|r.get(0))?;
+    let indexes: u32 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('event_order','pending_event_order')",
+        [], |r|r.get(0))?;
+    ensure!(tables == 9 && indexes == 2, "archive schema is incomplete");
+    Ok(())
+}
+
+pub fn open(root: &Path, write: bool) -> Result<Connection> {
+    verify_private_dir(root)?;
+    ensure!(
+        private_file(&root.join(FILE))?,
+        "archive database does not exist"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        private_file(&root.join(format!("{FILE}{suffix}")))?;
+    }
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db = Connection::open_with_flags(root.join(FILE), flags)?;
+    configure(&db, write)?;
+    validate(&db)?;
+    identity(&db, None, None)?;
+    if write {
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
+    }
+    Ok(db)
+}
+
+pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connection> {
+    private_dir(root)?;
+    for path in ["manifest.json", ".export", "objects", "snapshots"] {
+        ensure!(
+            !exists(&root.join(path))?,
+            "unsupported legacy archive format"
+        );
+    }
+    ensure!(
+        matrix_sdk::ruma::UserId::parse(account).is_ok(),
+        "invalid archive account"
+    );
+    let server = url::Url::parse(homeserver)?;
+    ensure!(
+        matches!(server.scheme(), "http" | "https") && server.has_host(),
+        "invalid archive homeserver"
+    );
+    let path = root.join(FILE);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    configure(&db, true)?;
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
+    let tx = db.transaction()?;
+    tx.execute_batch(SCHEMA)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.execute(
+        "INSERT INTO archive_state(singleton,archive_id,account,homeserver) VALUES(1,?1,?2,?3)",
+        params![Uuid::new_v4().to_string(), account, homeserver],
+    )?;
+    tx.commit()?;
+    File::open(root)?
+        .sync_all()
+        .context("syncing archive directory")?;
+    validate(&db)?;
+    identity(&db, None, None)?;
+    Ok(db)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub archive_id: Uuid,
+    pub account: String,
+    pub homeserver: String,
+    pub revision: Option<Uuid>,
+}
+
+pub fn identity(
+    db: &Connection,
+    account: Option<&str>,
+    homeserver: Option<&str>,
+) -> Result<Identity> {
+    let (id, user, server, revision): (String, String, String, Option<String>) = db.query_row(
+        "SELECT archive_id, account, homeserver, revision FROM archive_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    ensure!(
+        matrix_sdk::ruma::UserId::parse(&user).is_ok(),
+        "invalid archive account"
+    );
+    let url = url::Url::parse(&server)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.has_host(),
+        "invalid archive homeserver"
+    );
+    ensure!(
+        account.is_none_or(|account| account == user)
+            && homeserver.is_none_or(|homeserver| homeserver == server),
+        "archive belongs to a different account or homeserver"
+    );
+    Ok(Identity {
+        archive_id: Uuid::parse_str(&id)?,
+        account: user,
+        homeserver: server,
+        revision: revision.as_deref().map(Uuid::parse_str).transpose()?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PublishedRoom {
+    pub info: RoomInfo,
+    pub status: String,
+    pub error: Option<String>,
+    pub done: bool,
+    pub events: u64,
+    pub messages: u64,
+    pub undecryptable: u64,
+    pub oldest_event_ts: Option<i64>,
+    pub newest_event_ts: Option<i64>,
+}
+
+pub struct PublishedRead {
+    db: Connection,
+    pub identity: Identity,
+}
+
+impl PublishedRead {
+    pub fn open(root: &Path, account: Option<&str>) -> Result<Self> {
+        let db = open(root, false)?;
+        db.execute_batch("BEGIN")?;
+        let identity = identity(&db, account, None)?;
+        Ok(Self { db, identity })
+    }
+
+    pub fn rooms(&self) -> Result<Vec<PublishedRoom>> {
+        let mut statement = self.db.prepare(
+            "SELECT room_id,info,status,error,done,events,messages,undecryptable,oldest_event_ts,newest_event_ts FROM rooms ORDER BY room_id")?;
+        let mut rows = statement.query([])?;
+        let mut rooms = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let info: RoomInfo = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            ensure!(info.id.as_str() == id, "published room identity mismatch");
+            rooms.push(PublishedRoom {
+                info,
+                status: row.get(2)?,
+                error: row.get(3)?,
+                done: row.get(4)?,
+                events: row.get(5)?,
+                messages: row.get(6)?,
+                undecryptable: row.get(7)?,
+                oldest_event_ts: row.get(8)?,
+                newest_event_ts: row.get(9)?,
+            });
+        }
+        Ok(rooms)
+    }
+
+    pub fn visit_events(
+        &self,
+        room: &RoomId,
+        mut visit: impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = self.db.prepare(
+            "SELECT event_id,timestamp,rank,record FROM events WHERE room_id=?1 ORDER BY timestamp,event_id")?;
+        let mut rows = statement.query([room.as_str()])?;
+        while let Some(row) = rows.next()? {
+            visit(decode_event(room, row)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn event(&self, room: &RoomId, event: &EventId) -> Result<Option<Event>> {
+        let mut statement = self.db.prepare(
+            "SELECT event_id,timestamp,rank,record FROM events WHERE room_id=?1 AND event_id=?2",
+        )?;
+        let mut rows = statement.query(params![room.as_str(), event.as_str()])?;
+        rows.next()?.map(|row| decode_event(room, row)).transpose()
+    }
+
+    pub fn visit_edits(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        mut visit: impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = self.db.prepare(
+            r#"SELECT event_id,timestamp,rank,record FROM events
+            WHERE room_id=?1 AND rank=1
+            AND json_extract(record,'$.raw.content."m.relates_to".rel_type')='m.replace'
+            AND json_extract(record,'$.raw.content."m.relates_to".event_id')=?2
+            ORDER BY timestamp DESC,event_id DESC"#,
+        )?;
+        let mut rows = statement.query(params![room.as_str(), target.as_str()])?;
+        while let Some(row) = rows.next()? {
+            visit(decode_event(room, row)?)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_all(&self) -> Result<()> {
+        let result: String = self
+            .db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(result == "ok", "archive integrity check failed");
+        let mut statement = self.db.prepare("PRAGMA foreign_key_check")?;
+        ensure!(
+            statement.query([])?.next()?.is_none(),
+            "archive foreign key check failed"
+        );
+        ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM redactions r JOIN events e ON e.room_id=r.room_id AND e.event_id=r.target WHERE e.rank<2)",[],|r|r.get::<_,bool>(0))?,"archive contains an unredacted tombstone target");
+        for room in self.rooms()? {
+            let mut events = 0;
+            let mut messages = 0;
+            let mut undecryptable = 0;
+            let mut oldest = None;
+            let mut newest = None;
+            self.visit_events(&room.info.id, |event| {
+                events += 1;
+                messages += u64::from(matches!(
+                    event.event_type.as_str(),
+                    "m.room.message" | "m.sticker"
+                ));
+                undecryptable +=
+                    u64::from(event.status == crate::matrix::EventStatus::Undecryptable);
+                oldest.get_or_insert(event.origin_server_ts);
+                newest = Some(event.origin_server_ts);
+                Ok(())
+            })?;
+            ensure!(
+                (events, messages, undecryptable, oldest, newest)
+                    == (
+                        room.events,
+                        room.messages,
+                        room.undecryptable,
+                        room.oldest_event_ts,
+                        room.newest_event_ts
+                    ),
+                "archive room summary mismatch for {}",
+                room.info.id
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn sync_token(&self) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT sync_token FROM archive_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+fn decode_event(room: &RoomId, row: &rusqlite::Row<'_>) -> Result<Event> {
+    let event_id: String = row.get(0)?;
+    let timestamp: i64 = row.get(1)?;
+    let rank: i32 = row.get(2)?;
+    let event: Event = serde_json::from_str(&row.get::<_, String>(3)?)
+        .map_err(|_| anyhow::anyhow!("invalid archived event record"))?;
+    ensure!(
+        event.room_id == room
+            && event.event_id.as_str() == event_id
+            && event.origin_server_ts == timestamp
+            && event.status as i32 == rank,
+        "archived event identity, timestamp or rank mismatch"
+    );
+    Ok(event)
+}
+
+pub struct Publication {
+    pub previous_revision: Option<Uuid>,
+    pub revision: Uuid,
+    pub changed_rooms: Vec<String>,
+    pub event_rooms: Vec<String>,
+}
+
+pub fn publish(
+    db: &mut Connection,
+    run_id: Uuid,
+    recovery_error: Option<&str>,
+) -> Result<Publication> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let previous = identity(&tx, None, None)?;
+    let (base, token): (Option<String>, Option<String>) = tx.query_row(
+        "SELECT base_revision,sync_token FROM pending_run WHERE run_id=?1",
+        [run_id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(
+        base == previous.revision.map(|id| id.to_string()),
+        "pending run has a different base revision"
+    );
+    tx.execute_batch("
+        CREATE TEMP TABLE inherited(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
+        INSERT INTO inherited SELECT r.room_id FROM pending_rooms r JOIN pending_run p USING(run_id)
+        WHERE p.full_scan=0 OR r.error IS NOT NULL OR r.done=0
+            OR json_extract(r.info,'$.membership') NOT IN ('joined','left');
+        INSERT OR IGNORE INTO redactions SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
+            WHERE e.rank=2 AND NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
+        CREATE TEMP TABLE candidate_ids(room_id TEXT,event_id TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
+        INSERT OR IGNORE INTO candidate_ids SELECT room_id,event_id FROM pending_events;
+        INSERT OR IGNORE INTO candidate_ids SELECT room_id,target FROM pending_redactions;
+        INSERT OR IGNORE INTO candidate_ids SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
+            WHERE NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
+        CREATE TEMP TABLE changed_events(room_id TEXT,event_id TEXT,timestamp INTEGER,rank INTEGER,record TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
+        INSERT INTO changed_events
+        WITH selected AS (
+            SELECT c.room_id,c.event_id,
+                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                     THEN p.timestamp ELSE e.timestamp END AS timestamp,
+                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                     THEN p.rank ELSE e.rank END AS rank,
+                CASE WHEN p.event_id IS NOT NULL AND (i.room_id IS NULL OR e.event_id IS NULL OR p.rank>=e.rank)
+                     THEN p.record ELSE e.record END AS record
+            FROM candidate_ids c LEFT JOIN pending_events p USING(room_id,event_id)
+            LEFT JOIN inherited i USING(room_id)
+            LEFT JOIN events e ON e.room_id=c.room_id AND e.event_id=c.event_id AND
+                (i.room_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM pending_rooms r WHERE r.room_id=c.room_id))
+        ), redacted AS (
+            SELECT s.*, EXISTS(SELECT 1 FROM redactions t WHERE t.room_id=s.room_id AND t.target=s.event_id)
+                OR EXISTS(SELECT 1 FROM pending_redactions t WHERE t.room_id=s.room_id AND t.target=s.event_id) AS redact
+            FROM selected s
+        ), effective AS (
+            SELECT room_id,event_id,timestamp,
+                CASE WHEN redact AND rank<2 THEN 2 ELSE rank END AS rank,
+                CASE WHEN redact AND rank<2 THEN json_set(record,'$.status','redacted','$.raw.content',json('{}')) ELSE record END AS record
+            FROM redacted
+        )
+        SELECT f.* FROM effective f LEFT JOIN events e USING(room_id,event_id)
+        WHERE f.timestamp IS NOT e.timestamp OR f.rank IS NOT e.rank OR f.record IS NOT e.record;
+        CREATE TEMP TABLE changed_rooms(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
+        INSERT OR IGNORE INTO changed_rooms SELECT room_id FROM changed_events;
+        INSERT OR IGNORE INTO changed_rooms SELECT p.room_id FROM pending_rooms p LEFT JOIN rooms r USING(room_id)
+            WHERE p.info IS NOT r.info OR p.error IS NOT r.error OR p.done IS NOT r.done;
+        INSERT INTO rooms(room_id,info,status,error,done,events,messages,undecryptable)
+            SELECT room_id,info,'empty',error,done,0,0,0 FROM pending_rooms WHERE 1
+            ON CONFLICT(room_id) DO UPDATE SET info=excluded.info,error=excluded.error,done=excluded.done
+            WHERE rooms.info IS NOT excluded.info OR rooms.error IS NOT excluded.error OR rooms.done IS NOT excluded.done;
+        DELETE FROM events WHERE (room_id,event_id) IN (SELECT room_id,event_id FROM changed_events WHERE record IS NULL);
+        INSERT INTO events SELECT room_id,event_id,timestamp,rank,record FROM changed_events WHERE record IS NOT NULL
+            ON CONFLICT(room_id,event_id) DO UPDATE SET timestamp=excluded.timestamp,rank=excluded.rank,record=excluded.record;
+        INSERT OR IGNORE INTO redactions SELECT room_id,target FROM pending_redactions;
+        INSERT OR IGNORE INTO redactions SELECT room_id,event_id FROM pending_events WHERE rank=2;
+        UPDATE rooms SET (events,messages,undecryptable,oldest_event_ts,newest_event_ts) =
+            (SELECT count(*),count(CASE WHEN json_extract(record,'$.type') IN ('m.room.message','m.sticker') THEN 1 END),
+            count(CASE WHEN rank=0 THEN 1 END),min(timestamp),max(timestamp) FROM events e WHERE e.room_id=rooms.room_id)
+            WHERE room_id IN (SELECT room_id FROM changed_events);
+        UPDATE rooms SET status=CASE
+            WHEN json_extract(info,'$.membership') NOT IN ('joined','left') THEN 'skipped'
+            WHEN error IS NOT NULL AND events=0 THEN 'inaccessible'
+            WHEN error IS NOT NULL OR undecryptable>0 THEN 'partial'
+            WHEN events=0 THEN 'empty'
+            ELSE 'complete' END
+            WHERE room_id IN (SELECT room_id FROM changed_rooms);
+    ")?;
+    let changed_rooms = {
+        let mut stmt = tx.prepare("SELECT room_id FROM changed_rooms ORDER BY room_id")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    let event_rooms = {
+        let mut stmt =
+            tx.prepare("SELECT DISTINCT room_id FROM changed_events ORDER BY room_id")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    let old_error: Option<String> =
+        tx.query_row("SELECT recovery_error FROM archive_state", [], |r| r.get(0))?;
+    let revision = match previous.revision {
+        Some(id) if changed_rooms.is_empty() && old_error.as_deref() == recovery_error => id,
+        _ => run_id,
+    };
+    tx.execute("UPDATE archive_state SET revision=?1,sync_token=?2,recovery_error=?3,
+        published_at_ms=CASE WHEN revision IS NOT ?1 THEN ?4 ELSE published_at_ms END WHERE singleton=1",
+        params![revision.to_string(),token,recovery_error,super::now()?])?;
+    tx.execute(
+        "DELETE FROM pending_run WHERE run_id=?1",
+        [run_id.to_string()],
+    )?;
+    tx.execute_batch("DROP TABLE changed_rooms; DROP TABLE changed_events; DROP TABLE candidate_ids; DROP TABLE inherited;")?;
+    #[cfg(test)]
+    publication_crash_point("before");
+    tx.commit()?;
+    #[cfg(test)]
+    publication_crash_point("after");
+    Ok(Publication {
+        previous_revision: previous.revision,
+        revision,
+        changed_rooms,
+        event_rooms,
+    })
+}
+
+pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()> {
+    for event in events {
+        ensure!(
+            event.room_id.as_str() == room,
+            "staged event has wrong room"
+        );
+        let record = if event.status == crate::matrix::EventStatus::Redacted {
+            let mut value = serde_json::to_value(event)?;
+            value["raw"]["content"] = serde_json::json!({});
+            serde_json::to_string(&serde_json::from_value::<Event>(value)?)?
+        } else {
+            serde_json::to_string(event)?
+        };
+        db.execute(
+            "INSERT INTO pending_events(room_id,event_id,timestamp,rank,record) VALUES(?1,?2,?3,?4,?5)
+            ON CONFLICT(room_id,event_id) DO UPDATE SET timestamp=excluded.timestamp,rank=excluded.rank,record=excluded.record
+            WHERE excluded.rank>=pending_events.rank",
+            params![room,event.event_id.as_str(),event.origin_server_ts,event.status as i32,record],
+        )?;
+        if let Some(target) = event.redaction_target() {
+            stage_redaction(db, room, target)?;
+        }
+        db.execute(
+            "UPDATE pending_events SET rank=2,record=json_set(record,'$.status','redacted','$.raw.content',json('{}'))
+            WHERE room_id=?1 AND event_id=?2 AND rank<2
+            AND EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?1 AND target=?2)",
+            params![room,event.event_id.as_str()],
+        )?;
+        db.execute("DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
+            AND (SELECT full_scan FROM pending_run)=0
+            AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
+                AND (e.rank>p.rank OR (e.rank=p.rank AND e.record=p.record AND e.timestamp=p.timestamp)))",
+            params![room,event.event_id.as_str()])?;
+    }
+    Ok(())
+}
+
+pub fn stage_redaction(db: &Connection, room: &str, target: &str) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO pending_redactions VALUES(?1,?2)",
+        params![room, target],
+    )?;
+    db.execute("UPDATE pending_events SET rank=2,record=json_set(record,'$.status','redacted','$.raw.content',json('{}'))
+        WHERE room_id=?1 AND event_id=?2 AND rank<2", params![room,target])?;
+    Ok(())
+}
+
+pub fn commit_page(
+    db: &mut Connection,
+    run_id: Uuid,
+    room: &str,
+    events: &[Event],
+    next: Option<&str>,
+) -> Result<bool> {
+    let tx = db.transaction()?;
+    require_pending_room(&tx, run_id, room)?;
+    if let Some(cursor) = next
+        && tx.execute(
+            "INSERT OR IGNORE INTO pending_cursors VALUES(?1,?2)",
+            params![room, cursor],
+        )? == 0
+    {
+        return Ok(false);
+    }
+    stage_events(&tx, room, events)?;
+    tx.execute(
+        "UPDATE pending_rooms SET cursor=?2,done=?3 WHERE room_id=?1",
+        params![room, next, next.is_none()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn reset_room(db: &mut Connection, run_id: Uuid, room: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    require_pending_room(&tx, run_id, room)?;
+    let (timeline, restarted): (String, bool) = tx.query_row(
+        "SELECT sync_events,restarted FROM pending_rooms WHERE room_id=?1",
+        [room],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(!restarted, "history cursor retry budget exhausted");
+    tx.execute("DELETE FROM pending_events WHERE room_id=?1", [room])?;
+    tx.execute("DELETE FROM pending_cursors WHERE room_id=?1", [room])?;
+    tx.execute(
+        "UPDATE pending_rooms SET cursor=NULL,done=0,restarted=1 WHERE room_id=?1",
+        [room],
+    )?;
+    stage_events(&tx, room, &serde_json::from_str::<Vec<Event>>(&timeline)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn require_pending_room(db: &Connection, run_id: Uuid, room: &str) -> Result<()> {
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_rooms WHERE room_id=?1 AND run_id=?2)",
+            params![room, run_id.to_string()],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "unknown pending room or run"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+fn publication_crash_point(point: &str) {
+    if std::env::var("MATRIX_TEST_PUBLICATION_CRASH").as_deref() == Ok(point) {
+        let marker = std::env::var_os("MATRIX_TEST_PUBLICATION_MARKER").unwrap();
+        std::fs::write(marker, point).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_lock_serializes_writers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let first = writer_lock(&root).unwrap();
+        assert!(writer_lock(&root).is_err());
+        drop(first);
+        assert!(writer_lock(&root).is_ok());
+    }
+
+    #[test]
+    fn initialization_and_snapshot_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let writer = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+        assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
+        let mut reader = open(&root, false).unwrap();
+        let snapshot = reader.transaction().unwrap();
+        let token = |db: &Connection| {
+            db.query_row("SELECT sync_token FROM archive_state", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(token(&snapshot), None);
+        writer
+            .execute("UPDATE archive_state SET sync_token='next'", [])
+            .unwrap();
+        assert_eq!(token(&snapshot), None);
+        snapshot.commit().unwrap();
+        assert_eq!(token(&reader).as_deref(), Some("next"));
+        assert!(reader.execute("DELETE FROM archive_state", []).is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_identity_version_and_nonprivate_files() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+        assert!(identity(&db, Some("@bob:example.test"), None).is_err());
+        assert!(identity(&db, None, Some("https://other.test/")).is_err());
+        db.pragma_update(None, "user_version", 7).unwrap();
+        assert!(open(&root, false).is_err());
+        db.pragma_update(None, "user_version", VERSION).unwrap();
+        drop(db);
+        let path = root.join(FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open(&root, false).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&path, root.join(format!("{FILE}-wal"))).unwrap();
+        assert!(open(&root, false).is_err());
+    }
+
+    #[test]
+    fn pending_rows_are_invisible_to_published_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+        let id = "!main:example.test";
+        let info = serde_json::json!({"id":id,"name":null,"membership":"joined","via":[],"space_children":[],"member_names":{}});
+        db.execute("INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan) VALUES(1,'pending',0,0)", []).unwrap();
+        db.execute(
+            "INSERT INTO pending_rooms(room_id,run_id,info) VALUES(?1,'pending',?2)",
+            params![id, info.to_string()],
+        )
+        .unwrap();
+        let before = PublishedRead::open(&root, None).unwrap();
+        assert!(before.rooms().unwrap().is_empty());
+        db.execute("INSERT INTO rooms SELECT room_id,info,'empty',NULL,1,0,0,0,NULL,NULL FROM pending_rooms", []).unwrap();
+        assert!(before.rooms().unwrap().is_empty());
+        let after = PublishedRead::open(&root, None).unwrap();
+        assert_eq!(after.rooms().unwrap().len(), 1);
+        after.validate_all().unwrap();
+        assert_eq!(after.sync_token().unwrap(), None);
+        assert!(
+            after
+                .event(
+                    matrix_sdk::ruma::room_id!("!main:example.test"),
+                    matrix_sdk::ruma::event_id!("$missing")
+                )
+                .unwrap()
+                .is_none()
+        );
+        after
+            .visit_events(matrix_sdk::ruma::room_id!("!main:example.test"), |_| {
+                panic!("unexpected event")
+            })
+            .unwrap();
+        db.execute("DELETE FROM pending_run", []).unwrap();
+        let pending: i64 = db
+            .query_row("SELECT count(*) FROM pending_rooms", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn publication_commits_revision_and_token_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let mut db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+        let room = "!main:example.test";
+        let info = serde_json::json!({"id":room,"name":null,"membership":"joined","via":[],"space_children":[],"member_names":{}});
+        let first = Uuid::new_v4();
+        db.execute("INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan,sync_token) VALUES(1,?1,0,0,'first')", [first.to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO pending_rooms(room_id,run_id,info,done) VALUES(?1,?2,?3,1)",
+            params![room, first.to_string(), info.to_string()],
+        )
+        .unwrap();
+        let event = Event::from_raw(&matrix_sdk::ruma::RoomId::parse(room).unwrap(), serde_json::json!({
+            "event_id":"$one","sender":"@alice:example.test","origin_server_ts":1,"type":"m.room.message","content":{"body":"one","msgtype":"m.text"}
+        })).unwrap().unwrap();
+        db.execute(
+            "INSERT INTO pending_events VALUES(?1,'$one',1,1,?2)",
+            params![room, serde_json::to_string(&event).unwrap()],
+        )
+        .unwrap();
+        let result = publish(&mut db, first, None).unwrap();
+        assert_eq!(result.previous_revision, None);
+        assert_eq!(result.revision, first);
+        assert_eq!(result.changed_rooms, vec![room.to_owned()]);
+        let reader = PublishedRead::open(&root, None).unwrap();
+        reader.validate_all().unwrap();
+        assert_eq!(reader.sync_token().unwrap().as_deref(), Some("first"));
+        let second = Uuid::new_v4();
+        db.execute("INSERT INTO pending_run(singleton,run_id,base_revision,started_at_ms,full_scan,sync_token) VALUES(1,?1,?2,0,0,'second')", params![second.to_string(),first.to_string()]).unwrap();
+        let result = publish(&mut db, second, None).unwrap();
+        assert_eq!(result.revision, first);
+        assert!(result.changed_rooms.is_empty());
+        assert_eq!(reader.sync_token().unwrap().as_deref(), Some("first"));
+        let next = PublishedRead::open(&root, None).unwrap();
+        assert_eq!(next.sync_token().unwrap().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn pagination_reset_preserves_redactions_and_clears_cursor_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let mut db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+        let room = matrix_sdk::ruma::RoomId::parse("!main:example.test").unwrap();
+        let info = serde_json::json!({"id":room,"name":null,"membership":"joined","via":[],"space_children":[],"member_names":{}});
+        let run = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan) VALUES(1,?1,0,0)",
+            [run.to_string()],
+        )
+        .unwrap();
+        let event = Event::from_raw(&room, serde_json::json!({
+            "event_id":"$one","sender":"@alice:example.test","origin_server_ts":1,"type":"m.room.message","content":{"body":"one","msgtype":"m.text"}
+        })).unwrap().unwrap();
+        db.execute(
+            "INSERT INTO pending_rooms(room_id,run_id,info,sync_events) VALUES(?1,?2,?3,?4)",
+            params![
+                room.as_str(),
+                run.to_string(),
+                info.to_string(),
+                serde_json::to_string(&[&event]).unwrap()
+            ],
+        )
+        .unwrap();
+        assert!(commit_page(&mut db, run, room.as_str(), &[event], Some("cursor")).unwrap());
+        let tx = db.transaction().unwrap();
+        stage_redaction(&tx, room.as_str(), "$one").unwrap();
+        tx.commit().unwrap();
+        reset_room(&mut db, run, room.as_str()).unwrap();
+        assert!(reset_room(&mut db, run, room.as_str()).is_err());
+        assert!(commit_page(&mut db, run, room.as_str(), &[], Some("cursor")).unwrap());
+        assert!(commit_page(&mut db, run, room.as_str(), &[], Some("next")).unwrap());
+        assert!(!commit_page(&mut db, run, room.as_str(), &[], Some("cursor")).unwrap());
+        assert!(commit_page(&mut db, run, room.as_str(), &[], None).unwrap());
+        publish(&mut db, run, None).unwrap();
+        let reader = PublishedRead::open(&root, None).unwrap();
+        let event = reader
+            .event(&room, matrix_sdk::ruma::event_id!("$one"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.status, crate::matrix::EventStatus::Redacted);
+        assert_eq!(event.raw["content"], serde_json::json!({}));
+        reader.validate_all().unwrap();
+    }
+
+    #[test]
+    fn publication_crash_worker() {
+        let Some(root) = std::env::var_os("MATRIX_TEST_PUBLICATION_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let _lock = writer_lock(&root).unwrap();
+        let mut db = open(&root, true).unwrap();
+        let run: String = db
+            .query_row("SELECT run_id FROM pending_run", [], |r| r.get(0))
+            .unwrap();
+        publish(&mut db, Uuid::parse_str(&run).unwrap(), None).unwrap();
+    }
+
+    #[test]
+    fn publication_process_interruption_is_atomic() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        for point in ["before", "after"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("archive");
+            let run = Uuid::new_v4();
+            let db = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
+            db.execute("INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan,sync_token) VALUES(1,?1,0,0,'next')",[run.to_string()]).unwrap();
+            drop(db);
+            let marker = temp.path().join("marker");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "archive::storage::tests::publication_crash_worker",
+                    "--nocapture",
+                ])
+                .env("MATRIX_TEST_PUBLICATION_ROOT", &root)
+                .env("MATRIX_TEST_PUBLICATION_MARKER", &marker)
+                .env("MATRIX_TEST_PUBLICATION_CRASH", point)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !marker.exists() {
+                if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(10)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("publication worker did not reach crash point");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let db = open(&root, true).unwrap();
+            let reader = PublishedRead::open(&root, None).unwrap();
+            let pending: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM pending_run)", [], |r| r.get(0))
+                .unwrap();
+            if point == "before" {
+                assert!(pending);
+                assert_eq!(reader.identity.revision, None);
+                assert_eq!(reader.sync_token().unwrap(), None);
+            } else {
+                assert!(!pending);
+                assert_eq!(reader.identity.revision, Some(run));
+                assert_eq!(reader.sync_token().unwrap().as_deref(), Some("next"));
+            }
+        }
+    }
+
+    #[test]
+    fn existing_empty_file_is_not_initialized() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let _lock = writer_lock(&root).unwrap();
+        let path = root.join(FILE);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        assert!(open(&root, true).is_err());
+        assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    }
+}

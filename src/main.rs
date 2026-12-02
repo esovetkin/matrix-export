@@ -133,7 +133,7 @@ enum Command {
 
 #[derive(clap::Subcommand)]
 enum ArchiveAction {
-    /// Report or reclaim space used by old exports
+    /// Report or reclaim unused archive and search index space
     Compact {
         #[arg(
             long,

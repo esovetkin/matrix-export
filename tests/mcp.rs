@@ -9,8 +9,9 @@ use std::{
     time::Duration,
 };
 
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
 
 const BIN: &str = env!("CARGO_BIN_EXE_matrix-export");
 const ACCOUNT: &str = "@alice:example.test";
@@ -180,15 +181,90 @@ fn relation(event: &mut Value, kind: &str, target: &str) {
     event["raw"]["content"]["m.relates_to"] = json!({"rel_type": kind, "event_id": target});
 }
 
-fn room_object(root: &Path, events: &[Value]) -> String {
-    let mut bytes = Vec::new();
-    for event in events {
-        writeln!(bytes, "{event}").unwrap();
+fn event_records(_root: &Path, events: &[Value]) -> Value {
+    json!(events)
+}
+
+fn write_fixture(root: &Path, data: Value) {
+    let path = root.join("archive.sqlite3");
+    let fresh = !path.exists();
+    let mut db = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    if fresh {
+        db.execute_batch(include_str!("../src/archive/schema.sql"))
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA application_id=1296126552; PRAGMA user_version=6; PRAGMA journal_mode=WAL;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO archive_state(singleton,archive_id,account,homeserver) VALUES(1,?1,?2,?3)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                ACCOUNT,
+                "https://example.test/"
+            ],
+        )
+        .unwrap();
     }
-    let file = format!("objects/rooms/{:x}", Sha256::digest(&bytes));
-    fs::create_dir_all(root.join("objects/rooms")).unwrap();
-    fs::write(root.join(&file), bytes).unwrap();
-    file
+    let tx = db.transaction().unwrap();
+    tx.execute_batch("DELETE FROM events; DELETE FROM redactions; DELETE FROM rooms;")
+        .unwrap();
+    tx.execute(
+        "UPDATE archive_state SET revision=?1",
+        [data["run_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    for entry in data["rooms"].as_array().unwrap() {
+        let info = &entry["room"];
+        let id = info["id"].as_str().unwrap();
+        let events = entry["records"].as_array().unwrap();
+        let messages = events
+            .iter()
+            .filter(|e| matches!(e["type"].as_str(), Some("m.room.message" | "m.sticker")))
+            .count();
+        let oldest = events
+            .iter()
+            .filter_map(|e| e["origin_server_ts"].as_i64())
+            .min();
+        let newest = events
+            .iter()
+            .filter_map(|e| e["origin_server_ts"].as_i64())
+            .max();
+        tx.execute(
+            "INSERT INTO rooms VALUES(?1,?2,?3,NULL,1,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                info.to_string(),
+                entry["status"].as_str().unwrap(),
+                events.len(),
+                messages,
+                entry["undecryptable"].as_u64().unwrap(),
+                oldest,
+                newest
+            ],
+        )
+        .unwrap();
+        for event in events {
+            let rank = match event["status"].as_str().unwrap() {
+                "readable" => 1,
+                "redacted" => 2,
+                _ => 0,
+            };
+            tx.execute(
+                "INSERT INTO events VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    id,
+                    event["event_id"].as_str().unwrap(),
+                    event["origin_server_ts"].as_i64().unwrap(),
+                    rank,
+                    event.to_string()
+                ],
+            )
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
 }
 
 fn publish(root: &Path, include_new: bool) {
@@ -301,16 +377,18 @@ fn publish(root: &Path, include_new: bool) {
         ),
     ] {
         events.sort_by_key(|event| event["origin_server_ts"].as_i64().unwrap());
-        let file = room_object(root, &events);
-        rooms.push(json!({"room": room, "path": file, "events": events.len(),
-            "status": status, "undecryptable": u8::from(id == MAIN)}));
+        let file = event_records(root, &events);
+        rooms.push(
+            json!({"room": room, "records": file, "events": events.len(),
+            "status": status, "undecryptable": u8::from(id == MAIN)}),
+        );
     }
-    let temp = root.join("manifest.next.json");
-    fs::write(&temp, json!({
-        "format_version": 1, "run_id": run, "account": ACCOUNT, "homeserver": "https://example.test/",
-        "rooms": rooms
-    }).to_string()).unwrap();
-    fs::rename(temp, root.join("manifest.json")).unwrap();
+    write_fixture(
+        root,
+        json!({
+            "run_id": run, "rooms": rooms
+        }),
+    );
 }
 
 fn matrix_export(config: &Path) -> Command {
@@ -375,21 +453,19 @@ fn thread_fallbacks_do_not_appear_as_explicit_replies() {
         }
         events.push(post);
     }
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "Project", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": events.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
     let page = client.search("New post", 10, None);
@@ -434,21 +510,19 @@ fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
             )
         })
         .collect();
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "Project", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": events.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
     for query in ["project*", "ticket* AND link*"] {
@@ -493,21 +567,19 @@ fn rejects_ngram_wildcards_in_cli_and_mcp_searches() {
         event(MAIN, "$contiguous", ACCOUNT, 1, "東京都庁 cafés 2026FL001"),
         event(MAIN, "$separated", ACCOUNT, 2, "東京 京都"),
     ];
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "東京都*", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": events.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
     for query in [
@@ -569,21 +641,19 @@ fn quoted_body_phrases_keep_filter_names_literal() {
         event(MAIN, "$bob", BOB, 2, "plan from:alice next"),
         event(MAIN, "$separated", ACCOUNT, 3, "plan next from:alice"),
     ];
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "Planning “Team” Notes", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": events.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
     for (query, expected) in [
@@ -628,21 +698,19 @@ fn extracting_filters_preserves_body_query_spacing() {
         event(MAIN, "$minutes", ACCOUNT, 3, "agenda minutes"),
         event(MAIN, "$calendar", ACCOUNT, 4, "calendar"),
     ];
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "Project", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": events.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": events.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
     for query in [
@@ -913,21 +981,19 @@ fn date_search_config(directory: &Path, rows: &[(&str, &str)]) -> PathBuf {
             event(MAIN, id, ACCOUNT, millis, "clock change")
         })
         .collect::<Vec<_>>();
-    let file = room_object(&root, &events);
-    fs::write(
-        root.join("manifest.json"),
+    let file = event_records(&root, &events);
+    write_fixture(
+        &root,
         json!({
-            "format_version": 1, "run_id": uuid::Uuid::new_v4(),
+            "run_id": uuid::Uuid::new_v4(),
             "account": ACCOUNT, "homeserver": "https://example.test/",
             "rooms": [{
                 "room": {"id": MAIN, "name": "Clock change", "membership": "joined",
                          "via": [], "space_children": [], "member_names": {}},
-                "path": file, "status": "complete", "events": rows.len(), "undecryptable": 0
+                "records": file, "status": "complete", "events": rows.len(), "undecryptable": 0
             }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }),
+    );
     cli(&config, &["index", "rebuild"]);
     config
 }

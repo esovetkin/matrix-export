@@ -142,6 +142,18 @@ unsafe extern "C" {
         context: *mut c_void,
     ) -> i32;
     fn mx_close_query(query: *mut c_void);
+    fn mx_term_documents(
+        db: *mut c_void,
+        term: Input<'_>,
+        kind: Input<'_>,
+        after: u32,
+        limit: u32,
+        last: *mut u32,
+        output: Output,
+        result: *mut c_void,
+        error: Output,
+        context: *mut c_void,
+    ) -> i32;
     fn mx_query(
         db: *mut c_void,
         prepared: *const c_void,
@@ -333,6 +345,32 @@ impl Reader {
             ptr: NonNull::new(ptr).ok_or_else(|| anyhow::anyhow!("missing Xapian query"))?,
             _reader: self,
         })
+    }
+
+    pub fn term_documents(
+        &self,
+        term: &str,
+        kind: &str,
+        after: u32,
+        limit: u32,
+    ) -> Result<(u32, Vec<Vec<u8>>)> {
+        let mut last = after;
+        let mut rows = Vec::new();
+        native(|error, context| unsafe {
+            mx_term_documents(
+                self.0.ptr.as_ptr(),
+                term.as_bytes().into(),
+                kind.as_bytes().into(),
+                after,
+                limit,
+                &mut last,
+                receive_row,
+                (&raw mut rows).cast(),
+                error,
+                context,
+            )
+        })?;
+        Ok((last, rows))
     }
 
     pub fn query(&self, query: Query<'_>) -> Result<Vec<Vec<u8>>> {

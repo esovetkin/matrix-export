@@ -283,14 +283,14 @@ impl RoomRelations {
 }
 
 pub fn visit(
-    archive: &Path,
+    archive: &crate::archive::storage::PublishedRead,
     scratch: &Path,
     room: &PublishedRoom,
     mut check: impl FnMut() -> Result<()>,
     mut document: impl FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let mut relations = RoomRelations::default();
-    room.visit_events(archive, |event| {
+    archive.visit_events(&room.room.id, |event| {
         check()?;
         relations.collect(event, scratch)
     })?;
@@ -316,7 +316,7 @@ pub fn visit(
         }
     }
 
-    room.visit_events(archive, |event| {
+    archive.visit_events(&room.room.id, |event| {
         check()?;
         if !is_message(&event) || applied.contains(&event.event_id) {
             return Ok(());

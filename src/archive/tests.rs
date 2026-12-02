@@ -1,9 +1,12 @@
-use std::{os::unix::fs::symlink, sync::atomic::AtomicBool, time::Instant};
+use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
 
 use super::*;
-use crate::{matrix::Membership, search};
+use crate::{
+    matrix::{EventStatus, Membership},
+    search,
+};
 
 const ACCOUNT: &str = "@alice:example.test";
 const SERVER: &str = "https://example.test/";
@@ -40,134 +43,39 @@ fn finish(archive: &mut Archive, run: &Run) -> PublishedArchive {
     after
 }
 
-fn room_path<'a>(snapshot: &'a PublishedArchive, room: &RoomInfo) -> &'a Path {
+fn event_values(snapshot: &PublishedArchive, room: &RoomInfo) -> Vec<serde_json::Value> {
+    let mut values = Vec::new();
     snapshot
-        .rooms
-        .iter()
-        .find(|entry| entry.room.id == room.id)
-        .unwrap()
-        .path
-        .as_deref()
-        .unwrap()
-}
-
-fn count(db: &Connection, table: &str) -> u64 {
-    db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-        .unwrap()
-}
-
-#[test]
-fn unsupported_staging_versions_leave_published_data_intact() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let room = info("!main:example.test");
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let run = archive
-        .start(std::slice::from_ref(&room), false, None)
+        .reader()
+        .visit_events(&room.id, |event| {
+            values.push(serde_json::to_value(event)?);
+            Ok(())
+        })
         .unwrap();
-    archive
-        .commit_page(&run, &room.id, &[message(&room, "$original", 1)], None)
-        .unwrap();
-    let snapshot = finish(&mut archive, &run);
-    drop(archive);
-
-    let staging = root.join(STAGING_DB);
-    let manifest = fs::read(root.join("manifest.json")).unwrap();
-    let room_file = root.join(room_path(&snapshot, &room));
-    let history = fs::read(&room_file).unwrap();
-    for version in [1, 2, 3, 4] {
-        let db = Connection::open(&staging).unwrap();
-        db.pragma_update(None, "user_version", version).unwrap();
-        drop(db);
-        let before = fs::read(&staging).unwrap();
-        let expected = format!("unsupported staging database version {version}");
-        let Err(error) = Archive::open(&root, ACCOUNT, SERVER) else {
-            panic!("unsupported staging schema opened");
-        };
-        assert!(error.to_string().contains(&expected));
-        for apply in [false, true] {
-            let error = maintenance::compact(&root, None, apply).unwrap_err();
-            assert!(error.to_string().contains(&expected));
-        }
-        assert!(maintenance::recover_prepared(&root, None).is_err());
-        assert_eq!(search::rebuild_local(&root, None).unwrap().messages, 1);
-        assert_eq!(fs::read(&staging).unwrap(), before);
-        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
-        assert_eq!(fs::read(&room_file).unwrap(), history);
-    }
-}
-
-#[test]
-fn published_rooms_require_current_paths_and_metadata() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("archive");
-    let room = info("!main:example.test");
-    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let run = archive
-        .start(std::slice::from_ref(&room), false, None)
-        .unwrap();
-    archive
-        .commit_page(&run, &room.id, &[message(&room, "$original", 1)], None)
-        .unwrap();
-    finish(&mut archive, &run);
-    let path = root.join("manifest.json");
-    let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let mut manifest = original.clone();
-    manifest["rooms"][0]["path"] = json!(format!("runs/{}/rooms/{}.jsonl", run.id, "a".repeat(64)));
-    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let Err(error) = PublishedArchive::load(&root, None) else {
-        panic!("legacy room path accepted");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("expected objects/rooms/<sha256>")
-    );
-
-    for field in ["via", "space_children", "member_names"] {
-        let mut manifest = original.clone();
-        manifest["rooms"][0]["room"]
-            .as_object_mut()
-            .unwrap()
-            .remove(field);
-        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let Err(error) = PublishedArchive::load(&root, None) else {
-            panic!("room without {field} accepted");
-        };
-        assert!(format!("{error:#}").contains(field));
-    }
+    values
 }
 
 #[test]
 fn token_only_sync_keeps_revision_and_one_event_baseline() {
-    let start = Instant::now();
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut rooms = [info("!one:example.test"), info("!two:example.test")];
-    let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-    let run = archive.start(&rooms, false, None).unwrap();
-    for room in &rooms {
-        let history = (0..200)
-            .map(|i| message(room, &format!("$history{i}"), i))
-            .collect::<Vec<_>>();
-        archive.commit_page(&run, &room.id, &history, None).unwrap();
-    }
+    let root = temp.path().join("archive");
+    let mut room = info("!main:example.test");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    let events = (0..200)
+        .map(|i| message(&room, &format!("$history{i}"), i))
+        .collect::<Vec<_>>();
+    archive.commit_page(&run, &room.id, &events, None).unwrap();
     let first = finish(&mut archive, &run);
-    let original_bytes = fs::read(root.join("manifest.json")).unwrap();
-    let original_index = search::Reader::open(root, None).unwrap().revision;
-    let object_count = || fs::read_dir(root.join("objects/rooms")).unwrap().count();
-    assert_eq!(object_count(), 2);
-    let mut steady_size = 0;
+    let revision = search::Reader::open(&root, None).unwrap().revision;
     for i in 0..32 {
-        let changes = BTreeMap::from([(
-            rooms[0].id.clone(),
-            vec![message(&rooms[0], "$history0", 0)],
-        )]);
         let token = format!("checkpoint-{i}");
+        let changes = BTreeMap::from([(room.id.clone(), vec![message(&room, "$history0", 0)])]);
         let run = archive
             .start(
-                &rooms,
+                std::slice::from_ref(&room),
                 false,
                 Some(SyncCheckpoint {
                     token: &token,
@@ -177,231 +85,54 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
                 }),
             )
             .unwrap();
-        assert_eq!(count(&archive.db, "events"), 400);
-        archive.commit_page(&run, &rooms[0].id, &[], None).unwrap();
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
         assert!(first.same_source(&finish(&mut archive, &run)));
         assert_eq!(
-            archive.published_inventory().unwrap().0.as_deref(),
+            archive.published_token().unwrap().as_deref(),
             Some(token.as_str())
         );
-        if i == 7 {
-            steady_size = fs::metadata(root.join(STAGING_DB)).unwrap().len();
-        }
     }
     assert_eq!(
-        fs::read(root.join("manifest.json")).unwrap(),
-        original_bytes
+        search::Reader::open(&root, None).unwrap().revision,
+        revision
     );
-    assert_eq!(
-        search::Reader::open(root, None).unwrap().revision,
-        original_index
-    );
-    assert_eq!(object_count(), 2);
-    assert!(!root.join("snapshots").exists());
-    let used = fs::metadata(root.join(STAGING_DB)).unwrap().len();
-    assert_eq!(used, steady_size);
-    eprintln!(
-        "32 duplicate/token-only syncs plus baseline in {:?}, {used} SQLite bytes, 400 events, 2 room objects",
-        start.elapsed()
-    );
-
-    rooms[0].name = Some("Renamed".into());
-    let changes = BTreeMap::new();
+    room.name = Some("Renamed".into());
     let run = archive
-        .start(
-            &rooms,
-            false,
-            Some(SyncCheckpoint {
-                token: "rename",
-                fresh: false,
-                timeline: &changes,
-                omitted: &Default::default(),
-            }),
-        )
+        .start(std::slice::from_ref(&room), false, None)
         .unwrap();
-    let second = finish(&mut archive, &run);
-    assert_ne!(first.run_id, second.run_id);
-    assert_eq!(object_count(), 2);
-    for room in &rooms {
-        assert_eq!(room_path(&first, room), room_path(&second, room));
-    }
-
-    let run = archive.start(&rooms, false, None).unwrap();
+    archive.commit_page(&run, &room.id, &[], None).unwrap();
+    let next = finish(&mut archive, &run);
+    assert_ne!(first.run_id, next.run_id);
+    assert_eq!(event_values(&first, &room), event_values(&next, &room));
+    let run = archive
+        .start(std::slice::from_ref(&room), true, None)
+        .unwrap();
+    archive.commit_page(&run, &room.id, &events, None).unwrap();
+    assert!(next.same_source(&finish(&mut archive, &run)));
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
     archive
-        .commit_page(&run, &rooms[0].id, &[message(&rooms[0], "$new", 501)], None)
+        .commit_page(&run, &room.id, &[message(&room, "$later", 500)], None)
         .unwrap();
-    assert_eq!(count(&archive.db, "events"), 401);
-    archive.commit_page(&run, &rooms[1].id, &[], None).unwrap();
-    let third = finish(&mut archive, &run);
-    assert_eq!(room_path(&second, &rooms[1]), room_path(&third, &rooms[1]));
-    assert_ne!(room_path(&second, &rooms[0]), room_path(&third, &rooms[0]));
-    assert_eq!(object_count(), 3);
-    assert!(
-        !root
-            .join(format!("snapshots/{}.json", first.run_id))
-            .exists()
-    );
-
-    let run = archive.start(&rooms, false, None).unwrap();
-    archive
-        .commit_page(
-            &run,
-            &rooms[0].id,
-            &[message(&rooms[0], "$later", 502)],
-            None,
-        )
-        .unwrap();
-    archive.commit_page(&run, &rooms[1].id, &[], None).unwrap();
     archive.publish(&run, None).unwrap();
-    let fourth = archive.published_snapshot().unwrap().unwrap();
-    let stopped = AtomicBool::new(true);
-    assert!(search::advance_to(&archive, Some(&third), &fourth, Some(&stopped)).is_err());
-    assert!(archive.collect_after_index(&fourth).is_err());
-    assert!(root.join(room_path(&second, &rooms[0])).exists());
-    drop(archive);
-    search::rebuild_local(root, None).unwrap();
-    assert!(root.join(room_path(&second, &rooms[0])).exists());
-    Archive::open(root, ACCOUNT, SERVER)
-        .unwrap()
-        .collect_after_index(&fourth)
-        .unwrap();
-    assert!(!root.join(room_path(&second, &rooms[0])).exists());
-    assert!(root.join(room_path(&third, &rooms[0])).exists());
-    assert_eq!(object_count(), 3);
-    for (snapshot, expected) in [
-        (
-            PublishedArchive::load(root, None).unwrap().unwrap(),
-            "$later",
-        ),
-        (
-            PublishedArchive::load_path(
-                root,
-                &Path::new("snapshots").join(format!("{}.json", third.run_id)),
-                None,
-            )
-            .unwrap()
-            .unwrap(),
-            "$new",
-        ),
-    ] {
-        let room = snapshot
-            .rooms
-            .iter()
-            .find(|room| room.room.id == rooms[0].id)
-            .unwrap();
-        let mut last = String::new();
-        room.visit_events(root, |event| {
-            last = event.event_id.to_string();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(last, expected);
-    }
-}
-
-#[tokio::test]
-async fn prepared_publication_recovers_on_either_side_of_manifest_rename() {
-    for installed in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-        let room = info("!main:example.test");
-        let rooms = [room.clone()];
-        let mut archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-        let run = archive.start(&rooms, false, None).unwrap();
-        let original = message(&room, "$original", 1);
-        archive
-            .commit_page(&run, &room.id, std::slice::from_ref(&original), None)
-            .unwrap();
-        let first = finish(&mut archive, &run);
-        let previous_bytes = fs::read(root.join("manifest.json")).unwrap();
-        private_dir(&root.join("snapshots")).unwrap();
-        atomic_write(
-            &root.join(format!("snapshots/{}.json", first.run_id)),
-            |file| Ok(file.write_all(&previous_bytes)?),
+    let current = archive.published_snapshot().unwrap().unwrap();
+    assert!(
+        search::advance_to(
+            &archive,
+            Some(&next),
+            &current,
+            Some(&AtomicBool::new(true))
         )
-        .unwrap();
-        let mut target: Manifest = serde_json::from_slice(&previous_bytes).unwrap();
-        let run = archive
-            .start(
-                &rooms,
-                false,
-                Some(SyncCheckpoint {
-                    token: "prepared-token",
-                    fresh: true,
-                    timeline: &Default::default(),
-                    omitted: &Default::default(),
-                }),
-            )
-            .unwrap();
-        archive
-            .commit_page(&run, &room.id, &[message(&room, "$prepared", 2)], None)
-            .unwrap();
-        target.base_run_id = Some(target.run_id);
-        target.run_id = run.id.clone();
-        target.rooms[0].events = 2;
-        target.rooms[0].messages = 2;
-        target.rooms[0].newest_event_ts = Some(2);
-        target.rooms[0].path = Some(
-            delta::room_object(root, |file| {
-                archive.write_rows(
-                    file,
-                    "SELECT record FROM effective_events WHERE run_id = ?1 ORDER BY timestamp",
-                    [&run.id],
-                )
-            })
-            .unwrap(),
-        );
-        let bytes = serde_json::to_vec_pretty(&target).unwrap();
-        archive
-            .db
-            .execute(
-                "INSERT INTO prepared VALUES (1, ?1, ?2, ?3)",
-                params![run.id, target.base_run_id, bytes],
-            )
-            .unwrap();
-        if installed {
-            atomic_write(&root.join("manifest.json"), |file| {
-                Ok(file.write_all(&bytes)?)
-            })
-            .unwrap();
-        } else {
-            assert_eq!(
-                fs::read(root.join("manifest.json")).unwrap(),
-                previous_bytes
-            );
-        }
-        drop(archive);
-        let manifest = fs::read(root.join("manifest.json")).unwrap();
-        let staging = fs::read(root.join(STAGING_DB)).unwrap();
-        let messages = if installed { 2 } else { 1 };
-        assert_eq!(
-            search::rebuild_local(root, None).unwrap().messages,
-            messages
-        );
-        assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest);
-        assert_eq!(fs::read(root.join(STAGING_DB)).unwrap(), staging);
-        let archive = Archive::open(root, ACCOUNT, SERVER).unwrap();
-        assert_eq!(count(&archive.db, "prepared"), 0);
-        assert_eq!(count(&archive.db, "events"), 2);
-        assert_eq!(
-            archive.published_inventory().unwrap().0.as_deref(),
-            Some("prepared-token")
-        );
-        let recovered = archive.published_snapshot().unwrap().unwrap();
-        assert_eq!(recovered.run_id.to_string(), run.id);
-        search::ensure_current(&archive, &recovered, None).unwrap();
-        archive.collect_after_index(&recovered).unwrap();
-        let reader = search::Reader::open(root, None).unwrap();
-        assert_eq!(reader.timeline(&room.id, None, None).unwrap().0.len(), 2);
-        assert!(
-            reader
-                .message(&room.id, matrix_sdk::ruma::event_id!("$prepared"))
-                .unwrap()
-                .is_some()
-        );
-        assert!(root.join(room_path(&first, &room)).exists());
-    }
+        .is_err()
+    );
+    assert!(search::Reader::open(&root, None).is_err());
+    assert_eq!(event_values(&next, &room).len(), 200);
+    assert_eq!(event_values(&current, &room).len(), 201);
+    drop(archive);
+    search::rebuild_local(&root, None).unwrap();
+    assert!(search::Reader::open(&root, None).is_ok());
+    assert!(!root.join("manifest.json").exists());
 }
 
 #[test]
@@ -524,8 +255,9 @@ fn check_resumed_export_redactions(fresh: bool) {
     assert!(archive.rooms(&resumed).unwrap()[0].done);
     let published = finish(&mut archive, &resumed);
     assert_eq!(archive.published_token().unwrap().as_deref(), Some("s2"));
-    published.rooms[0]
-        .visit_events(&root, |event| {
+    published
+        .reader()
+        .visit_events(&room.id, |event| {
             assert_eq!(event.status, EventStatus::Redacted);
             assert_eq!(event.raw["content"], json!({}));
             Ok(())
@@ -574,8 +306,9 @@ fn full_rescans_preserve_known_redactions() {
         let indexed = reader.message(&room.id, &target.event_id).unwrap().unwrap();
         assert_eq!(indexed.status, EventStatus::Redacted);
         assert!(indexed.body.is_empty());
-        snapshot.rooms[0]
-            .visit_events(root, |event| {
+        snapshot
+            .reader()
+            .visit_events(&room.id, |event| {
                 if event.event_id == target.event_id {
                     assert_eq!(event.status, EventStatus::Redacted);
                     assert_eq!(event.raw["content"], json!({}));
@@ -635,8 +368,9 @@ fn full_rescans_preserve_events_received_as_redacted() {
             assert_eq!(indexed.status, EventStatus::Redacted);
             assert!(indexed.body.is_empty());
         }
-        snapshot.rooms[0]
-            .visit_events(&root, |event| {
+        snapshot
+            .reader()
+            .visit_events(&room.id, |event| {
                 assert_eq!(event.status, EventStatus::Redacted);
                 assert_eq!(event.raw["content"], json!({}));
                 Ok(())
@@ -644,10 +378,13 @@ fn full_rescans_preserve_events_received_as_redacted() {
             .unwrap();
     };
     check_redacted(&archive.published_snapshot().unwrap().unwrap());
-    let legacy_tombstones = archive.db.execute(
-        "DELETE FROM redactions WHERE run_id = 'current' AND room_id = ?1 AND target = '$legacy'",
-        [room.id.as_str()],
-    ).unwrap();
+    let legacy_tombstones = archive
+        .db
+        .execute(
+            "DELETE FROM redactions WHERE room_id = ?1 AND target = '$legacy'",
+            [room.id.as_str()],
+        )
+        .unwrap();
 
     for events in [&targets[..], &[], &targets] {
         let run = archive.start(rooms, true, None).unwrap();
@@ -662,63 +399,57 @@ fn full_rescans_preserve_events_received_as_redacted() {
 }
 
 #[test]
-fn compaction_pruning_can_be_retried_after_interruption() {
+fn compact_preserves_pending_and_published_history() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("archive");
-    let rooms = [info("!main:example.test")];
+    let room = info("!main:example.test");
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
-    let mut old = Vec::new();
-    for i in 0..3 {
-        let run = archive.start(&rooms, false, None).unwrap();
-        archive
-            .commit_page(
-                &run,
-                &rooms[0].id,
-                &[message(&rooms[0], &format!("$event{i}"), i)],
-                None,
-            )
-            .unwrap();
-        let snapshot = finish(&mut archive, &run);
-        old.push(root.join(room_path(&snapshot, &rooms[0])));
-    }
-    drop(archive);
-    let staging = root.join(STAGING_DB);
-    let interrupted = root.join(".export/.matrix-export-tmp-000000000001");
-    fs::write(&interrupted, b"partial replacement staging").unwrap();
-    let previous = delta::checkpoint(&Connection::open(&staging).unwrap())
-        .unwrap()
-        .previous
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
         .unwrap();
-    let retained_manifest = root.join(delta::historical_path(&previous).unwrap());
-    let saved_manifest = fs::read(&retained_manifest).unwrap();
-    fs::remove_file(&retained_manifest).unwrap();
-    assert!(Archive::open(&root, ACCOUNT, SERVER).is_err());
-    assert!(maintenance::compact(&root, None, true).is_err());
-    assert!(interrupted.exists() && old[1..].iter().all(|path| path.exists()));
-    fs::write(&retained_manifest, saved_manifest).unwrap();
-
+    archive
+        .commit_page(&run, &room.id, &[message(&room, "$first", 1)], None)
+        .unwrap();
+    drop(finish(&mut archive, &run));
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    archive
+        .commit_page(&run, &room.id, &[message(&room, "$committed", 2)], None)
+        .unwrap();
+    archive.publish(&run, None).unwrap();
+    let revision = archive.published_snapshot().unwrap().unwrap().run_id;
+    assert!(search::Reader::open(&root, None).is_err());
+    let pending = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    archive
+        .commit_page(
+            &pending,
+            &room.id,
+            &[message(&room, "$pending", 3)],
+            Some("cursor"),
+        )
+        .unwrap();
+    drop(archive);
     maintenance::compact(&root, None, false).unwrap();
-    assert!(interrupted.exists() && !old[0].exists() && old[1..].iter().all(|path| path.exists()));
     maintenance::compact(&root, None, true).unwrap();
-    assert!(!interrupted.exists() && !old[0].exists());
-    assert!(old[1].exists() && old[2].exists());
-
-    fs::create_dir_all(old[0].parent().unwrap()).unwrap();
-    fs::write(
-        &old[0],
-        b"obsolete run file left behind after replacing staging",
-    )
-    .unwrap();
-    let unknown = old[0].with_file_name("notes.txt");
-    let link = old[0].with_file_name("f".repeat(64));
-    fs::write(&unknown, b"keep").unwrap();
-    symlink(&old[2], &link).unwrap();
-    maintenance::compact(&root, None, true).unwrap();
-    assert!(unknown.is_file() && link.is_symlink());
-    assert!(!old[0].exists());
-    assert!(old[1].exists() && old[2].exists());
-    let db = Connection::open(staging).unwrap();
-    assert_eq!(count(&db, "events"), 3);
+    assert!(search::Reader::open(&root, None).is_err());
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    assert_eq!(
+        archive.published_snapshot().unwrap().unwrap().run_id,
+        revision
+    );
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    assert_eq!(run.id, pending.id);
+    assert_eq!(
+        archive.rooms(&run).unwrap()[0].cursor.as_deref(),
+        Some("cursor")
+    );
+    archive.commit_page(&run, &room.id, &[], None).unwrap();
+    assert_eq!(finish(&mut archive, &run).rooms[0].events, 3);
 }
 
 #[test]
@@ -737,7 +468,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         .commit_page(&run, &joined.id, &events, None)
         .unwrap();
     let before = finish(&mut archive, &run);
-    let original_path = room_path(&before, &joined);
+    let original_events = event_values(&before, &joined);
     let mut invited = joined.clone();
     invited.membership = Membership::Invited;
     invited.name = None;
@@ -788,8 +519,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         assert_eq!(retained.room.name, joined.name);
         assert_eq!(retained.status, "skipped");
         assert_eq!(retained.events, 1);
-        assert!(root.join(retained.path.as_ref().unwrap()).is_file());
-        assert_eq!(retained.path.as_deref(), Some(original_path));
+        assert_eq!(event_values(&published, &joined), original_events);
         let unseen = published
             .rooms
             .iter()
@@ -797,7 +527,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
             .unwrap();
         assert_eq!(unseen.status, "skipped");
         assert_eq!(unseen.events, 0);
-        assert!(unseen.path.is_none());
+
         let reader = search::Reader::open(&root, None).unwrap();
         let mut hits = Vec::new();
         reader
@@ -815,5 +545,195 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         !root
             .join(format!("snapshots/{}.json", before.run_id))
             .exists()
+    );
+}
+
+#[test]
+#[ignore = "synthetic storage and index benchmark"]
+fn synthetic_archive_benchmark() {
+    use std::time::Instant;
+    for count in [8_000, 32_000, 150_000] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let mut room = info("!benchmark:example.test");
+        let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+        let start = Instant::now();
+        let run = archive
+            .start(std::slice::from_ref(&room), false, None)
+            .unwrap();
+        for first in (0..count).step_by(1000) {
+            let last = (first + 1000).min(count);
+            let events = (first..last)
+                .map(|n| message(&room, &format!("$benchmark{n}"), n))
+                .collect::<Vec<_>>();
+            let cursor = (last < count).then(|| last.to_string());
+            archive
+                .commit_page(&run, &room.id, &events, cursor.as_deref())
+                .unwrap();
+        }
+        archive.publish(&run, None).unwrap();
+        let initial = archive.published_snapshot().unwrap().unwrap();
+        let publication_elapsed = start.elapsed();
+        let start = Instant::now();
+        search::ensure_current(&archive, &initial, None).unwrap();
+        let rebuild_elapsed = start.elapsed();
+        let start = Instant::now();
+        let run = archive
+            .start(std::slice::from_ref(&room), false, None)
+            .unwrap();
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+        let stable = finish(&mut archive, &run);
+        assert_eq!(stable.run_id, initial.run_id);
+        let no_change = start.elapsed();
+        let start = Instant::now();
+        let run = archive
+            .start(std::slice::from_ref(&room), false, None)
+            .unwrap();
+        archive
+            .commit_page(&run, &room.id, &[message(&room, "$addition", count)], None)
+            .unwrap();
+        let added = finish(&mut archive, &run);
+        assert_eq!(added.rooms[0].events, count as u64 + 1);
+        let addition = start.elapsed();
+        let start = Instant::now();
+        room.name = Some("Renamed benchmark".into());
+        let run = archive
+            .start(std::slice::from_ref(&room), false, None)
+            .unwrap();
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+        let renamed = finish(&mut archive, &run);
+        assert_ne!(renamed.run_id, added.run_id);
+        let metadata = start.elapsed();
+        let start = Instant::now();
+        let redaction = || {
+            Event::from_raw(&room.id,json!({"event_id":"$removed","origin_server_ts":count+1,"sender":ACCOUNT,"type":"m.room.redaction","content":{"redacts":"$benchmark0"}})).unwrap().unwrap()
+        };
+        let run = archive
+            .start(std::slice::from_ref(&room), false, None)
+            .unwrap();
+        archive
+            .commit_page(&run, &room.id, &[redaction()], None)
+            .unwrap();
+        let redacted = finish(&mut archive, &run);
+        let redaction_elapsed = start.elapsed();
+        let start = Instant::now();
+        let run = archive
+            .start(std::slice::from_ref(&room), true, None)
+            .unwrap();
+        for first in (0..count).step_by(1000) {
+            let last = (first + 1000).min(count);
+            let events = (first..last)
+                .map(|n| message(&room, &format!("$benchmark{n}"), n))
+                .collect::<Vec<_>>();
+            archive
+                .commit_page(&run, &room.id, &events, Some(&format!("full-{last}")))
+                .unwrap();
+        }
+        archive
+            .commit_page(
+                &run,
+                &room.id,
+                &[message(&room, "$addition", count), redaction()],
+                None,
+            )
+            .unwrap();
+        let rescanned = finish(&mut archive, &run);
+        assert_eq!(rescanned.run_id, redacted.run_id);
+        let full_scan = start.elapsed();
+
+        let start = Instant::now();
+        let reader = search::Reader::open(&root, None).unwrap();
+        let mut hits = 0;
+        let mut first_batch = None;
+        reader
+            .visit_newest(
+                &search::SearchQuery::parse("room:benchmark").unwrap(),
+                |_| {
+                    hits += 1;
+                    first_batch.get_or_insert(start.elapsed());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(hits, count + 1);
+        let search_elapsed = start.elapsed();
+        drop(reader);
+        drop(initial);
+        drop(stable);
+        drop(added);
+        drop(renamed);
+        drop(redacted);
+        drop(rescanned);
+        drop(archive);
+        let db = storage::open(&root, true).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let db_bytes = std::fs::metadata(root.join(storage::FILE)).unwrap().len();
+        let index_bytes = std::fs::read_dir(root.join("search"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter(|p| p.is_dir())
+            .map(|p| {
+                std::fs::read_dir(p.join("db"))
+                    .unwrap()
+                    .filter_map(std::result::Result::ok)
+                    .map(|f| f.metadata().unwrap().len())
+                    .sum::<u64>()
+            })
+            .sum::<u64>();
+        eprintln!(
+            "synthetic {count}: SQLite {db_bytes} B, Xapian {index_bytes} B, initial publication {publication_elapsed:?}, rebuild {rebuild_elapsed:?}, no change {no_change:?}, new event {addition:?}, metadata {metadata:?}, redaction {redaction_elapsed:?}, full rescan {full_scan:?}, first document {first_batch:?}, search {search_elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn incremental_write_amplification_is_delta_bounded() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut room = info("!writes:example.test");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let events = (0..8_000)
+        .map(|n| message(&room, &format!("$write{n}"), n))
+        .collect::<Vec<_>>();
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    archive.commit_page(&run, &room.id, &events, None).unwrap();
+    drop(finish(&mut archive, &run));
+    let wal = || std::fs::metadata(root.join("archive.sqlite3-wal")).map_or(0, |m| m.len());
+    let measure = |archive: &mut Archive, room: &RoomInfo, events: &[Event], full: bool| {
+        archive
+            .db
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let run = archive
+            .start(std::slice::from_ref(room), full, None)
+            .unwrap();
+        archive.commit_page(&run, &room.id, events, None).unwrap();
+        drop(finish(archive, &run));
+        wal()
+    };
+    let no_change = measure(&mut archive, &room, &[], false);
+    assert!(no_change < 256 * 1024);
+    let addition = message(&room, "$addition", 8000);
+    let new_event = measure(&mut archive, &room, std::slice::from_ref(&addition), false);
+    assert!(new_event < 1024 * 1024);
+    room.name = Some("Metadata change".into());
+    let metadata = measure(&mut archive, &room, &[], false);
+    assert!(metadata < 256 * 1024);
+    let redaction=Event::from_raw(&room.id,json!({"event_id":"$remove","origin_server_ts":8001,"sender":ACCOUNT,"type":"m.room.redaction","content":{"redacts":"$write0"}})).unwrap().unwrap();
+    let redacted = measure(&mut archive, &room, std::slice::from_ref(&redaction), false);
+    assert!(redacted < 1024 * 1024);
+    let mut full = events;
+    full.extend([addition, redaction]);
+    let revision = archive.published_snapshot().unwrap().unwrap().run_id;
+    let rescan = measure(&mut archive, &room, &full, true);
+    assert_eq!(
+        archive.published_snapshot().unwrap().unwrap().run_id,
+        revision
+    );
+    eprintln!(
+        "8k-event WAL bytes: no-change {no_change}, new event {new_event}, metadata {metadata}, redaction {redacted}, full rescan {rescan}"
     );
 }

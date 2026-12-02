@@ -42,16 +42,23 @@ fn raw_message(id: &str, timestamp: i64, sender: &str) -> Value {
     })
 }
 
-fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+fn archive_summary(root: &Path) -> Value {
+    let snapshot = crate::archive::PublishedArchive::load(root, None)
+        .unwrap()
+        .unwrap();
+    json!({"run_id":snapshot.run_id,"rooms":snapshot.rooms})
 }
 
-fn json_lines(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+fn room_events(root: &Path, room: &str) -> Vec<Value> {
+    let snapshot = crate::archive::storage::PublishedRead::open(root, None).unwrap();
+    let mut events = Vec::new();
+    snapshot
+        .visit_events(&matrix_sdk::ruma::RoomId::parse(room).unwrap(), |event| {
+            events.push(serde_json::to_value(event)?);
+            Ok(())
+        })
+        .unwrap();
+    events
 }
 
 fn summary<'a>(manifest: &'a Value, id: &str) -> &'a Value {
@@ -102,7 +109,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
             .commit_page(&run, dm, &[event("$discarded", 100, USER)], Some("a"))
             .unwrap()
     );
-    assert!(!root.join("manifest.json").exists());
+    assert!(archive.published_snapshot().unwrap().is_none());
     drop(archive);
 
     let mut archive = Archive::open(&root, USER, SERVER).unwrap();
@@ -139,11 +146,9 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
         .unwrap();
     archive.commit_page(&run, &rooms[3].id, &[], None).unwrap();
     assert!(archive.publish(&run, None).unwrap().partial());
-    let manifest_path = root.join("manifest.json");
-    let first = read_json(&manifest_path);
-    let dm_summary = summary(&first, dm.as_str());
-    let first_dm_path = root.join(dm_summary["path"].as_str().unwrap());
-    let lines = json_lines(&first_dm_path);
+    let first = archive_summary(&root);
+    let first_lines = room_events(&root, dm.as_str());
+    let lines = &first_lines;
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["event_id"], "$first");
     assert_eq!(lines[1]["sender"], "@bob:example.test");
@@ -176,15 +181,14 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
             None,
         )
         .unwrap();
-    assert_eq!(read_json(&manifest_path)["run_id"], run.id);
-    assert!(!archive.publish(&fresh, None).unwrap().partial());
-    let second = read_json(&manifest_path);
-    let fresh_path = root.join(summary(&second, dm.as_str())["path"].as_str().unwrap());
-    let lines = json_lines(&fresh_path);
+    assert_eq!(archive_summary(&root)["run_id"], run.id);
+    assert!(archive.publish(&fresh, None).unwrap().partial());
+    assert_eq!(room_events(&root, "!group:example.test").len(), 1);
+    let lines = room_events(&root, dm.as_str());
     assert_eq!(lines[0]["status"], "redacted");
     assert_eq!(lines[0]["raw"]["content"], json!({}));
     assert_eq!(lines[2]["event_id"], "$new");
-    assert_eq!(json_lines(&first_dm_path)[0]["status"], "readable");
+    assert_eq!(first_lines[0]["status"], "readable");
     drop(archive);
     assert!(Archive::open(&root, "@other:example.test", SERVER).is_err());
 }
@@ -271,9 +275,7 @@ async fn exported_key_decrypts_the_same_event_after_import() {
     archive.commit_page(&next, &room, &[record], None).unwrap();
     let new_manifest = archive.publish(&next, None).unwrap();
     assert!(!new_manifest.partial());
-    let published = read_json(&root.join("manifest.json"));
-    let path = root.join(summary(&published, room.as_str())["path"].as_str().unwrap());
-    let contents = fs::read_to_string(path).unwrap();
+    let contents = serde_json::to_string(&room_events(&root, room.as_str())).unwrap();
     assert!(contents.contains("old plaintext"));
     assert!(!contents.contains("fixture-passphrase"));
     assert!(!contents.contains("ciphertext"));
@@ -328,7 +330,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
             .await
             .unwrap()
     );
-    let manifest = read_json(&root.join("manifest.json"));
+    let manifest = archive_summary(&root);
     assert_eq!(
         summary(&manifest, "!left:example.test")["status"],
         "complete"
@@ -351,8 +353,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         summary(&manifest, "!encrypted:example.test")["undecryptable"],
         1
     );
-    let plain = summary(&manifest, "!plain:example.test");
-    let messages = json_lines(&root.join(plain["path"].as_str().unwrap()));
+    let messages = room_events(&root, "!plain:example.test");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["event_id"], "$first");
     assert_eq!(
@@ -376,7 +377,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
             .await
             .unwrap()
     );
-    let current = read_json(&root.join("manifest.json"));
+    let current = archive_summary(&root);
     assert_ne!(manifest["run_id"], current["run_id"]);
     let plain = summary(&current, "!plain:example.test");
     assert_eq!(plain["status"], "partial");
@@ -395,7 +396,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
     let recovered = summary(&current, "!encrypted:example.test");
     assert_eq!(recovered["undecryptable"], 0);
     assert_eq!(
-        json_lines(&root.join(recovered["path"].as_str().unwrap()))[0]["raw"]["content"]["body"],
+        room_events(&root, "!encrypted:example.test")[0]["raw"]["content"]["body"],
         "old plaintext"
     );
 
@@ -424,7 +425,7 @@ async fn unix_http_fixture_exports_rooms_and_reuses_session() {
         archive.published_token().unwrap().as_deref(),
         Some("redaction")
     );
-    let current = read_json(&root.join("manifest.json"));
+    let current = archive_summary(&root);
     let plain = summary(&current, id.as_str());
     assert_eq!(plain["status"], "partial");
     assert_eq!(plain["error"], "Matrix HTTP 403 (M_FORBIDDEN)");
@@ -598,7 +599,10 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
         .unwrap()
         .unwrap();
     archive
-        .commit_page(&run, id, &[stale], Some("old-cursor"))
+        .commit_page(&run, id, &[stale], Some("valid-prefix"))
+        .unwrap();
+    archive
+        .commit_page(&run, id, &[], Some("expired-tail"))
         .unwrap();
     let mut progress = archive.rooms(&run).unwrap().remove(0);
     let event = TimelineEvent::from_plaintext(
@@ -607,18 +611,25 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     );
     let mut responses = VecDeque::from([
         (
-            Some("old-cursor"),
+            Some("expired-tail"),
             Err(sdk_error(400, ErrorKind::InvalidParam)),
         ),
         (
             None,
             Ok(Messages {
-                end: Some("first-page".into()),
+                end: Some("valid-prefix".into()),
                 ..Default::default()
             }),
         ),
         (
-            Some("first-page"),
+            Some("valid-prefix"),
+            Ok(Messages {
+                end: Some("new-tail".into()),
+                ..Default::default()
+            }),
+        ),
+        (
+            Some("new-tail"),
             Ok(Messages {
                 chunk: vec![event],
                 ..Default::default()
@@ -635,12 +646,10 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
     assert!(responses.is_empty());
     assert!(archive.rooms(&run).unwrap()[0].restarted);
     let manifest = archive.publish(&run, None).unwrap();
-    let published = read_json(&root.join("manifest.json"));
     assert!(!manifest.partial());
-    assert_eq!(
-        json_lines(&root.join(summary(&published, id.as_str())["path"].as_str().unwrap()))[0]["event_id"],
-        "$fresh"
-    );
+    assert_eq!(manifest.rooms[0].status, "complete");
+    assert_eq!(manifest.rooms[0].events, 1);
+    assert_eq!(room_events(&root, id.as_str())[0]["event_id"], "$fresh");
 
     use matrix_sdk::ruma::api::client::error::RetryAfter;
     let mut attempts = 0;
@@ -660,6 +669,82 @@ async fn resume_restarts_a_rejected_cursor_and_honors_retry_budget() {
         crate::matrix::safe_error(&error),
         "Matrix HTTP 429 (M_LIMIT_EXCEEDED)"
     );
+}
+
+#[tokio::test]
+async fn restarted_scan_rejects_cycles_and_a_second_expired_cursor() {
+    use matrix_sdk::room::Messages;
+    use std::{collections::VecDeque, future::ready};
+
+    for (last_response, expected_error) in [
+        (
+            Ok(Messages {
+                end: Some("valid-prefix".into()),
+                ..Default::default()
+            }),
+            "homeserver repeated a pagination cursor",
+        ),
+        (
+            Err(sdk_error(400, ErrorKind::InvalidParam)),
+            "Matrix HTTP 400 (M_INVALID_PARAM)",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        let rooms = [room("!room:example.test", Membership::Joined)];
+        let id = &rooms[0].id;
+        let mut archive =
+            Archive::open(&root, "@alice:example.test", "https://example.test/").unwrap();
+        let run = archive.start(&rooms, false, None).unwrap();
+        assert!(
+            archive
+                .commit_page(&run, id, &[], Some("valid-prefix"))
+                .unwrap()
+        );
+        assert!(
+            archive
+                .commit_page(&run, id, &[], Some("expired-tail"))
+                .unwrap()
+        );
+        let mut progress = archive.rooms(&run).unwrap().remove(0);
+        let mut responses = VecDeque::from([
+            (
+                Some("expired-tail"),
+                Err(sdk_error(400, ErrorKind::InvalidParam)),
+            ),
+            (
+                None,
+                Ok(Messages {
+                    end: Some("valid-prefix".into()),
+                    ..Default::default()
+                }),
+            ),
+            (
+                Some("valid-prefix"),
+                Ok(Messages {
+                    end: Some("new-tail".into()),
+                    ..Default::default()
+                }),
+            ),
+            (Some("new-tail"), last_response),
+        ]);
+        crate::export::scan_room(&mut archive, &run, &mut progress, |cursor, _| {
+            let (expected, response) = responses.pop_front().unwrap();
+            assert_eq!(cursor.as_deref(), expected);
+            ready(response)
+        })
+        .await
+        .unwrap();
+        assert!(responses.is_empty());
+        let progress = archive.rooms(&run).unwrap().remove(0);
+        assert!(progress.restarted);
+        assert!(!progress.done);
+        assert_eq!(progress.cursor.as_deref(), Some("new-tail"));
+        let manifest = archive.publish(&run, None).unwrap();
+        assert!(manifest.partial());
+        assert_eq!(manifest.rooms[0].status, "inaccessible");
+        assert_eq!(manifest.rooms[0].error.as_deref(), Some(expected_error));
+    }
 }
 
 #[test]
@@ -905,12 +990,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
         )
         .unwrap();
     archive.publish(&original, None).unwrap();
-    let old_manifest = read_json(&root.join("manifest.json"));
-    let old_path = root.join(
-        summary(&old_manifest, id.as_str())["path"]
-            .as_str()
-            .unwrap(),
-    );
+    let old_lines = room_events(&root, id.as_str());
     let incremental = archive.start(&rooms, false, None).unwrap();
     assert_eq!(
         archive
@@ -969,10 +1049,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
     assert_eq!(requests, 2);
     let published = archive.publish(&resumed, None).unwrap();
     assert!(!published.partial());
-    let manifest = read_json(&root.join("manifest.json"));
-    assert_eq!(manifest["base_run_id"], original.id);
-    let path = root.join(summary(&manifest, id.as_str())["path"].as_str().unwrap());
-    let lines = json_lines(&path);
+    let lines = room_events(&root, id.as_str());
     assert_eq!(
         lines
             .iter()
@@ -981,7 +1058,7 @@ async fn incremental_run_stops_at_the_published_boundary() {
         ["$old", "$boundary", "$redaction", "$new"]
     );
     assert_eq!(lines[0]["status"], "redacted");
-    assert_eq!(json_lines(&old_path)[0]["status"], "readable");
+    assert_eq!(old_lines[0]["status"], "readable");
 
     let full = archive.start(&rooms, true, None).unwrap();
     assert_eq!(archive.previous_boundary(&full, &rooms[0]).unwrap(), None);
@@ -1107,14 +1184,10 @@ fn sync_checkpoint_skips_unchanged_rooms_and_survives_resume() {
         archive.published_inventory().unwrap().0.as_deref(),
         Some("s2")
     );
-    let manifest = read_json(&root.join("manifest.json"));
+    let manifest = archive_summary(&root);
     assert!(!manifest.to_string().contains("sync_token"));
     for (id, expected) in [(changed, 2), (&rooms[1].id, 1)] {
-        let entry = summary(&manifest, id.as_str());
-        assert_eq!(
-            json_lines(&root.join(entry["path"].as_str().unwrap())).len(),
-            expected
-        );
+        assert_eq!(room_events(&root, id.as_str()).len(), expected);
     }
 }
 
@@ -1166,10 +1239,7 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         archive.publish(&baseline, None).unwrap();
         let original = archive.published_snapshot().unwrap().unwrap();
         search::advance_to(&archive, None, &original, None).unwrap();
-        let original_manifest = read_json(&root.join("manifest.json"));
-        let b_path = summary(&original_manifest, b.id.as_str())["path"]
-            .as_str()
-            .unwrap();
+        let b_events = room_events(&root, b.id.as_str());
 
         if resume_old_run {
             archive
@@ -1250,11 +1320,11 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         let refreshed_snapshot = archive.published_snapshot().unwrap().unwrap();
         search::advance_to(&archive, Some(&original), &refreshed_snapshot, None).unwrap();
         archive.collect_after_index(&refreshed_snapshot).unwrap();
-        let refreshed_manifest = read_json(&root.join("manifest.json"));
+        let refreshed_manifest = archive_summary(&root);
         let archived_b = summary(&refreshed_manifest, b.id.as_str());
         assert_eq!(archived_b["status"], "partial");
         assert_eq!(archived_b["room"]["name"], "Archived room");
-        assert_eq!(archived_b["path"], b_path);
+        assert_eq!(room_events(&root, b.id.as_str()), b_events);
         let reader = search::Reader::open(&root, Some(USER)).unwrap();
         assert_eq!(
             reader
@@ -1298,11 +1368,8 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
                 .join(format!("snapshots/{}.json", original.run_id))
                 .exists()
         );
-        assert_eq!(
-            summary(&read_json(&root.join("manifest.json")), b.id.as_str())["path"],
-            b_path
-        );
-        assert_eq!(json_lines(&root.join(b_path))[0]["event_id"], "$b1");
+        assert_eq!(room_events(&root, b.id.as_str()), b_events);
+        assert_eq!(b_events[0]["event_id"], "$b1");
         let reader = search::Reader::open(&root, Some(USER)).unwrap();
         assert!(reader.message(&b.id, event_id!("$b1")).unwrap().is_some());
         assert!(reader.message(&a.id, event_id!("$a2")).unwrap().is_some());

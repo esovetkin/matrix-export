@@ -226,6 +226,30 @@ void mx_close_query(void* query) noexcept {
     delete static_cast<Xapian::Query*>(query);
 }
 
+int mx_term_documents(void* db, mx_slice term, mx_slice kind, uint32_t after,
+                      uint32_t limit, uint32_t* last, mx_output output, void* result,
+                      mx_output error, void* context) noexcept {
+    return guarded(error, context, [&] {
+        const auto& reader = *static_cast<Xapian::Database*>(db);
+        auto posting = reader.postlist_begin(get(term));
+        const auto end = reader.postlist_end(get(term));
+        auto required = reader.postlist_begin(get(kind));
+        const auto required_end = reader.postlist_end(get(kind));
+        *last = after;
+        if (after == UINT32_MAX || posting == end || required == required_end) return;
+        posting.skip_to(after + 1);
+        for (uint32_t count = 0; posting != end && count < limit; ++posting) {
+            const auto id = *posting;
+            required.skip_to(id);
+            if (required == required_end) break;
+            if (*required != id) continue;
+            emit(output, result, reader.get_document(id).get_data());
+            *last = id;
+            ++count;
+        }
+    });
+}
+
 int mx_query(void* db, const void* prepared, const mx_slice* terms, size_t term_count,
              mx_slice lower, mx_slice upper, int order, uint32_t offset, uint32_t limit,
              mx_output output, void* result, mx_output error, void* context) noexcept {
