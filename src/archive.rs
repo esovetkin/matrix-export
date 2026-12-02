@@ -418,19 +418,27 @@ impl Archive {
         Ok(())
     }
     pub fn missing_threads(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<OwnedEventId>> {
+        Ok(self
+            .thread_gaps(run, id)?
+            .into_iter()
+            .map(|(root, _)| root)
+            .collect())
+    }
+    fn thread_gaps(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<(OwnedEventId, bool)>> {
         let mut stmt = self.db.prepare(&format!(r#"WITH effective AS (
             SELECT p.event_id,CASE WHEN e.rank>p.rank THEN e.record ELSE p.record END AS record,
-                coalesce(({pending_count}),({published_count})) AS thread_count
+                coalesce(({pending_count}),({published_count})) AS thread_count,
+                ({pending_count}) IS NULL AS historical_count
                 FROM pending_events p LEFT JOIN events e USING(room_id,event_id) WHERE p.room_id=?2
-            UNION ALL SELECT e.event_id,e.record,({published_count}) FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
+            UNION ALL SELECT e.event_id,e.record,({published_count}),0 FROM events e LEFT JOIN pending_events p USING(room_id,event_id)
                 WHERE e.room_id=?2 AND NOT ?3 AND p.event_id IS NULL
             ), visible AS (
-                SELECT event_id,record,thread_count FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
+                SELECT event_id,record,thread_count,historical_count FROM effective e WHERE NOT EXISTS(SELECT 1 FROM pending_redactions WHERE room_id=?2 AND target=e.event_id)
                 AND NOT EXISTS(SELECT 1 FROM redactions WHERE room_id=?2 AND target=e.event_id)
             ), replies AS (
                 SELECT json_extract(record,'$.raw.content."m.relates_to".event_id') root,count(*) total FROM visible
                 WHERE json_extract(record,'$.raw.content."m.relates_to".rel_type')='m.thread' GROUP BY root
-            ) SELECT e.event_id FROM visible e LEFT JOIN replies r ON e.event_id=r.root
+            ) SELECT e.event_id,e.historical_count AND coalesce(r.total,0)=0 FROM visible e LEFT JOIN replies r ON e.event_id=r.root
             WHERE EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)
                 AND e.thread_count>coalesce(r.total,0) ORDER BY e.event_id"#,
             pending_count=storage::thread_count("p.record"),
@@ -438,9 +446,28 @@ impl Archive {
         let mut rows = stmt.query(params![run.id, id.as_str(), run.full_scan])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {
-            roots.push(row.get::<_, String>(0)?.try_into()?);
+            roots.push((row.get::<_, String>(0)?.try_into()?, row.get(1)?));
         }
         Ok(roots)
+    }
+    pub fn reconcile_empty_thread(
+        &self,
+        run: &Run,
+        id: &OwnedRoomId,
+        root: &OwnedEventId,
+    ) -> Result<()> {
+        if self
+            .thread_gaps(run, id)?
+            .iter()
+            .any(|(event, historical)| event == root && *historical)
+        {
+            self.db.execute(
+                r#"UPDATE pending_events SET record=json_patch(record,json_object('raw',json_object('unsigned',json_object('m.relations',json_object('m.thread',json_object('count',0))))))
+                    WHERE room_id=?1 AND event_id=?2"#,
+                params![id.as_str(), root.as_str()],
+            )?;
+        }
+        Ok(())
     }
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Publication> {
         let publication = storage::publish(

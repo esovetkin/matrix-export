@@ -567,8 +567,10 @@ pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()>
         "DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
         AND (SELECT full_scan FROM pending_run)=0
         AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
-            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND e.record=({}))",
-        merged_record("e", "p")
+            AND coalesce(({published_count}),0)=0
+            AND e.rank>=p.rank AND (e.rank>p.rank OR e.timestamp=p.timestamp) AND e.record=({merged}))",
+        published_count=thread_count("e.record"),
+        merged=merged_record("e", "p")
     ))?;
     for event in events {
         ensure!(

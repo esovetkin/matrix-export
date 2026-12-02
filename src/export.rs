@@ -7,15 +7,15 @@ use anyhow::{Context, Result};
 use matrix_sdk::{
     Client, Error as SdkError,
     deserialized_responses::TimelineEvent,
-    room::{IncludeRelations, Messages, RelationsOptions, Room},
-    ruma::{OwnedRoomId, events::relation::RelationType, uint},
+    room::{IncludeRelations, Messages, Relations, RelationsOptions, Room},
+    ruma::{OwnedEventId, OwnedRoomId, events::relation::RelationType, uint},
 };
 
 use crate::{
     Args,
     archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_archive_file},
     auth::Auth,
-    matrix::{self, Event, Inventory, RoomInfo},
+    matrix::{self, Event, EventStatus, Inventory, RoomInfo},
     search,
 };
 
@@ -411,6 +411,30 @@ async fn complete_threads(
     room: &Room,
     id: &OwnedRoomId,
 ) -> Result<()> {
+    scan_threads(archive, run, id, |root, cursor| {
+        room.relations(
+            root,
+            RelationsOptions {
+                from: cursor,
+                limit: Some(uint!(100)),
+                include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
+                ..Default::default()
+            },
+        )
+    })
+    .await
+}
+
+pub(crate) async fn scan_threads<F, Fut>(
+    archive: &mut Archive,
+    run: &Run,
+    id: &OwnedRoomId,
+    mut fetch: F,
+) -> Result<()>
+where
+    F: FnMut(OwnedEventId, Option<String>) -> Fut,
+    Fut: Future<Output = Result<Relations, SdkError>>,
+{
     let roots = archive.missing_threads(run, id)?;
     if roots.is_empty() {
         return Ok(());
@@ -418,20 +442,9 @@ async fn complete_threads(
     for root in roots {
         let mut cursor = None;
         let mut seen = BTreeSet::new();
+        let mut empty = true;
         loop {
-            let page = match matrix::retry(|| {
-                room.relations(
-                    root.clone(),
-                    RelationsOptions {
-                        from: cursor.clone(),
-                        limit: Some(uint!(100)),
-                        include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
-                        ..Default::default()
-                    },
-                )
-            })
-            .await
-            {
+            let page = match matrix::retry(|| fetch(root.clone(), cursor.clone())).await {
                 Ok(page) => page,
                 Err(error) if matrix::unknown_token(&error) => return Err(error.into()),
                 Err(error) => {
@@ -452,8 +465,15 @@ async fn complete_threads(
                     );
                 }
             };
+            empty &= records.len() == page.chunk.len()
+                && records
+                    .iter()
+                    .all(|record| record.status == EventStatus::Redacted);
             archive.commit_thread(run, id, &records)?;
             let Some(next) = page.next_batch_token else {
+                if empty {
+                    archive.reconcile_empty_thread(run, id, &root)?;
+                }
                 break;
             };
             if !seen.insert(next.clone()) {
