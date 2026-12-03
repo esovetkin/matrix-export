@@ -360,6 +360,29 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
     assert_eq!(search_count(&reader, r#"room:"MAIN proj""#), 60);
     assert_eq!(search_count(&reader, "room:project"), 590);
     assert_eq!(search_count(&reader, "room:!left:example.test"), 530);
+    let mut checkpoints = 0;
+    let mut exact = 0;
+    reader
+        .scan_newest(
+            &SearchQuery::parse("room:!main:example.test").unwrap(),
+            None,
+            || {
+                checkpoints += 1;
+                Ok(())
+            },
+            |_| {
+                exact += 1;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+    assert_eq!(exact, 60);
+    assert_eq!(
+        checkpoints, 1,
+        "exact room ID does not need a room catalog lookup"
+    );
+    assert_eq!(search_count(&reader, "date:@10 date:@20"), 0);
+    assert!(search_rows(&reader, "date:@10 date:@20 AND").is_err());
     assert_eq!(search_count(&reader, "room:!LEFT:example.test"), 0);
     assert_eq!(search_count(&reader, "room:nonexistent"), 0);
     assert_eq!(

@@ -6,7 +6,7 @@ use chrono::{
 
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct DateRange {
     pub start: Option<i64>,
     pub end: Option<i64>,
@@ -35,6 +35,14 @@ impl DateRange {
         })
     }
 
+    pub fn is_unbounded(&self) -> bool {
+        self.start.is_none() && self.end.is_none()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!((self.start, self.end), (Some(start), Some(end)) if start >= end)
+    }
+
     pub fn intersect(&mut self, other: Self) {
         self.start = self.start.into_iter().chain(other.start).max();
         self.end = self.end.into_iter().chain(other.end).min();
@@ -53,29 +61,87 @@ impl DateBound {
     }
 }
 
-fn endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Result<Option<DateBound>> {
-    let input = input.trim();
-    if input.is_empty() {
-        return Ok(None);
-    }
-    if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
-        ensure!(
-            instant.timestamp_subsec_nanos() < NANOS_PER_SECOND,
-            "date: leap seconds are not supported"
-        );
-        return Ok(Some(iso_bound(input, instant.timestamp_millis(), end)));
-    }
-    let millis =
-        calendar_bound(input, now, end).with_context(|| format!("invalid date: {input:?}"))?;
-    Ok(Some(DateBound {
-        millis,
-        ..DateBound::default()
-    }))
+enum DateEndpoint<'a> {
+    EpochSeconds(i64),
+    Iso {
+        fraction: &'a [u8],
+        millis: i64,
+    },
+    Calendar {
+        text: String,
+        zone: Option<FixedOffset>,
+    },
 }
 
-fn iso_bound(input: &str, mut millis: i64, end: bool) -> DateBound {
-    let fraction = input.split_once('.').map_or("", |(_, fraction)| fraction);
-    let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+impl<'a> DateEndpoint<'a> {
+    fn parse(input: &'a str) -> Result<Option<Self>> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(instant) = DateTime::parse_from_rfc3339(input) {
+            ensure!(
+                instant.timestamp_subsec_nanos() < NANOS_PER_SECOND,
+                "date: leap seconds are not supported"
+            );
+            let fraction = input
+                .split_once('.')
+                .map_or("", |(_, fraction)| fraction)
+                .as_bytes();
+            let digits = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            return Ok(Some(Self::Iso {
+                fraction: &fraction[..digits],
+                millis: instant.timestamp_millis(),
+            }));
+        }
+        if let Some(seconds) = input.strip_prefix('@') {
+            return Ok(Some(Self::EpochSeconds(
+                seconds
+                    .parse()
+                    .with_context(|| format!("invalid date: {input:?}"))?,
+            )));
+        }
+        let text = input.replace('_', " ");
+        let (text, zone) = text
+            .rsplit_once(char::is_whitespace)
+            .and_then(|(text, zone)| Some((text.trim_end(), Some(time_zone(zone)?))))
+            .unwrap_or((text.trim(), None));
+        Ok(Some(Self::Calendar {
+            text: text.to_owned(),
+            zone,
+        }))
+    }
+
+    fn resolve(self, now: &DateTime<Local>, end: bool) -> Option<DateBound> {
+        let millis = match self {
+            Self::EpochSeconds(seconds) => {
+                seconds.checked_add(i64::from(end))?.checked_mul(1000)?
+            }
+            Self::Iso { fraction, millis } => return Some(iso_bound(fraction, millis, end)),
+            Self::Calendar { text, zone } => calendar_bound(&text, zone, now, end)?,
+        };
+        Some(DateBound {
+            millis,
+            ..DateBound::default()
+        })
+    }
+}
+
+fn endpoint(input: &str, now: &DateTime<Local>, end: bool) -> Result<Option<DateBound>> {
+    DateEndpoint::parse(input)?
+        .map(|endpoint| {
+            endpoint
+                .resolve(now, end)
+                .with_context(|| format!("invalid date: {:?}", input.trim()))
+        })
+        .transpose()
+}
+
+fn iso_bound(fraction: &[u8], mut millis: i64, end: bool) -> DateBound {
+    let digits = fraction.len();
     if digits <= 3 {
         if end {
             millis += 10_i64.pow(3 - digits as u32);
@@ -86,7 +152,7 @@ fn iso_bound(input: &str, mut millis: i64, end: bool) -> DateBound {
         };
     }
 
-    let mut submillis = fraction.as_bytes()[3..digits].to_vec();
+    let mut submillis = fraction[3..].to_vec();
     if end {
         while submillis.last() == Some(&b'9') {
             submillis.pop();
@@ -104,19 +170,12 @@ fn iso_bound(input: &str, mut millis: i64, end: bool) -> DateBound {
     DateBound { millis, submillis }
 }
 
-fn calendar_bound(input: &str, now: &DateTime<Local>, end: bool) -> Option<i64> {
-    if let Some(seconds) = input.strip_prefix('@') {
-        return seconds
-            .parse::<i64>()
-            .ok()?
-            .checked_add(i64::from(end))?
-            .checked_mul(1000);
-    }
-    let input = input.replace('_', " ");
-    let (input, zone) = input
-        .rsplit_once(char::is_whitespace)
-        .and_then(|(text, zone)| Some((text.trim_end(), Some(time_zone(zone)?))))
-        .unwrap_or((input.trim(), None));
+fn calendar_bound(
+    input: &str,
+    zone: Option<FixedOffset>,
+    now: &DateTime<Local>,
+    end: bool,
+) -> Option<i64> {
     let reference = zone.map_or_else(
         || now.naive_local(),
         |zone| now.with_timezone(&zone).naive_local(),

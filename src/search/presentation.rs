@@ -11,7 +11,14 @@ use super::{
     project::{member_name, sanitize},
 };
 
-pub type RoomLabels = BTreeMap<OwnedRoomId, String>;
+type RoomLabels = BTreeMap<OwnedRoomId, String>;
+
+pub const MISSING_THREAD_ROOT: &str = "[Thread root unavailable]";
+
+pub struct DisplayNames<'a> {
+    pub room: &'a str,
+    pub sender: Option<String>,
+}
 
 pub fn message_preview(message: &Message, max_bytes: usize) -> String {
     let text = single_line(message.description());
@@ -119,6 +126,19 @@ impl RoomCatalog {
 
     pub fn get(&self, id: &RoomId) -> Option<&Room> {
         self.by_id.get(id).map(|&i| &self.rooms[i])
+    }
+
+    pub fn label_or_id<'a>(&'a self, id: &'a RoomId) -> &'a str {
+        self.label(id).unwrap_or_else(|| id.as_str())
+    }
+
+    pub fn display_names<'a>(&'a self, id: &'a RoomId, sender: &str) -> DisplayNames<'a> {
+        DisplayNames {
+            room: self.label_or_id(id),
+            sender: self
+                .get(id)
+                .and_then(|room| sender_display_name(room, sender)),
+        }
     }
 
     pub fn label(&self, id: &RoomId) -> Option<&str> {

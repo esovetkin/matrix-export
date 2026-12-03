@@ -844,7 +844,7 @@ fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
                 &format!("${n}"),
                 ACCOUNT,
                 n,
-                &format!("project{n:06} projectcommon ticket{suffix:03} link{suffix:03}"),
+                &format!("project{n:06} projectcommon ticket{suffix:03} link{suffix:03} limita{:03} limitb{:03}", n % 128, n % 128),
             )
         })
         .collect();
@@ -863,7 +863,11 @@ fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
     );
     cli(&config, &["index", "rebuild"]);
     let mut client = Client::start(matrix_export(&config));
-    for query in ["project*", "ticket* AND link*"] {
+    for query in [
+        "project*",
+        "ticket* AND link*",
+        "limita* AND limitb* AND projectcomm*",
+    ] {
         let output = matrix_export(&config)
             .args(["search", "--threads", "--stream", "--query", query])
             .output()
@@ -883,6 +887,8 @@ fn wildcard_expansion_is_bounded_and_preserves_streamed_matches() {
         )
     };
     assert_eq!(streamed("projectcomm*"), streamed("projectcommon"));
+    assert_eq!(streamed("PROJECTCOMM*"), streamed("projectcommon"));
+    assert_eq!(streamed("limita* AND limitb*"), streamed("projectcommon"));
     assert_eq!(
         streamed("(projectcomm* OR unmatched*) NOT project00069*"),
         streamed("projectcommon NOT project00069*")
@@ -1641,6 +1647,11 @@ fn serves_search_lookup_and_index_publications_over_stdio() {
     ))
     .unwrap();
     assert_eq!(detail["body"], "review plan reply\nSecond line");
+    let mcp_detail = client.get(MAIN, "$reply");
+    assert_eq!(detail["room"], mcp_detail["room"]);
+    assert_eq!(detail["from"], mcp_detail["sender_id"]);
+    assert_eq!(detail["display_name"], mcp_detail["sender_display_name"]);
+    assert_eq!(detail["url"], mcp_detail["permalink"]);
     assert_eq!(detail["in_reply_to"]["body"], "review plan edited");
     assert_eq!(detail["in_reply_to"]["from"], ACCOUNT);
     assert_eq!(detail["in_reply_to"]["display_name"], "Alice Chen");

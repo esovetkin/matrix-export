@@ -1,11 +1,11 @@
-use std::{cell::OnceCell, collections::BTreeMap, ops::ControlFlow, path::Path};
+use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use matrix_sdk::ruma::{EventId, RoomId};
 use serde::de::DeserializeOwned;
 
 use super::{
-    Message, Revision, Room, SearchQuery,
+    Message, Revision, Room,
     lifecycle::{IndexState, OpenedIndex, inspect_index, require_stamp},
     presentation::RoomCatalog,
     project::{MESSAGE, REPLY, ROOM, message_key, room_key, thread_key},
@@ -65,7 +65,7 @@ impl Reader {
         error.downcast_ref::<xapian::WildcardTooBroad>().is_some()
     }
 
-    fn query<T: DeserializeOwned>(&self, query: Query<'_>) -> Result<Vec<T>> {
+    pub(super) fn query<T: DeserializeOwned>(&self, query: Query<'_>) -> Result<Vec<T>> {
         self.index
             .db
             .query(query)?
@@ -131,112 +131,8 @@ impl Reader {
         .context("matched thread is unavailable in the local index")
     }
 
-    pub fn visit_newest(
-        &self,
-        query: &SearchQuery<'_>,
-        mut visit: impl FnMut(Message) -> Result<()>,
-    ) -> Result<()> {
-        self.scan_newest(
-            query,
-            None,
-            || Ok(()),
-            |message| {
-                visit(message)?;
-                Ok(ControlFlow::Continue(()))
-            },
-        )
-    }
-
-    pub fn scan_newest(
-        &self,
-        query: &SearchQuery<'_>,
-        before: Option<&[u8]>,
-        mut checkpoint: impl FnMut() -> Result<()>,
-        mut visit: impl FnMut(Message) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
-        if let Some(text) = &query.text_with_filter_operands {
-            checkpoint()?;
-            self.index.db.validate_query(text)?;
-        }
-        let prepared = if query.text.is_empty() {
-            None
-        } else {
-            checkpoint()?;
-            Some(self.index.db.prepare_query(&query.text)?)
-        };
-        if matches!((query.lower, query.upper), (Some(lower), Some(upper)) if lower >= upper) {
-            return Ok(());
-        }
-        let rooms = self.query_rooms(query, &mut checkpoint)?;
-        let room_filter = query.has_room_filter();
-        if room_filter && rooms.is_empty() {
-            return Ok(());
-        }
-        let room_term = if room_filter && rooms.len() == 1 {
-            rooms.keys().next().map(|id| room_key(id))
-        } else {
-            None
-        };
-        let mut terms = vec![MESSAGE];
-        terms.extend(room_term.as_deref());
-        const BATCH: u32 = 512;
-        let mut upper = query
-            .upper
-            .as_ref()
-            .map(|key| key.as_slice())
-            .into_iter()
-            .chain(before)
-            .min()
-            .unwrap_or_default()
-            .to_vec();
-        loop {
-            checkpoint()?;
-            let batch = self.query::<Message>(Query {
-                prepared: prepared.as_ref(),
-                terms: &terms,
-                lower: query.lower.as_ref().map_or(&[], |key| &key[..]),
-                upper: &upper,
-                order: Order::Newest,
-                limit: BATCH,
-                ..Query::default()
-            })?;
-            let last = batch.len() < BATCH as usize;
-            for message in batch {
-                let key = message.sort_key();
-                if key == upper {
-                    continue;
-                }
-                upper = key;
-                if (room_filter && !rooms.contains_key(&*message.room_id))
-                    || (query.attachments_only && !message.attachment)
-                    || !query.matches_sender(&message, &rooms)
-                    || !query.matches_attachment_name(message.attachment_name.as_deref())
-                {
-                    continue;
-                }
-                if visit(message)?.is_break() {
-                    return Ok(());
-                }
-            }
-            if last {
-                return Ok(());
-            }
-        }
-    }
-
-    fn query_rooms(
-        &self,
-        query: &SearchQuery<'_>,
-        checkpoint: impl FnMut() -> Result<()>,
-    ) -> Result<BTreeMap<&RoomId, &Room>> {
-        if !query.needs_sender_names() && !query.has_room_filter() {
-            return Ok(BTreeMap::new());
-        }
-        Ok(query
-            .filter_rooms(self.room_catalog(checkpoint)?.rooms())
-            .into_iter()
-            .map(|room| (&*room.info.id, room))
-            .collect())
+    pub(super) fn native(&self) -> &xapian::Reader {
+        &self.index.db
     }
 
     pub fn thread_size(&self, room: &RoomId, root: &EventId) -> Result<u64> {

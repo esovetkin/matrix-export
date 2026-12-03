@@ -1,5 +1,4 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
 };
@@ -10,13 +9,14 @@ use serde::Serialize;
 
 use crate::search::{
     Message, ReadMode, Reader, Room, SearchQuery, consistent_read,
-    presentation::{RoomCatalog, message_preview, sender_display_name, single_line},
+    groups::{self, GroupMember, GroupView, ThreadPosition},
+    presentation::{
+        MISSING_THREAD_ROOT, RoomCatalog, message_preview, sender_display_name, single_line,
+    },
     stream_read,
 };
 
-type ThreadKey = (OwnedRoomId, OwnedEventId);
 const FIRST_BATCH: usize = 24;
-const THREAD_LOOKUP_RATIO: u64 = 8;
 
 #[derive(Serialize)]
 struct Row {
@@ -31,13 +31,6 @@ struct Row {
     reply: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_info: Option<ThreadPosition>,
-}
-
-#[derive(Serialize)]
-struct ThreadPosition {
-    root: OwnedEventId,
-    position: u64,
-    total: u64,
 }
 
 #[derive(Serialize)]
@@ -173,10 +166,7 @@ fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Det
         .transpose()?;
     Ok(Detail {
         message: describe_message(info, event, message.as_ref()),
-        room: rooms
-            .label(room)
-            .map(str::to_owned)
-            .unwrap_or_else(|| room.to_string()),
+        room: rooms.label_or_id(room).to_owned(),
         in_reply_to,
     })
 }
@@ -216,7 +206,7 @@ impl Summary {
         Self {
             when,
             from: String::new(),
-            preview: "[Thread root unavailable]".into(),
+            preview: MISSING_THREAD_ROOT.into(),
         }
     }
 
@@ -228,14 +218,10 @@ impl Summary {
         reply: bool,
         thread_info: Option<ThreadPosition>,
     ) -> Row {
+        let names = rooms.display_names(&room_id, &self.from);
         Row {
-            room: rooms
-                .label(&room_id)
-                .map(str::to_owned)
-                .unwrap_or_else(|| room_id.to_string()),
-            display_name: rooms
-                .get(&room_id)
-                .and_then(|room| sender_display_name(room, &self.from)),
+            room: names.room.to_owned(),
+            display_name: names.sender,
             room_id,
             event_id,
             when: self.when,
@@ -257,11 +243,6 @@ impl From<Message> for Summary {
     }
 }
 
-fn thread_key(message: &Message) -> ThreadKey {
-    let root = message.thread.as_ref().unwrap_or(&message.event_id);
-    (message.room_id.clone(), root.clone())
-}
-
 fn collect_rows(reader: &Reader, query: &str, threads: bool) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     visit_rows(reader, query, threads, |row| {
@@ -278,170 +259,34 @@ fn visit_rows(
     mut emit: impl FnMut(Row) -> Result<()>,
 ) -> Result<()> {
     let query = SearchQuery::parse(text)?;
-    let collect_matches = !(text.is_empty() || threads && query.is_room_id_only());
-    let mut matched = BTreeMap::new();
-    if collect_matches {
-        reader.visit_newest(&query, |message| {
-            matched
-                .entry(thread_key(&message))
-                .or_insert((message.timestamp, message.thread.is_some()));
-            Ok(())
-        })?;
-        if matched.is_empty() {
-            return Ok(());
-        }
-    }
-
-    let rooms = reader.room_catalog(|| Ok(()))?;
-    if !threads && collect_matches && matched.len() <= FIRST_BATCH {
-        let mut rows = Vec::with_capacity(matched.len());
-        for ((room, root), (when, _)) in matched {
-            let summary = reader
-                .message(&room, &root)?
-                .map(Summary::from)
-                .unwrap_or_else(|| Summary::missing_root(when));
-            rows.push(summary.row(rooms, room, root, false, None));
-        }
-        rows.sort_unstable_by(|left, right| {
-            (right.when, &right.room_id, &right.event_id).cmp(&(
-                left.when,
-                &left.room_id,
-                &left.event_id,
-            ))
-        });
-        return rows.into_iter().try_for_each(emit);
-    }
-    let mut emit_thread =
-        |when, (room, root): ThreadKey, root_message: Option<Message>, has_replies| -> Result<()> {
-            let total = if has_replies {
-                reader.thread_size(&room, &root)? + u64::from(root_message.is_none())
-            } else {
-                1
-            };
-            let position = |position| ThreadPosition {
-                root: root.clone(),
-                position,
-                total,
-            };
-            let summary = root_message
-                .map(Summary::from)
-                .unwrap_or_else(|| Summary::missing_root(when));
-            emit(summary.row(
-                rooms,
-                room.clone(),
-                root.clone(),
-                false,
-                (total > 1).then(|| position(1)),
-            ))?;
-            if total > 1 {
-                let mut number = 2;
-                let mut page = reader.timeline(&room, Some(&root), None)?;
-                loop {
-                    let next = if page.1 {
-                        Some(reader.timeline(&room, Some(&root), page.0.last())?)
-                    } else {
-                        None
-                    };
-                    for reply in page.0 {
-                        let event = reply.event_id.clone();
-                        emit(Summary::from(reply).row(
-                            rooms,
-                            room.clone(),
-                            event,
-                            true,
-                            Some(position(number)),
-                        ))?;
-                        number += 1;
-                    }
-                    match next {
-                        Some(next) => page = next,
-                        None => break,
-                    }
-                }
-            }
-            Ok(())
-        };
-
-    if threads
-        && collect_matches
-        && matched.len() as u64 <= reader.message_count()? / THREAD_LOOKUP_RATIO
-    {
-        let mut ordered = Vec::with_capacity(matched.len());
-        for ((room, root), (when, threaded)) in matched {
-            let when = if threaded {
-                reader.latest_thread_timestamp(&room, &root)?
-            } else {
-                when
-            };
-            ordered.push((when, (room, root), threaded));
-        }
-        ordered.sort_unstable_by(|left, right| right.cmp(left));
-        for (when, (room, root), threaded) in ordered {
-            let message = reader.message(&room, &root)?;
-            emit_thread(when, (room, root), message, threaded)?;
-        }
-        return Ok(());
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut batch = BTreeMap::new();
-    let mut when = None;
-    let mut flush = |when, batch: BTreeMap<ThreadKey, Option<Message>>| -> Result<()> {
-        for ((room, root), lead) in batch.into_iter().rev() {
-            let threaded = threads
-                && lead
-                    .as_ref()
-                    .is_some_and(|message| message.thread.is_some());
-            let root_message = match lead {
-                Some(message) if message.event_id != root => reader.message(&room, &root)?,
-                root_message => root_message,
-            };
-            emit_thread(when, (room, root), root_message, threaded)?;
-        }
-        Ok(())
-    };
-
-    let all_messages = SearchQuery::parse("")?;
-    let scan_query = if collect_matches {
-        &all_messages
+    let view = if threads {
+        GroupView::Expanded
     } else {
-        &query
+        GroupView::Collapsed
     };
-    reader.visit_newest(scan_query, |message| {
-        if when != Some(message.timestamp)
-            && let Some(previous) = when.replace(message.timestamp)
-        {
-            flush(previous, std::mem::take(&mut batch))?;
-        }
-        let key = thread_key(&message);
-        let latest_match = matched.get(&key);
-        if collect_matches && latest_match.is_none() {
-            return Ok(());
-        }
-        if threads {
-            if seen.insert(key.clone()) {
-                batch.insert(key, Some(message));
+    groups::visit_members(reader, &query, view, |member, position| {
+        let rooms = reader.room_catalog(|| Ok(()))?;
+        let reply = position
+            .as_ref()
+            .is_some_and(|position| position.position > 1);
+        let (summary, room, event) = match member {
+            GroupMember::Message(message) => {
+                let room = message.room_id.clone();
+                let event = message.event_id.clone();
+                (Summary::from(message), room, event)
             }
-        } else if message.event_id == key.1 {
-            seen.insert(key.clone());
-            batch.insert(key, Some(message));
-        } else if latest_match.is_none_or(|(latest, _)| *latest == message.timestamp)
-            && seen.insert(key.clone())
-            && reader.message(&key.0, &key.1)?.is_none()
-        {
-            batch.insert(key, None);
-        }
-        Ok(())
-    })?;
-
-    if let Some(when) = when {
-        flush(when, batch)?;
-    }
-    Ok(())
+            GroupMember::MissingRoot { key, timestamp } => {
+                (Summary::missing_root(timestamp), key.room, key.root)
+            }
+        };
+        emit(summary.row(rooms, room, event, reply, position))
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use matrix_sdk::{
         MemoryStore,
         ruma::{event_id, serde::Raw},

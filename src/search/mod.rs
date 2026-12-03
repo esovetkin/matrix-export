@@ -1,9 +1,11 @@
 mod date;
+pub(crate) mod groups;
 mod lifecycle;
 pub(crate) mod presentation;
 mod project;
 mod query;
 mod read;
+mod select;
 mod xapian;
 
 use std::{

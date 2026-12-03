@@ -122,7 +122,7 @@ Load `matrix-export.el` in Emacs 27 or later and run `M-x matrix-export`. If the
 
 The list opens in threaded view with all messages. The room column shows a space path when the archived room metadata includes one. Emacs uses the local index and works offline. Results appear as they arrive, so you can browse the newest rows while older rows are still loading.
 
-Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. Thread messages show their position and the total, such as `[1/15]`. Press **Tab** on a thread to fold or unfold its replies. Threads stay folded when results refresh. A search in this view includes the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, newest first.
+Threaded view orders groups by their latest message, displays each root above its replies, and marks reply rows with `->`. Thread messages show their position and the total, such as `[1/15]`. Press **Tab** on a thread to fold or unfold its replies. Threads stay folded when results refresh. A search in this view includes the full local thread for each match. Press **t** to toggle to a collapsed view with one row per thread root, ordered by the root's timestamp (or the newest matching reply when the root is unavailable). Groups with equal ordering timestamps use descending room ID, then descending root event ID. Both indexed narrow lookups and chronological browsing follow this same ordering; MCP continues to return individual matching messages instead of expanding threads.
 
 Press **n** in the results list to show the neighboring messages from the selected message’s room, including messages outside the thread or search. Newer context appears above the result group and older context below it. Each press expands the context one message farther in both directions.
 
@@ -171,6 +171,10 @@ Add a trailing `*` to an unquoted body term for prefix matching. For example, `2
 Trailing wildcards on CJK and other text indexed as character n-grams return an error. Use a quoted phrase such as `"東京都"` to match contiguous characters.
 
 A quoted room filter such as `room:"!alerts"` searches room names when the index has no room with that exact ID.
+
+The search parser retains the original body spans for Xapian rather than reparsing its phrase or proximity grammar. Removing custom filter conjunctions requires a separate native syntax check of the original expression with filter operands. Date filters are resolved to half-open millisecond intervals against one reference time; MCP continuations retain that reference.
+
+The native wildcard expansion deliberately retains Xapian's normalized wildcard leaves, including its checked query-description format, to preserve the linked library's case-folding, quoting and Unicode behavior. Replacing this with an independent prefix lexer would require a compatibility decision. Expansion remains explicitly bounded across the entire query, and tests cover the exact aggregate limit and n-gram rejection.
 
 ## Read the archive
 

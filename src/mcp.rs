@@ -27,7 +27,7 @@ use crate::{
     search::{
         Message, ReadFailure, ReadMode, Reader, Revision, Room, SearchQuery,
         UnsupportedNgramWildcard, consistent_read,
-        presentation::{RoomCatalog, message_preview, sender_display_name},
+        presentation::{RoomCatalog, message_preview},
     },
 };
 
@@ -104,16 +104,15 @@ struct Identity {
 
 impl Identity {
     fn project(message: &Message, room: &Room, rooms: &RoomCatalog) -> Self {
-        let label = rooms
-            .label(&message.room_id)
-            .unwrap_or_else(|| room.label());
+        let names = rooms.display_names(&message.room_id, &message.sender);
+        let label = names.room;
         Self {
             room_id: message.room_id.to_string(),
             room: label[..label.floor_char_boundary(MAX_LABEL)].to_owned(),
             event_id: message.event_id.to_string(),
             timestamp_ms: message.timestamp,
             sender_id: message.sender.clone(),
-            sender_display_name: sender_display_name(room, &message.sender).map(|mut name| {
+            sender_display_name: names.sender.map(|mut name| {
                 name.truncate(name.floor_char_boundary(MAX_LABEL));
                 name
             }),
