@@ -194,7 +194,7 @@ fn write_fixture(root: &Path, data: Value) {
         db.execute_batch(include_str!("../src/archive/schema.sql"))
             .unwrap();
         db.execute_batch(
-            "PRAGMA application_id=1296126552; PRAGMA user_version=7; PRAGMA journal_mode=WAL;",
+            "PRAGMA application_id=1296126552; PRAGMA user_version=8; PRAGMA journal_mode=WAL;",
         )
         .unwrap();
         db.execute(

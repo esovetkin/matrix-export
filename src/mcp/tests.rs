@@ -52,7 +52,7 @@ fn publish(archive: &mut Archive, messages: &[(&str, i64)]) -> crate::archive::P
     archive
         .commit_page(&run, &room.to_owned(), &records, None)
         .unwrap();
-    archive.publish(&run, None).unwrap()
+    archive.publish_fixture(&run).unwrap()
 }
 
 fn search(query: &str, cursor: Option<String>, now: DateTime<Utc>) -> ValidatedSearch {

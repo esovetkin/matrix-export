@@ -13,13 +13,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{
-    event::{Event, ThreadGap},
-    matrix::RoomInfo,
-};
+use crate::{event::Event, matrix::RoomInfo};
 
 pub mod maintenance;
+mod scan;
 pub(crate) mod storage;
+pub(crate) use scan::{RoomProgress, ScanPlan, ScanState, ThreadPageEnd};
 #[cfg(test)]
 mod tests;
 
@@ -92,15 +91,6 @@ pub struct Run {
     pub id: Uuid,
     full_scan: bool,
     pub sync_token: Option<String>,
-}
-
-pub struct RoomProgress {
-    pub info: RoomInfo,
-    pub cursor: Option<String>,
-    pub done: bool,
-    pub restarted: bool,
-    pub error: Option<String>,
-    pub check_history: bool,
 }
 
 pub struct SyncCheckpoint<'a> {
@@ -286,17 +276,19 @@ impl Archive {
                 "pending sync belongs to a different archive revision"
             );
             if let Some(sync) = sync {
-                let tx = self.db.transaction()?;
-                tx.execute("INSERT OR IGNORE INTO pending_rooms(room_id,run_id,info,check_history,error)
-                    SELECT room_id,?1,info,0,CASE WHEN json_extract(info,'$.membership') IN ('joined','left') THEN ?2 ELSE NULL END FROM rooms", params![run.id.to_string(), OMITTED_ROOM])?;
-                for room in sync.omitted {
-                    tx.execute("UPDATE pending_rooms SET check_history=0,error=?2 WHERE room_id=?1 AND json_extract(info,'$.membership') IN ('joined','left')", params![room.as_str(),OMITTED_ROOM])?;
-                }
-                stage_sync_redactions(&tx, sync.timeline)?;
-                tx.commit()?;
+                self.resume_inventory(&run, inventory, sync)?;
             }
             return Ok(run);
         }
+        self.create_run(inventory, full_scan, sync, base.as_deref())
+    }
+    fn create_run(
+        &mut self,
+        inventory: &[RoomInfo],
+        full_scan: bool,
+        sync: Option<SyncCheckpoint<'_>>,
+        base: Option<&str>,
+    ) -> Result<Run> {
         let run = Run {
             id: Uuid::new_v4(),
             full_scan,
@@ -311,12 +303,21 @@ impl Archive {
         for room in inventory {
             let delta = changes.and_then(|c| c.get(&room.id));
             let omitted = sync.as_ref().is_some_and(|s| s.omitted.contains(&room.id));
-            let error = (omitted && room.membership.accessible()).then_some(OMITTED_ROOM);
-            let check_history = room.membership.accessible() && !omitted && (changes.is_none() || delta.is_some() ||
-                !tx.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id=?1 AND done=1 AND error IS NULL AND json_extract(info,'$.membership')=?2)", params![room.id.as_str(),room.membership.as_str()], |r| r.get::<_,bool>(0))?);
+            let previous_complete = !full_scan
+                && room.membership.accessible()
+                && !omitted
+                && storage::previous_complete(&tx, room)?;
+            let unchanged = changes.is_some() && delta.is_none() && previous_complete;
+            let (mut plan, state) =
+                ScanPlan::for_room(room.membership.accessible(), omitted, full_scan, unchanged);
+            if let ScanPlan::Incremental { boundary } = &mut plan
+                && previous_complete
+            {
+                *boundary = storage::latest_event(&tx, &room.id)?;
+            }
             let events = delta.map_or(&[][..], Vec::as_slice);
             let checkpoint: Vec<_> = events.iter().cloned().map(Event::normalized).collect();
-            tx.execute("INSERT INTO pending_rooms(room_id,run_id,info,done,check_history,sync_events,error) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![room.id.as_str(),run.id.to_string(),serde_json::to_string(room)?,room.membership.accessible() && !check_history && !omitted,check_history,serde_json::to_string(&checkpoint)?,error])?;
+            storage::insert_room(&tx, run.id, room, &plan, &state, &checkpoint)?;
             storage::stage_events(&tx, room.id.as_str(), events)?;
         }
         if let Some(sync) = sync {
@@ -325,47 +326,99 @@ impl Archive {
         tx.commit()?;
         Ok(run)
     }
-    pub fn rooms(&self, run: &Run) -> Result<Vec<RoomProgress>> {
-        let mut stmt = self.db.prepare("SELECT info,cursor,done,restarted,error,check_history FROM pending_rooms WHERE run_id=?1 ORDER BY room_id")?;
-        let mut rows = stmt.query([run.id.to_string()])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            result.push(RoomProgress {
-                info: serde_json::from_str(&row.get::<_, String>(0)?)?,
-                cursor: row.get(1)?,
-                done: row.get(2)?,
-                restarted: row.get(3)?,
-                error: row.get(4)?,
-                check_history: row.get(5)?,
-            });
+    fn resume_inventory(
+        &mut self,
+        run: &Run,
+        inventory: &[RoomInfo],
+        sync: SyncCheckpoint<'_>,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let current: BTreeMap<_, _> = inventory.iter().map(|room| (&room.id, room)).collect();
+        // The original run and checkpoint remain authoritative. Refreshed inventory
+        // may invalidate a scan, but never adds new history to that checkpoint.
+        for room in storage::unplanned_rooms(&tx, run.id)? {
+            let (plan, state) =
+                ScanPlan::for_room(room.membership.accessible(), true, run.full_scan, false);
+            storage::insert_room(&tx, run.id, &room, &plan, &state, &[])?;
         }
-        Ok(result)
+        for progress in storage::pending_rooms(&tx, run.id)? {
+            let id = &progress.info.id;
+            if !progress.info.membership.accessible() {
+                continue;
+            }
+            let error = if sync.omitted.contains(id) {
+                Some(OMITTED_ROOM)
+            } else if let Some(room) = current.get(id) {
+                (room.membership != progress.info.membership)
+                    .then_some("room membership changed during the pending scan")
+            } else if sync.fresh {
+                Some("room is no longer in the account's room inventory")
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                storage::set_state(&tx, run.id, id.as_str(), &ScanState::Failed(error.into()))?;
+            }
+        }
+        stage_sync_redactions(&tx, sync.timeline)?;
+        // A later redaction may make a previously completed thread incomplete.
+        for (id, events) in sync.timeline {
+            if events
+                .iter()
+                .any(|event| event.redaction_target().is_some())
+            {
+                let progress = storage::pending_room(&tx, run.id, id.as_str())?;
+                if let Some(progress) = progress
+                    && progress.plan != ScanPlan::Preserve
+                    && progress.state == ScanState::Finished
+                    && !storage::thread_gaps(
+                        &tx,
+                        id.as_str(),
+                        run.id,
+                        progress.plan == ScanPlan::Full,
+                    )?
+                    .is_empty()
+                {
+                    storage::set_state(
+                        &tx,
+                        run.id,
+                        id.as_str(),
+                        &ScanState::Threads { root: None },
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn rooms(&self, run: &Run) -> Result<Vec<RoomProgress>> {
+        storage::pending_rooms(&self.db, run.id)
+    }
+    pub fn room_progress(&self, run: &Run, id: &OwnedRoomId) -> Result<RoomProgress> {
+        storage::pending_room(&self.db, run.id, id.as_str())?.context("unknown pending room or run")
     }
     pub fn room_error(&self, run: &Run, id: &OwnedRoomId, error: &str) -> Result<()> {
-        self.db.execute(
-            "UPDATE pending_rooms SET error=?3 WHERE run_id=?1 AND room_id=?2",
-            params![run.id.to_string(), id.as_str(), error],
-        )?;
-        Ok(())
+        ensure!(
+            storage::pending_scan(&self.db, run.id, id.as_str())?
+                .1
+                .active(),
+            "room scan is not active"
+        );
+        storage::set_state(
+            &self.db,
+            run.id,
+            id.as_str(),
+            &ScanState::Failed(error.into()),
+        )
     }
     pub fn update_room_info(&self, run: &Run, info: &RoomInfo) -> Result<()> {
-        self.db.execute(
-            "UPDATE pending_rooms SET info=?3 WHERE run_id=?1 AND room_id=?2",
-            params![
-                run.id.to_string(),
-                info.id.as_str(),
-                serde_json::to_string(info)?
-            ],
-        )?;
+        ensure!(self.db.execute(
+            "UPDATE pending_rooms SET info=?3 WHERE run_id=?1 AND room_id=?2 AND json_extract(info,'$.membership')=?4",
+            params![run.id.to_string(),info.id.as_str(),serde_json::to_string(info)?,info.membership.as_str()],
+        )? == 1, "unknown pending room or membership changed");
         Ok(())
     }
-    pub fn previous_boundary(&self, run: &Run, room: &RoomInfo) -> Result<Option<String>> {
-        if run.full_scan {
-            return Ok(None);
-        }
-        Ok(self.db.query_row("SELECT e.event_id FROM events e JOIN rooms r USING(room_id) WHERE e.room_id=?1 AND r.done=1 AND r.error IS NULL AND json_extract(r.info,'$.membership')=?2 ORDER BY e.timestamp DESC,e.event_id DESC LIMIT 1",params![room.id.as_str(),room.membership.as_str()], |r| r.get(0)).optional()?)
-    }
-    pub fn reset_room(&mut self, run: &Run, id: &OwnedRoomId) -> Result<()> {
+    pub fn reset_room(&mut self, run: &Run, id: &OwnedRoomId) -> Result<ScanState> {
         storage::reset_room(&mut self.db, run.id, id.as_str())
     }
     pub fn commit_page(
@@ -374,53 +427,78 @@ impl Archive {
         id: &OwnedRoomId,
         events: &[Event],
         end: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<ScanState> {
         storage::commit_page(&mut self.db, run.id, id.as_str(), events, end)
     }
-    pub fn commit_thread(&mut self, run: &Run, id: &OwnedRoomId, events: &[Event]) -> Result<()> {
-        let tx = self.db.transaction()?;
-        ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)",
-                params![run.id.to_string(), id.as_str()],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "unknown pending room"
-        );
-        storage::stage_events(&tx, id.as_str(), events)?;
-        tx.commit()?;
-        Ok(())
-    }
-    pub fn missing_threads(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<OwnedEventId>> {
-        Ok(self
-            .thread_gaps(run, id)?
-            .into_iter()
-            .map(|gap| gap.root)
-            .collect())
-    }
-    fn thread_gaps(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<ThreadGap>> {
-        storage::thread_gaps(&self.db, id.as_str(), run.id, run.full_scan)
-    }
-    pub fn reconcile_empty_thread(
-        &self,
+    pub fn commit_thread(
+        &mut self,
         run: &Run,
         id: &OwnedRoomId,
-        root: &OwnedEventId,
+        root: &matrix_sdk::ruma::EventId,
+        events: &[Event],
+        end: ThreadPageEnd,
     ) -> Result<()> {
-        if self
-            .thread_gaps(run, id)?
-            .iter()
-            .any(|gap| gap.root == *root && gap.can_reconcile_empty())
+        let tx = self.db.transaction()?;
+        let (plan, state) = storage::pending_scan(&tx, run.id, id.as_str())?;
+        let next = state.after_thread_page(root, end)?;
+        storage::stage_events(&tx, id.as_str(), events)?;
+        if end == (ThreadPageEnd::Exhausted { empty: true })
+            && storage::thread_gaps(&tx, id.as_str(), run.id, plan == ScanPlan::Full)?
+                .iter()
+                .any(|gap| gap.root == root && gap.can_reconcile_empty())
         {
-            self.db.execute(
+            tx.execute(
                 "UPDATE pending_events SET thread_count=0 WHERE room_id=?1 AND event_id=?2",
                 params![id.as_str(), root.as_str()],
             )?;
         }
+        storage::set_state(&tx, run.id, id.as_str(), &next)?;
+        tx.commit()?;
         Ok(())
+    }
+    pub fn finish_threads(&mut self, run: &Run, id: &OwnedRoomId) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let (plan, state) = storage::pending_scan(&tx, run.id, id.as_str())?;
+        ensure!(
+            state == (ScanState::Threads { root: None }),
+            "room has not exhausted its thread queries"
+        );
+        let state =
+            if storage::thread_gaps(&tx, id.as_str(), run.id, plan == ScanPlan::Full)?.is_empty() {
+                ScanState::Finished
+            } else {
+                ScanState::Failed(
+                    "homeserver advertised additional thread replies it did not return".into(),
+                )
+            };
+        storage::set_state(&tx, run.id, id.as_str(), &state)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn threads_to_backfill(&self, run: &Run, id: &OwnedRoomId) -> Result<Vec<OwnedEventId>> {
+        let (plan, state) = storage::pending_scan(&self.db, run.id, id.as_str())?;
+        let mut roots: Vec<_> =
+            storage::thread_gaps(&self.db, id.as_str(), run.id, plan == ScanPlan::Full)?
+                .into_iter()
+                .map(|gap| gap.root)
+                .collect();
+        if let ScanState::Threads { root: Some(root) } = state {
+            roots.retain(|id| *id != root);
+            roots.insert(0, root);
+        }
+        Ok(roots)
     }
     pub fn publish(&mut self, run: &Run, recovery_error: Option<String>) -> Result<Publication> {
         storage::publish(&mut self.db, run.id, recovery_error)
+    }
+    #[cfg(test)]
+    pub(crate) fn publish_fixture(&mut self, run: &Run) -> Result<Publication> {
+        for progress in self.rooms(run)? {
+            if progress.state == (ScanState::Threads { root: None }) {
+                self.finish_threads(run, &progress.info.id)?;
+            }
+        }
+        self.publish(run, None)
     }
     pub fn collect_after_index(&self) -> Result<()> {
         self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;

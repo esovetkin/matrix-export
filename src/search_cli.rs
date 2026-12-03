@@ -506,7 +506,7 @@ mod tests {
         archive
             .commit_page(&run, other, &[event(other, "$a", 1, "tie pair")], None)
             .unwrap();
-        archive.publish(&run, None).unwrap();
+        archive.publish_fixture(&run).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
         ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
         let reader = Reader::open(&root, None).unwrap();
@@ -592,7 +592,10 @@ mod tests {
             ),
         ]);
         archive.commit_page(&run, &room, &events, None).unwrap();
-        archive.publish(&run, None).unwrap();
+        archive
+            .commit_page(&run, &"!space:example.test".try_into().unwrap(), &[], None)
+            .unwrap();
+        archive.publish_fixture(&run).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
         ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
 
@@ -718,7 +721,10 @@ mod tests {
             update_member_names(&store, &room, &mut info.member_names).await;
             archive.update_room_info(&run, &info).unwrap();
             archive.commit_page(&run, &room, &[], None).unwrap();
-            let publication = archive.publish(&run, None).unwrap();
+            archive
+                .commit_page(&run, &"!space:example.test".try_into().unwrap(), &[], None)
+                .unwrap();
+            let publication = archive.publish_fixture(&run).unwrap();
             let current = archive.published_snapshot().unwrap().unwrap();
             assert!(
                 previous

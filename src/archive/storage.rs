@@ -12,16 +12,18 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use matrix_sdk::ruma::{EventId, RoomId};
-use rusqlite::{Connection, OpenFlags, functions::FunctionFlags, params, types::ValueRef};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, functions::FunctionFlags, params, types::ValueRef,
+};
 use uuid::Uuid;
 
 use super::{
-    ArchiveIdentity, Publication, PublishedRoom, PublishedStamp, private_dir, require_archive_file,
-    try_lock, verify_private_dir,
+    ArchiveIdentity, Publication, PublishedRoom, PublishedStamp, RoomProgress, ScanPlan, ScanState,
+    private_dir, require_archive_file, try_lock, verify_private_dir,
 };
 
 pub const FILE: &str = "archive.sqlite3";
-pub const VERSION: i64 = 7;
+pub const VERSION: i64 = 8;
 pub const APPLICATION_ID: i64 = 0x4d415258;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -107,7 +109,7 @@ fn validate(db: &Connection) -> Result<i64> {
     let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        application == APPLICATION_ID && matches!(version, 6 | VERSION),
+        application == APPLICATION_ID && matches!(version, 6 | 7 | VERSION),
         "unsupported archive database format (application {application}, version {version})"
     );
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
@@ -166,8 +168,8 @@ pub fn upgrade_if_needed(root: &Path, account: Option<&str>) -> Result<()> {
 pub fn open_read(root: &Path) -> Result<Connection> {
     let (db, version) = open_database(root, false)?;
     ensure!(
-        version == VERSION,
-        "archive schema v6 requires an upgrade; run matrix-export index rebuild or sync"
+        version >= 7,
+        "archive schema v{version} requires an upgrade; run matrix-export index rebuild or sync"
     );
     Ok(db)
 }
@@ -183,6 +185,9 @@ pub fn open_writer(
     ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
     if version == 6 {
         migrate_v6(&mut db)?;
+    }
+    if version < 8 {
+        migrate_v7(&mut db)?;
     }
     Ok(db)
 }
@@ -272,9 +277,57 @@ fn migrate_v6(db: &mut Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("CREATE INDEX event_replacements ON events(room_id,replacement_target) WHERE replacement_target IS NOT NULL;")?;
-    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.pragma_update(None, "user_version", 7)?;
     tx.commit()?;
     Ok(())
+}
+
+fn migrate_v7(db: &mut Connection) -> Result<()> {
+    // Rebuild only the pending-room table, retaining its child rows.
+    db.pragma_update(None, "foreign_keys", false)?;
+    let result = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        let (_, definition) = SCHEMA
+            .split_once("CREATE TABLE pending_rooms (")
+            .context("pending room schema missing")?;
+        let (definition, _) = definition
+            .split_once("CREATE TABLE pending_events")
+            .context("pending event schema missing")?;
+        tx.execute_batch(&format!("CREATE TABLE migrated_rooms ({definition}"))?;
+        tx.execute_batch("
+            INSERT INTO migrated_rooms(room_id,run_id,info,plan,boundary,state,cursor,restart_used,error,sync_events)
+            WITH legacy AS (
+                SELECT p.*,
+                    CASE WHEN NOT p.check_history OR json_extract(p.info,'$.membership') NOT IN ('joined','left') THEN 'preserve'
+                        WHEN r.full_scan THEN 'full' ELSE 'incremental' END AS plan,
+                    CASE WHEN p.error IS NOT NULL THEN 'failed'
+                        WHEN json_extract(p.info,'$.membership') NOT IN ('joined','left') THEN 'skipped'
+                        WHEN NOT p.check_history THEN 'finished'
+                        WHEN p.done THEN 'threads' ELSE 'history' END AS state
+                FROM pending_rooms p JOIN pending_run r USING(run_id)
+            )
+            SELECT p.room_id,p.run_id,p.info,p.plan,
+                CASE WHEN p.plan='incremental'
+                    THEN (SELECT e.event_id FROM events e JOIN rooms old USING(room_id)
+                        WHERE e.room_id=p.room_id AND old.done=1 AND old.error IS NULL
+                        AND json_extract(old.info,'$.membership')=json_extract(p.info,'$.membership')
+                        ORDER BY e.timestamp DESC,e.event_id DESC LIMIT 1) END,
+                p.state,CASE WHEN p.state='history' THEN p.cursor END,
+                CASE WHEN p.state='history' THEN p.restarted ELSE 0 END,
+                p.error,p.sync_events FROM legacy p;
+            DROP TABLE pending_rooms;
+            ALTER TABLE migrated_rooms RENAME TO pending_rooms;
+        ")?;
+        ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "archive migration violates foreign keys"
+        );
+        tx.pragma_update(None, "user_version", VERSION)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    db.pragma_update(None, "foreign_keys", true)?;
+    result
 }
 
 pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connection> {
@@ -692,6 +745,30 @@ pub(super) fn thread_gaps(
     Ok(roots)
 }
 
+fn prepare_room_outcomes(db: &Connection, run: Uuid) -> Result<()> {
+    db.execute_batch("CREATE TEMP TABLE room_outcomes(room_id TEXT PRIMARY KEY,inherit INTEGER NOT NULL,done INTEGER NOT NULL,error TEXT) WITHOUT ROWID;")?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {SCAN_COLUMNS},room_id FROM pending_rooms WHERE run_id=?1"
+    ))?;
+    let mut rows = stmt.query([run.to_string()])?;
+    let mut insert = db.prepare("INSERT INTO room_outcomes VALUES(?1,?2,?3,?4)")?;
+    while let Some(row) = rows.next()? {
+        let (plan, state) = decode_scan(row)?;
+        let room: String = row.get(7)?;
+        let inherit = plan
+            .publication(&state)
+            .with_context(|| format!("room {room}"))?
+            != super::scan::HistoryPublication::Replace;
+        insert.execute(params![
+            room,
+            inherit,
+            state == ScanState::Finished,
+            state.error()
+        ])?;
+    }
+    Ok(())
+}
+
 pub fn publish(
     db: &mut Connection,
     run_id: Uuid,
@@ -708,24 +785,21 @@ pub fn publish(
         base == previous_revision.map(|id| id.to_string()),
         "pending run has a different base revision"
     );
+    prepare_room_outcomes(&tx, run_id)?;
     tx.execute_batch(&format!("
-        CREATE TEMP TABLE inherited(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
-        INSERT INTO inherited SELECT r.room_id FROM pending_rooms r JOIN pending_run p USING(run_id)
-        WHERE p.full_scan=0 OR r.error IS NOT NULL OR r.done=0
-            OR json_extract(r.info,'$.membership') NOT IN ('joined','left');
         INSERT OR IGNORE INTO redactions SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
-            WHERE e.rank=2 AND NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
+            WHERE e.rank=2 AND EXISTS(SELECT 1 FROM room_outcomes i WHERE i.room_id=r.room_id AND NOT i.inherit);
         CREATE TEMP TABLE candidate_ids(room_id TEXT,event_id TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
         INSERT OR IGNORE INTO candidate_ids SELECT room_id,event_id FROM pending_events;
         INSERT OR IGNORE INTO candidate_ids SELECT room_id,target FROM pending_redactions;
         INSERT OR IGNORE INTO candidate_ids SELECT e.room_id,e.event_id FROM pending_rooms r CROSS JOIN events e ON e.room_id=r.room_id
-            WHERE NOT EXISTS(SELECT 1 FROM inherited i WHERE i.room_id=r.room_id);
+            WHERE EXISTS(SELECT 1 FROM room_outcomes i WHERE i.room_id=r.room_id AND NOT i.inherit);
         CREATE TEMP TABLE changed_events(room_id TEXT,event_id TEXT,timestamp INTEGER,rank INTEGER,record TEXT,thread_count INTEGER,thread_root TEXT,replacement_target TEXT,PRIMARY KEY(room_id,event_id)) WITHOUT ROWID;
         INSERT INTO changed_events(room_id,event_id,{columns})
         WITH selected AS (
             SELECT c.room_id,c.event_id,{merged}
             FROM candidate_ids c LEFT JOIN pending_events p USING(room_id,event_id)
-            LEFT JOIN inherited i USING(room_id)
+            LEFT JOIN room_outcomes i ON i.room_id=c.room_id AND i.inherit
             LEFT JOIN events e ON e.room_id=c.room_id AND e.event_id=c.event_id AND
                 (p.event_id IS NOT NULL OR i.room_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM pending_rooms r WHERE r.room_id=c.room_id))
         ), redacted AS (
@@ -741,10 +815,10 @@ pub fn publish(
         WHERE NOT ({same});
         CREATE TEMP TABLE changed_rooms(room_id TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT OR IGNORE INTO changed_rooms SELECT room_id FROM changed_events;
-        INSERT OR IGNORE INTO changed_rooms SELECT p.room_id FROM pending_rooms p LEFT JOIN rooms r USING(room_id)
-            WHERE p.info IS NOT r.info OR p.error IS NOT r.error OR p.done IS NOT r.done;
+        INSERT OR IGNORE INTO changed_rooms SELECT p.room_id FROM pending_rooms p JOIN room_outcomes o USING(room_id) LEFT JOIN rooms r USING(room_id)
+            WHERE p.info IS NOT r.info OR o.error IS NOT r.error OR o.done IS NOT r.done;
         INSERT INTO rooms(room_id,info,status,error,done,events,messages,undecryptable)
-            SELECT room_id,info,'empty',error,done,0,0,0 FROM pending_rooms WHERE 1
+            SELECT room_id,info,'empty',o.error,o.done,0,0,0 FROM pending_rooms JOIN room_outcomes o USING(room_id) WHERE 1
             ON CONFLICT(room_id) DO UPDATE SET info=excluded.info,error=excluded.error,done=excluded.done
             WHERE rooms.info IS NOT excluded.info OR rooms.error IS NOT excluded.error OR rooms.done IS NOT excluded.done;
         DELETE FROM events WHERE (room_id,event_id) IN (SELECT room_id,event_id FROM changed_events WHERE record IS NULL);
@@ -796,7 +870,7 @@ pub fn publish(
         "DELETE FROM pending_run WHERE run_id=?1",
         [run_id.to_string()],
     )?;
-    tx.execute_batch("DROP TABLE changed_rooms; DROP TABLE changed_events; DROP TABLE candidate_ids; DROP TABLE inherited;")?;
+    tx.execute_batch("DROP TABLE changed_rooms; DROP TABLE changed_events; DROP TABLE candidate_ids; DROP TABLE room_outcomes;")?;
     let rooms = rooms(&tx)?;
     #[cfg(test)]
     publication_crash_point("before");
@@ -830,7 +904,7 @@ pub fn stage_events(db: &Connection, room: &str, events: &[Event]) -> Result<()>
     ))?;
     let mut discard_unchanged = db.prepare_cached(&format!(
         "DELETE FROM pending_events AS p WHERE room_id=?1 AND event_id=?2
-        AND (SELECT full_scan FROM pending_run)=0
+        AND (SELECT plan FROM pending_rooms WHERE room_id=?1)!='full'
         AND EXISTS(SELECT 1 FROM events e WHERE e.room_id=p.room_id AND e.event_id=p.event_id
             AND coalesce(e.thread_count,0)=0
             AND (SELECT {} FROM (SELECT {}) m))",
@@ -871,62 +945,193 @@ pub fn stage_redaction(db: &Connection, room: &str, target: &str) -> Result<()> 
     Ok(())
 }
 
-pub fn commit_page(
+pub(super) fn previous_complete(db: &Connection, room: &RoomInfo) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE room_id=?1 AND done=1 AND error IS NULL AND json_extract(info,'$.membership')=?2)", params![room.id.as_str(),room.membership.as_str()], |r| r.get(0))?)
+}
+
+pub(super) fn latest_event(
+    db: &Connection,
+    room: &matrix_sdk::ruma::RoomId,
+) -> Result<Option<matrix_sdk::ruma::OwnedEventId>> {
+    let boundary: Option<String> = db.query_row("SELECT event_id FROM events WHERE room_id=?1 ORDER BY timestamp DESC,event_id DESC LIMIT 1",[room.as_str()], |r| r.get(0)).optional()?;
+    boundary.map(|id| Ok(id.try_into()?)).transpose()
+}
+
+const SCAN_COLUMNS: &str = "plan,boundary,state,cursor,restart_used,error,thread_root";
+
+fn decode_scan(row: &rusqlite::Row<'_>) -> Result<(ScanPlan, ScanState)> {
+    let plan = match row.get::<_, String>(0)?.as_str() {
+        "preserve" => ScanPlan::Preserve,
+        "incremental" => ScanPlan::Incremental {
+            boundary: row
+                .get::<_, Option<String>>(1)?
+                .map(|id| id.try_into())
+                .transpose()?,
+        },
+        "full" => ScanPlan::Full,
+        _ => anyhow::bail!("invalid room scan plan"),
+    };
+    let state = match row.get::<_, String>(2)?.as_str() {
+        "history" => ScanState::History {
+            cursor: row.get(3)?,
+            restart_used: row.get(4)?,
+        },
+        "threads" => ScanState::Threads {
+            root: row
+                .get::<_, Option<String>>(6)?
+                .map(|id| id.try_into())
+                .transpose()?,
+        },
+        "finished" => ScanState::Finished,
+        "skipped" => ScanState::Skipped,
+        "failed" => ScanState::Failed(row.get(5)?),
+        _ => anyhow::bail!("invalid room scan state"),
+    };
+    Ok((plan, state))
+}
+
+fn decode_progress(row: &rusqlite::Row<'_>) -> Result<RoomProgress> {
+    let (plan, state) = decode_scan(row)?;
+    let info: RoomInfo = serde_json::from_str(&row.get::<_, String>(7)?)?;
+    ensure!(
+        info.id.as_str() == row.get::<_, String>(8)?,
+        "pending room identity mismatch"
+    );
+    Ok(RoomProgress { info, plan, state })
+}
+
+pub(super) fn unplanned_rooms(db: &Connection, run: Uuid) -> Result<Vec<RoomInfo>> {
+    let mut stmt = db.prepare("SELECT info FROM rooms WHERE room_id NOT IN (SELECT room_id FROM pending_rooms WHERE run_id=?1)")?;
+    let mut rows = stmt.query([run.to_string()])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        result.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(result)
+}
+
+pub(super) fn pending_rooms(db: &Connection, run: Uuid) -> Result<Vec<RoomProgress>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT {SCAN_COLUMNS},info,room_id FROM pending_rooms WHERE run_id=?1 ORDER BY room_id"
+    ))?;
+    let mut rows = stmt.query([run.to_string()])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        result.push(decode_progress(row)?);
+    }
+    Ok(result)
+}
+
+pub(super) fn pending_room(db: &Connection, run: Uuid, room: &str) -> Result<Option<RoomProgress>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {SCAN_COLUMNS},info,room_id FROM pending_rooms WHERE run_id=?1 AND room_id=?2"
+    ))?;
+    let mut rows = stmt.query(params![run.to_string(), room])?;
+    rows.next()?.map(decode_progress).transpose()
+}
+
+pub(super) fn pending_scan(
+    db: &Connection,
+    run: Uuid,
+    room: &str,
+) -> Result<(ScanPlan, ScanState)> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {SCAN_COLUMNS} FROM pending_rooms WHERE run_id=?1 AND room_id=?2"
+    ))?;
+    let mut rows = stmt.query(params![run.to_string(), room])?;
+    decode_scan(rows.next()?.context("unknown pending room or run")?)
+}
+
+fn state_fields(state: &ScanState) -> (&str, Option<&str>, bool, Option<&str>, Option<&str>) {
+    match state {
+        ScanState::History {
+            cursor,
+            restart_used,
+        } => ("history", cursor.as_deref(), *restart_used, None, None),
+        ScanState::Threads { root } => (
+            "threads",
+            None,
+            false,
+            None,
+            root.as_deref().map(EventId::as_str),
+        ),
+        ScanState::Finished => ("finished", None, false, None, None),
+        ScanState::Skipped => ("skipped", None, false, None, None),
+        ScanState::Failed(error) => ("failed", None, false, Some(error), None),
+    }
+}
+
+pub(super) fn insert_room(
+    db: &Connection,
+    run: Uuid,
+    info: &RoomInfo,
+    plan: &ScanPlan,
+    state: &ScanState,
+    checkpoint: &[Event],
+) -> Result<()> {
+    let plan_name = match plan {
+        ScanPlan::Preserve => "preserve",
+        ScanPlan::Incremental { .. } => "incremental",
+        ScanPlan::Full => "full",
+    };
+    let (state, cursor, restart_used, error, thread_root) = state_fields(state);
+    db.execute("INSERT INTO pending_rooms(room_id,run_id,info,plan,boundary,state,cursor,restart_used,error,thread_root,sync_events) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![info.id.as_str(),run.to_string(),serde_json::to_string(info)?,plan_name,plan.boundary().map(|id| id.as_str()),state,cursor,restart_used,error,thread_root,serde_json::to_string(checkpoint)?])?;
+    Ok(())
+}
+
+pub(super) fn set_state(db: &Connection, run: Uuid, room: &str, state: &ScanState) -> Result<()> {
+    let (state, cursor, restart_used, error, thread_root) = state_fields(state);
+    ensure!(db.execute("UPDATE pending_rooms SET state=?3,cursor=?4,restart_used=?5,error=?6,thread_root=?7 WHERE run_id=?1 AND room_id=?2",
+        params![run.to_string(),room,state,cursor,restart_used,error,thread_root])? == 1, "unknown pending room or run");
+    Ok(())
+}
+
+pub(super) fn commit_page(
     db: &mut Connection,
     run_id: Uuid,
     room: &str,
     events: &[Event],
     next: Option<&str>,
-) -> Result<bool> {
+) -> Result<ScanState> {
     let tx = db.transaction()?;
-    require_pending_room(&tx, run_id, room)?;
+    let (plan, state) = pending_scan(&tx, run_id, room)?;
+    let next = plan.history_end(events, next);
+    let current_cursor = match &state {
+        ScanState::History { cursor, .. } => cursor.as_deref(),
+        _ => None,
+    };
+    let mut state = state.after_page(next)?;
     if let Some(cursor) = next
-        && tx.execute(
-            "INSERT OR IGNORE INTO pending_cursors VALUES(?1,?2)",
-            params![room, cursor],
-        )? == 0
+        && (Some(cursor) == current_cursor
+            || tx.execute(
+                "INSERT OR IGNORE INTO pending_cursors VALUES(?1,?2)",
+                params![room, cursor],
+            )? == 0)
     {
-        return Ok(false);
+        state = ScanState::Failed("homeserver repeated a pagination cursor".into());
+    } else {
+        stage_events(&tx, room, events)?;
     }
-    stage_events(&tx, room, events)?;
-    tx.execute(
-        "UPDATE pending_rooms SET cursor=?2,done=?3 WHERE room_id=?1",
-        params![room, next, next.is_none()],
-    )?;
+    set_state(&tx, run_id, room, &state)?;
     tx.commit()?;
-    Ok(true)
+    Ok(state)
 }
 
-pub fn reset_room(db: &mut Connection, run_id: Uuid, room: &str) -> Result<()> {
+pub(super) fn reset_room(db: &mut Connection, run_id: Uuid, room: &str) -> Result<ScanState> {
     let tx = db.transaction()?;
-    require_pending_room(&tx, run_id, room)?;
-    let (timeline, restarted): (String, bool) = tx.query_row(
-        "SELECT sync_events,restarted FROM pending_rooms WHERE room_id=?1",
+    let state = pending_scan(&tx, run_id, room)?.1.restarted()?;
+    let timeline: String = tx.query_row(
+        "SELECT sync_events FROM pending_rooms WHERE room_id=?1",
         [room],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    ensure!(!restarted, "history cursor retry budget exhausted");
     tx.execute("DELETE FROM pending_events WHERE room_id=?1", [room])?;
     tx.execute("DELETE FROM pending_cursors WHERE room_id=?1", [room])?;
-    tx.execute(
-        "UPDATE pending_rooms SET cursor=NULL,done=0,restarted=1 WHERE room_id=?1",
-        [room],
-    )?;
     stage_events(&tx, room, &serde_json::from_str::<Vec<Event>>(&timeline)?)?;
+    set_state(&tx, run_id, room, &state)?;
     tx.commit()?;
-    Ok(())
-}
-
-fn require_pending_room(db: &Connection, run_id: Uuid, room: &str) -> Result<()> {
-    ensure!(
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pending_rooms WHERE room_id=?1 AND run_id=?2)",
-            params![room, run_id.to_string()],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "unknown pending room or run"
-    );
-    Ok(())
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -1022,7 +1227,7 @@ mod tests {
         let info = serde_json::json!({"id":id,"name":null,"membership":"joined","via":[],"space_children":[],"member_names":{}});
         db.execute("INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan) VALUES(1,'pending',0,0)", []).unwrap();
         db.execute(
-            "INSERT INTO pending_rooms(room_id,run_id,info) VALUES(?1,'pending',?2)",
+            "INSERT INTO pending_rooms(room_id,run_id,info,plan,state) VALUES(?1,'pending',?2,'incremental','history')",
             params![id, info.to_string()],
         )
         .unwrap();
@@ -1071,7 +1276,7 @@ mod tests {
         let first = Uuid::new_v4();
         db.execute("INSERT INTO pending_run(singleton,run_id,started_at_ms,full_scan,sync_token) VALUES(1,?1,0,0,'first')", [first.to_string()]).unwrap();
         db.execute(
-            "INSERT INTO pending_rooms(room_id,run_id,info,done) VALUES(?1,?2,?3,1)",
+            "INSERT INTO pending_rooms(room_id,run_id,info,plan,state) VALUES(?1,?2,?3,'incremental','finished')",
             params![room, first.to_string(), info.to_string()],
         )
         .unwrap();
@@ -1121,7 +1326,7 @@ mod tests {
             "event_id":"$one","sender":"@alice:example.test","origin_server_ts":1,"type":"m.room.message","content":{"body":"one","msgtype":"m.text"}
         })).unwrap().unwrap();
         db.execute(
-            "INSERT INTO pending_rooms(room_id,run_id,info,sync_events) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO pending_rooms(room_id,run_id,info,sync_events,plan,state) VALUES(?1,?2,?3,?4,'incremental','history')",
             params![
                 room.as_str(),
                 run.to_string(),
@@ -1130,16 +1335,40 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(commit_page(&mut db, run, room.as_str(), &[event], Some("cursor")).unwrap());
+        assert!(
+            commit_page(&mut db, run, room.as_str(), &[event], Some("cursor"))
+                .unwrap()
+                .active()
+        );
         let tx = db.transaction().unwrap();
         stage_redaction(&tx, room.as_str(), "$one").unwrap();
         tx.commit().unwrap();
         reset_room(&mut db, run, room.as_str()).unwrap();
         assert!(reset_room(&mut db, run, room.as_str()).is_err());
-        assert!(commit_page(&mut db, run, room.as_str(), &[], Some("cursor")).unwrap());
-        assert!(commit_page(&mut db, run, room.as_str(), &[], Some("next")).unwrap());
-        assert!(!commit_page(&mut db, run, room.as_str(), &[], Some("cursor")).unwrap());
-        assert!(commit_page(&mut db, run, room.as_str(), &[], None).unwrap());
+        assert!(
+            commit_page(&mut db, run, room.as_str(), &[], Some("cursor"))
+                .unwrap()
+                .active()
+        );
+        assert!(
+            commit_page(&mut db, run, room.as_str(), &[], Some("next"))
+                .unwrap()
+                .active()
+        );
+        let rejected = Event::from_raw(
+            &room,
+            serde_json::json!({
+                "event_id":"$discarded","sender":"@alice:example.test","origin_server_ts":2,
+                "type":"m.room.message","content":{"body":"discarded","msgtype":"m.text"}
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            commit_page(&mut db, run, room.as_str(), &[rejected], Some("cursor")).unwrap(),
+            ScanState::Failed(_)
+        ));
+        assert!(commit_page(&mut db, run, room.as_str(), &[], None).is_err());
         publish(&mut db, run, None).unwrap();
         let reader = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         let event = reader
@@ -1148,6 +1377,12 @@ mod tests {
             .unwrap();
         assert_eq!(event.status, crate::event::EventStatus::Redacted);
         assert_eq!(event.raw["content"], serde_json::json!({}));
+        assert!(
+            reader
+                .event(&room, matrix_sdk::ruma::event_id!("$discarded"))
+                .unwrap()
+                .is_none()
+        );
         reader.validate_all().unwrap();
     }
 
@@ -1276,7 +1511,7 @@ mod tests {
             .unwrap()];
             let run = archive.start(&rooms, false, None).unwrap();
             archive.commit_page(&run, &rooms[0].id, &[], None).unwrap();
-            archive.publish(&run, None).unwrap();
+            archive.publish_fixture(&run).unwrap();
             drop(archive);
             let reader = PublishedSnapshot::load(&root, Some(ACCOUNT))
                 .unwrap()

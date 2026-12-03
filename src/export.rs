@@ -13,7 +13,10 @@ use matrix_sdk::{
 
 use crate::{
     Args,
-    archive::{Archive, RoomProgress, Run, SyncCheckpoint, private_dir, require_archive_file},
+    archive::{
+        Archive, RoomProgress, Run, ScanState, SyncCheckpoint, ThreadPageEnd, private_dir,
+        require_archive_file,
+    },
     auth::Auth,
     event::{Event, ThreadBackfill},
     matrix::{self, Inventory, RoomInfo},
@@ -112,15 +115,11 @@ async fn export(
             omitted: &omitted,
         }),
     )?;
-    let inventory: BTreeMap<_, _> = rooms
-        .iter()
-        .map(|room| (&room.id, room.membership))
-        .collect();
     let pending = archive.rooms(&run)?;
     let encrypted = |room: &Room| room.encryption_state().is_encrypted();
     let needs_keys = pending
         .iter()
-        .filter(|room| room.info.membership.accessible() && !room.done && room.error.is_none())
+        .filter(|room| room.state.active())
         .filter_map(|room| client.get_room(&room.info.id))
         .any(|room| encrypted(&room) || room.state() == matrix_sdk::RoomState::Left);
     let encryption = client.encryption();
@@ -137,79 +136,39 @@ async fn export(
     };
     let backups = encryption.backups();
     let use_backup = needs_keys && backups.are_enabled().await;
-    for mut progress in pending {
-        let id = progress.info.id.clone();
-        if progress.done || progress.error.is_some() || !progress.info.membership.accessible() {
-            continue;
-        }
-        let Some(membership) = inventory.get(&id) else {
-            archive.room_error(
-                &run,
-                &id,
-                "room is no longer in the account's room inventory",
-            )?;
-            continue;
-        };
-        if *membership != progress.info.membership {
-            eprintln!(
-                "{id}: membership changed from {:?} to {:?}",
-                progress.info.membership, membership
-            );
-        }
-        if !membership.accessible() {
-            archive.room_error(&run, &id, "room history is no longer accessible")?;
-            continue;
-        }
-        let Some(room) = client.get_room(&id) else {
-            archive.room_error(&run, &id, "room state is unavailable")?;
-            continue;
-        };
-        if use_backup
-            && (encrypted(&room) || *membership == matrix::Membership::Left)
-            && backups.download_room_keys_for_room(&id).await.is_err()
-        {
-            recovery_error
-                .get_or_insert_with(|| "Some room keys could not be downloaded from backup".into());
-        }
-        eprintln!("Exporting {id}");
-        scan_room(&mut archive, &run, &mut progress, |cursor, limit| {
-            let room = &room;
-            async move { matrix::messages(room, cursor.as_deref(), limit).await }
-        })
-        .await?;
-    }
-
     let previous_names: BTreeMap<_, _> = previous_rooms
         .iter()
         .map(|room| (&room.id, &room.member_names))
         .collect();
-    for progress in archive.rooms(&run)? {
+    for progress in pending {
+        let id = &progress.info.id;
+        if progress.state.active() {
+            if let Some(room) = client.get_room(id) {
+                if use_backup
+                    && (encrypted(&room) || room.state() == matrix_sdk::RoomState::Left)
+                    && backups.download_room_keys_for_room(id).await.is_err()
+                {
+                    recovery_error.get_or_insert_with(|| {
+                        "Some room keys could not be downloaded from backup".into()
+                    });
+                }
+                process_room(&mut archive, &run, &progress, &room).await?;
+            } else {
+                archive.room_error(&run, id, "room state is unavailable")?;
+            }
+        }
         let mut info = progress.info;
-        if !info.membership.accessible() {
-            continue;
-        }
-        if omitted.contains(&info.id) {
-            continue;
-        }
-        let mut names = previous_names
-            .get(&info.id)
-            .copied()
-            .unwrap_or(&info.member_names)
-            .clone();
-        matrix::update_member_names(client.state_store(), &info.id, &mut names).await;
-        if info.member_names != names {
-            info.member_names = names;
-            archive.update_room_info(&run, &info)?;
-        }
-        if progress.check_history
-            && progress.done
-            && progress.error.is_none()
-            && inventory
+        if info.membership.accessible() && !omitted.contains(&info.id) {
+            let mut names = previous_names
                 .get(&info.id)
-                .is_some_and(|membership| membership.accessible())
-            && let Some(room) = client.get_room(&info.id)
-        {
-            complete_threads(&mut archive, &run, &room, &info.id).await?;
+                .copied()
+                .unwrap_or(&info.member_names)
+                .clone();
+            matrix::update_member_names(client.state_store(), &info.id, &mut names).await;
+            if info.member_names != names {
+                info.member_names = names;
+                archive.update_room_info(&run, &info)?;
+            }
         }
     }
     let publication = archive.publish(&run, recovery_error)?;
@@ -327,63 +286,72 @@ pub(crate) fn select_rooms(
     Ok(RoomSelection { rooms, omitted })
 }
 
+async fn process_room(
+    archive: &mut Archive,
+    run: &Run,
+    progress: &RoomProgress,
+    room: &Room,
+) -> Result<()> {
+    let id = &progress.info.id;
+    eprintln!("Exporting {id}");
+    let state = match &progress.state {
+        ScanState::History { .. } => {
+            scan_room(archive, run, progress, |cursor, limit| async move {
+                matrix::messages(room, cursor.as_deref(), limit).await
+            })
+            .await?
+        }
+        state => state.clone(),
+    };
+    if matches!(state, ScanState::Threads { .. }) {
+        complete_threads(archive, run, room, id).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn scan_room<F, Fut>(
     archive: &mut Archive,
     run: &Run,
-    progress: &mut RoomProgress,
+    progress: &RoomProgress,
     mut fetch: F,
-) -> Result<()>
+) -> Result<ScanState>
 where
     F: FnMut(Option<String>, u32) -> Fut,
     Fut: Future<Output = Result<Messages, SdkError>>,
 {
     let id = &progress.info.id;
-    let boundary = archive.previous_boundary(run, &progress.info)?;
-    loop {
-        let cursor = progress.cursor.as_deref();
-        let limit = if boundary.is_some() && progress.cursor.is_none() {
+    let mut state = progress.state.clone();
+    while let ScanState::History { cursor, .. } = &state {
+        let limit = if progress.plan.boundary().is_some() && cursor.is_none() {
             20
         } else {
             100
         };
-        let page = match matrix::retry(|| fetch(cursor.map(str::to_owned), limit)).await {
+        let page = match matrix::retry(|| fetch(cursor.clone(), limit)).await {
             Ok(page) => page,
             Err(error) if matrix::unknown_token(&error) => return Err(error.into()),
-            Err(error)
-                if matrix::status(&error) == Some(400)
-                    && progress.cursor.is_some()
-                    && !progress.restarted =>
-            {
-                archive.reset_room(run, id)?;
-                progress.cursor = None;
-                progress.restarted = true;
+            Err(error) if matrix::status(&error) == Some(400) && state.can_restart() => {
+                state = archive.reset_room(run, id)?;
                 continue;
             }
-            Err(error) => return archive.room_error(run, id, &matrix::safe_error(&error)),
+            Err(error) => {
+                let error = matrix::safe_error(&error);
+                archive.room_error(run, id, &error)?;
+                return Ok(ScanState::Failed(error));
+            }
         };
         let records = match normalize(id, &page.chunk) {
             Ok(records) => records,
             Err(_) => {
-                return archive.room_error(run, id, "response contained an invalid timeline event");
+                let error = "response contained an invalid timeline event";
+                archive.room_error(run, id, error)?;
+                return Ok(ScanState::Failed(error.into()));
             }
         };
-        let reached_boundary = boundary.as_deref().is_some_and(|boundary| {
-            records
-                .iter()
-                .any(|record| record.event_id.as_str() == boundary)
-        });
-        let next = if reached_boundary { None } else { page.end };
-        if next.as_deref().is_some_and(|end| Some(end) == cursor)
-            || !archive.commit_page(run, id, &records, next.as_deref())?
-        {
-            return archive.room_error(run, id, "homeserver repeated a pagination cursor");
-        }
-        progress.cursor = next;
-        if progress.cursor.is_none() {
-            return Ok(());
-        }
+        state = archive.commit_page(run, id, &records, page.end.as_deref())?;
         tokio::task::yield_now().await;
     }
+    Ok(state)
 }
 
 fn normalize(id: &OwnedRoomId, events: &[TimelineEvent]) -> Result<Vec<Event>> {
@@ -423,10 +391,8 @@ where
     F: FnMut(OwnedEventId, Option<String>) -> Fut,
     Fut: Future<Output = Result<Relations, SdkError>>,
 {
-    let roots = archive.missing_threads(run, id)?;
-    if roots.is_empty() {
-        return Ok(());
-    }
+    archive.room_progress(run, id)?.state.require_threads()?;
+    let roots = archive.threads_to_backfill(run, id)?;
     for root in roots {
         let mut cursor = None;
         let mut seen = BTreeSet::new();
@@ -454,26 +420,23 @@ where
                 }
             };
             evidence.observe_page(&records, page.chunk.len());
-            archive.commit_thread(run, id, &records)?;
+            let end = match &page.next_batch_token {
+                None => ThreadPageEnd::Exhausted {
+                    empty: evidence.confirms_empty(),
+                },
+                Some(next) if !seen.insert(next.clone()) => ThreadPageEnd::Cycle,
+                Some(_) => ThreadPageEnd::More,
+            };
+            archive.commit_thread(run, id, &root, &records, end)?;
+            if end == ThreadPageEnd::Cycle {
+                return Ok(());
+            }
             let Some(next) = page.next_batch_token else {
-                if evidence.confirms_empty() {
-                    archive.reconcile_empty_thread(run, id, &root)?;
-                }
                 break;
             };
-            if !seen.insert(next.clone()) {
-                return archive.room_error(run, id, "homeserver repeated a thread cursor");
-            }
             cursor = Some(next);
             tokio::task::yield_now().await;
         }
     }
-    if !archive.missing_threads(run, id)?.is_empty() {
-        archive.room_error(
-            run,
-            id,
-            "homeserver advertised additional thread replies it did not return",
-        )?;
-    }
-    Ok(())
+    archive.finish_threads(run, id)
 }

@@ -386,7 +386,7 @@ mod tests {
             .unwrap()
             .unwrap();
             archive.commit_page(&run, &room.id, &[event], None).unwrap();
-            archive.publish(&run, None).unwrap().stamp.revision
+            archive.publish_fixture(&run).unwrap().stamp.revision
         };
         let before = publish(
             &mut archive,
@@ -482,7 +482,7 @@ mod tests {
             .unwrap()
         });
         archive.commit_page(&run, &room.id, &events, None).unwrap();
-        archive.publish(&run, None).unwrap();
+        archive.publish_fixture(&run).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
         let event = resolve_attachment(&snapshot, &room.id, event_id!("$original")).unwrap();
         assert_eq!(event.event.event_id, "$replacement");
@@ -535,7 +535,7 @@ mod tests {
                 .start(std::slice::from_ref(&room), false, None)
                 .unwrap();
             archive.commit_page(&run, &room.id, events, None).unwrap();
-            let publication = archive.publish(&run, None).unwrap();
+            let publication = archive.publish_fixture(&run).unwrap();
             let snapshot = archive.published_snapshot().unwrap().unwrap();
             search::advance_to(archive, &publication, &snapshot, None).unwrap();
             snapshot

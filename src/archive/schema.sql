@@ -50,12 +50,16 @@ CREATE TABLE pending_rooms (
     room_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES pending_run(run_id) ON DELETE CASCADE,
     info TEXT NOT NULL,
-    cursor TEXT,
-    done INTEGER NOT NULL DEFAULT 0,
-    restarted INTEGER NOT NULL DEFAULT 0,
-    error TEXT,
-    check_history INTEGER NOT NULL DEFAULT 1,
-    sync_events TEXT NOT NULL DEFAULT '[]'
+    plan TEXT NOT NULL CHECK (plan IN ('preserve','incremental','full')),
+    boundary TEXT CHECK (boundary IS NULL OR plan='incremental'),
+    state TEXT NOT NULL CHECK (state IN ('history','threads','finished','skipped','failed')),
+    cursor TEXT CHECK (cursor IS NULL OR state='history'),
+    thread_root TEXT CHECK (thread_root IS NULL OR state='threads'),
+    restart_used INTEGER NOT NULL DEFAULT 0 CHECK (restart_used IN (0,1) AND (restart_used=0 OR state='history')),
+    error TEXT CHECK ((error IS NOT NULL) = (state='failed')),
+    sync_events TEXT NOT NULL DEFAULT '[]',
+    CHECK (plan!='preserve' OR state NOT IN ('history','threads')),
+    CHECK (state!='skipped' OR plan='preserve')
 ) WITHOUT ROWID;
 CREATE TABLE pending_events (
     room_id TEXT NOT NULL REFERENCES pending_rooms(room_id) ON DELETE CASCADE,

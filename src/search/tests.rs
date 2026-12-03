@@ -130,7 +130,7 @@ fn previous_index_version_requires_a_rebuild() {
         }),
     );
     archive.commit_page(&run, &ROOM_ID, &[file], None).unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
     let path = index_root(&root);
     ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
@@ -206,8 +206,13 @@ fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_conten
             None,
         )
         .unwrap();
-    assert!(archive.missing_threads(&run, &ROOM_ID).unwrap().is_empty());
-    archive.publish(&run, None).unwrap();
+    assert!(
+        archive
+            .threads_to_backfill(&run, &ROOM_ID)
+            .unwrap()
+            .is_empty()
+    );
+    archive.publish_fixture(&run).unwrap();
     let before = archive.published_snapshot().unwrap().unwrap();
     assert_eq!(before.rooms().unwrap()[0].undecryptable, 4);
     ensure_current(&archive, &before, &before.rooms().unwrap(), None).unwrap();
@@ -259,7 +264,7 @@ fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_conten
             None,
         )
         .unwrap();
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let after = archive.published_snapshot().unwrap().unwrap();
     advance_to(&archive, &publication, &after, None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
@@ -283,7 +288,7 @@ fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_conten
             None,
         )
         .unwrap();
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let current = archive.published_snapshot().unwrap().unwrap();
     advance_to(&archive, &publication, &current, None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
@@ -321,7 +326,7 @@ fn search_filters_by_room_display_name_id_and_date_across_batches() {
             .collect();
         archive.commit_page(&run, id, &events, None).unwrap();
     }
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
     ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
@@ -425,7 +430,7 @@ fn native_index_backfills_copied_published_data_and_validates_failures() {
         )
         .unwrap();
     archive.commit_page(&run, &EMPTY, &[], None).unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
     archive::private_dir(&copy).unwrap();
     let db = archive::storage::open_read(&src).unwrap();
@@ -540,7 +545,7 @@ fn current_and_incremental_index_updates_tolerate_retirement_failure() {
             None,
         )
         .unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let before = archive.published_snapshot().unwrap().unwrap();
     ensure_current(&archive, &before, &before.rooms().unwrap(), None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
@@ -572,7 +577,7 @@ fn current_and_incremental_index_updates_tolerate_retirement_failure() {
             None,
         )
         .unwrap();
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let current = archive.published_snapshot().unwrap().unwrap();
     assert!(Reader::open(&root, None).is_err());
     if !old.exists() {
@@ -633,7 +638,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
         )
         .unwrap();
     archive.commit_page(&run, &EMPTY, &[], None).unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let before = archive.published_snapshot().unwrap().unwrap();
     let start = Instant::now();
     ensure_current(&archive, &before, &before.rooms().unwrap(), None).unwrap();
@@ -645,7 +650,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     for room in &rooms {
         archive.commit_page(&run, &room.id, &[], None).unwrap();
     }
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let unchanged = archive.published_snapshot().unwrap().unwrap();
     let start = Instant::now();
     advance_to(&archive, &publication, &unchanged, None).unwrap();
@@ -678,7 +683,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
         )
         .unwrap();
     archive.commit_page(&run, &LEFT, &[], None).unwrap();
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let current = archive.published_snapshot().unwrap().unwrap();
     assert!(Reader::open(&root, None).is_err());
     let cancelled = AtomicBool::new(true);
@@ -739,7 +744,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
         )
         .unwrap();
     archive.commit_page(&run, &LEFT, &[], None).unwrap();
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let full = archive.published_snapshot().unwrap().unwrap();
     advance_to(&archive, &publication, &full, None).unwrap();
     assert_eq!(
@@ -769,7 +774,7 @@ fn chronological_paging_and_long_ids_round_trip() {
         })
         .collect::<Vec<_>>();
     archive.commit_page(&run, &long, &events, None).unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish_fixture(&run).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
     ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
@@ -855,7 +860,7 @@ fn representative_archive_deltas() {
     for room in rooms.iter().filter(|room| room.membership.accessible()) {
         archive.commit_page(&run, &room.id, &[], None).unwrap();
     }
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let stable = archive.published_snapshot().unwrap().unwrap();
     assert_eq!(before.stamp().revision, stable.stamp().revision);
     let start = Instant::now();
@@ -873,7 +878,7 @@ fn representative_archive_deltas() {
             .commit_page(&run, &room.id, new.as_slice(), None)
             .unwrap();
     }
-    let publication = archive.publish(&run, None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
     let after = archive.published_snapshot().unwrap().unwrap();
     let start = Instant::now();
     advance_to(&archive, &publication, &after, None).unwrap();
