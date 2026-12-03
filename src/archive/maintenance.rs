@@ -52,9 +52,13 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
     } else {
         None
     };
-    storage::preflight(root, account, None)?;
-    let db = storage::open(root, apply)?;
-    storage::identity(&db, account, None)?;
+    let db = if apply {
+        storage::open_writer(root, account, None)?
+    } else {
+        let db = storage::open_read(root)?;
+        storage::identity(&db, account, None)?;
+        db
+    };
     let pages: u64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
     let free: u64 = db.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
     let page_size: u64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
@@ -75,9 +79,7 @@ pub fn compact(root: &Path, account: Option<&str>, apply: bool) -> Result<()> {
             fs2::available_space(root)? >= pages.saturating_mul(page_size).saturating_mul(2),
             "insufficient space to vacuum archive"
         );
-        let reader = storage::PublishedRead::open(root, account)?;
-        reader.validate_all()?;
-        drop(reader);
+        storage::validate_all(&db, &storage::rooms(&db)?)?;
         let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         ensure!(busy == 0, "archive readers are busy; retry compaction");
         db.execute_batch("VACUUM; PRAGMA optimize;")?;

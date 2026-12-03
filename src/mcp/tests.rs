@@ -19,7 +19,7 @@ fn fixture(root: &Path) -> Archive {
     Archive::open(root, USER, HOMESERVER).unwrap()
 }
 
-fn publish(archive: &mut Archive, messages: &[(&str, i64)]) {
+fn publish(archive: &mut Archive, messages: &[(&str, i64)]) -> crate::archive::Publication {
     let room = room_id!("!room:example.test");
     let run = archive
         .start(
@@ -52,7 +52,7 @@ fn publish(archive: &mut Archive, messages: &[(&str, i64)]) {
     archive
         .commit_page(&run, &room.to_owned(), &records, None)
         .unwrap();
-    archive.publish(&run, None).unwrap();
+    archive.publish(&run, None).unwrap()
 }
 
 fn search(query: &str, cursor: Option<String>, now: DateTime<Utc>) -> ValidatedSearch {
@@ -87,12 +87,8 @@ fn continuation_keeps_relative_date_at_original_day() {
             ("$new_day", at(25, 0, 1).timestamp_millis()),
         ],
     );
-    ensure_current(
-        &archive,
-        &archive.published_snapshot().unwrap().unwrap(),
-        None,
-    )
-    .unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     let first = search_page(
@@ -122,7 +118,7 @@ fn retries_changed_revision_after_incremental_publication() {
     let mut archive = fixture(&root);
     publish(&mut archive, &[("$old", 1), ("$current", 2)]);
     let previous = archive.published_snapshot().unwrap().unwrap();
-    ensure_current(&archive, &previous, None).unwrap();
+    ensure_current(&archive, &previous, &previous.rooms().unwrap(), None).unwrap();
     let source = Source {
         root,
         account: None,
@@ -138,10 +134,10 @@ fn retries_changed_revision_after_incremental_publication() {
     let cursor = first["next_cursor"].as_str().map(str::to_owned);
     assert!(cursor.is_some());
     let resume = search("release", cursor, Utc::now());
-    publish(&mut archive, &[]);
+    let publication = publish(&mut archive, &[]);
     let stable = archive.published_snapshot().unwrap().unwrap();
-    assert!(previous.same_source(&stable));
-    advance_to(&archive, Some(&previous), &stable, None).unwrap();
+    assert_eq!(previous.stamp(), stable.stamp());
+    advance_to(&archive, &publication, &stable, None).unwrap();
     let next_page = source
         .read(resume.revision, deadline, |reader| {
             search_page(reader, &resume, deadline)
@@ -155,9 +151,9 @@ fn retries_changed_revision_after_incremental_publication() {
             let page = search_page(reader, &request, deadline)?;
             calls += 1;
             if calls == 1 {
-                publish(&mut archive, &[("$new", 3)]);
+                let publication = publish(&mut archive, &[("$new", 3)]);
                 let current = archive.published_snapshot().unwrap().unwrap();
-                advance_to(&archive, Some(&previous), &current, None).unwrap();
+                advance_to(&archive, &publication, &current, None).unwrap();
             }
             Ok(page)
         })
@@ -183,12 +179,9 @@ fn concurrent_searches_stay_available_during_compaction() {
     let root = temp.path().join("archive");
     let mut archive = fixture(&root);
     publish(&mut archive, &[("$old", 1), ("$current", 2)]);
-    ensure_current(
-        &archive,
-        &archive.published_snapshot().unwrap().unwrap(),
-        None,
-    )
-    .unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
+    drop(snapshot);
     drop(archive);
     let source = Source {
         root,

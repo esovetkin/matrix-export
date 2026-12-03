@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
-    archive::{self, Archive, PublishedArchive, PublishedRoom},
+    archive::{self, Archive, Publication, PublishedRoom, PublishedSnapshot, PublishedStamp},
     event::EventStatus,
 };
 
@@ -38,31 +38,22 @@ const PAGE_SIZE: u32 = 50;
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Catalog {
     version: u32,
-    archive_id: Uuid,
-    source: Uuid,
-    account: String,
-    homeserver: String,
+    #[serde(flatten)]
+    stamp: PublishedStamp,
 }
 
-impl From<&PublishedArchive> for Catalog {
-    fn from(snapshot: &PublishedArchive) -> Self {
+impl From<&PublishedStamp> for Catalog {
+    fn from(stamp: &PublishedStamp) -> Self {
         Self {
             version: VERSION,
-            archive_id: snapshot.archive_id,
-            source: snapshot.run_id,
-            account: snapshot.account.clone(),
-            homeserver: snapshot.homeserver.clone(),
+            stamp: stamp.clone(),
         }
     }
 }
 
 impl Catalog {
-    fn matches(&self, snapshot: &PublishedArchive) -> bool {
-        self.version == VERSION
-            && self.archive_id == snapshot.archive_id
-            && self.source == snapshot.run_id
-            && self.account == snapshot.account
-            && self.homeserver == snapshot.homeserver
+    fn matches(&self, stamp: &PublishedStamp) -> bool {
+        self.version == VERSION && self.stamp == *stamp
     }
 }
 
@@ -122,15 +113,19 @@ fn pointer(path: &Path) -> Result<Option<Pointer>> {
     serde_json::from_reader(file).context("reading Xapian index pointer")
 }
 
-fn require_snapshot(root: &Path, account: Option<&str>) -> Result<PublishedArchive> {
-    PublishedArchive::load(root, account)?
+fn require_snapshot(root: &Path, account: Option<&str>) -> Result<PublishedSnapshot> {
+    PublishedSnapshot::load(root, account)?
         .context("no published Matrix archive; run ./matrix-export sync")
 }
 
-fn validated_source(root: &Path, expected: &PublishedArchive) -> Result<()> {
-    let snapshot = require_snapshot(root, Some(&expected.account))?;
+fn require_stamp(root: &Path, account: Option<&str>) -> Result<PublishedStamp> {
+    PublishedStamp::load(root, account)?
+        .context("no published Matrix archive; run ./matrix-export sync")
+}
+
+fn validated_source(root: &Path, expected: &PublishedStamp) -> Result<()> {
     ensure!(
-        snapshot.same_source(expected),
+        require_stamp(root, Some(expected.identity.account.as_str()))? == *expected,
         "published archive changed while indexing"
     );
     Ok(())
@@ -174,22 +169,23 @@ fn upsert_message(tx: &Transaction<'_>, message: &Message, data: &[u8]) -> Resul
 }
 
 pub fn rebuild_local(root: &Path, account: Option<&str>) -> Result<Stats> {
-    archive::storage::preflight(root, account, None)?;
+    archive::require_archive_file(root)?;
+    ensure!(
+        root.join(archive::storage::FILE).try_exists()?,
+        "no published Matrix archive; run ./matrix-export sync"
+    );
     let _lock = archive::writer_lock(root)?;
-    archive::storage::upgrade_if_needed(root)?;
-    rebuild_locked(root, account)
-}
-
-pub(crate) fn rebuild_locked(root: &Path, account: Option<&str>) -> Result<Stats> {
+    archive::storage::upgrade_if_needed(root, account)?;
     let path = writer_root(root)?;
     let snapshot = require_snapshot(root, account)?;
-    rebuild(root, &path, &snapshot, None)
+    rebuild(root, &path, &snapshot, &snapshot.rooms()?, None)
 }
 
 fn rebuild(
     root: &Path,
     path: &Path,
-    snapshot: &PublishedArchive,
+    snapshot: &PublishedSnapshot,
+    rooms: &[PublishedRoom],
     interrupted: Option<&AtomicBool>,
 ) -> Result<Stats> {
     let active = Pointer {
@@ -197,7 +193,7 @@ fn rebuild(
     };
     let directory = generation(path, active.generation);
     archive::private_dir(&directory)?;
-    let result = build_generation(root, path, &directory, active, snapshot, interrupted);
+    let result = build_generation(root, path, active, snapshot, rooms, interrupted);
     if result.is_ok() {
         retire_generations(path, active);
     } else if pointer(path).is_ok_and(|current| current != Some(active)) {
@@ -209,29 +205,30 @@ fn rebuild(
 fn build_generation(
     root: &Path,
     path: &Path,
-    directory: &Path,
     active: Pointer,
-    snapshot: &PublishedArchive,
+    snapshot: &PublishedSnapshot,
+    rooms: &[PublishedRoom],
     interrupted: Option<&AtomicBool>,
 ) -> Result<Stats> {
+    let directory = generation(path, active.generation);
     let lease = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(directory.join("lease"))?;
     lease.sync_all()?;
-    snapshot.reader().validate_all()?;
+    snapshot.validate_rooms(rooms)?;
     let mut stats = Stats::default();
     let db = directory.join("db");
     archive::private_dir(&db)?;
     let mut writer = xapian::Writer::open(&db, true)?;
     let transaction = writer.begin()?;
-    for room in &snapshot.rooms {
+    for room in rooms {
         checkpoint(interrupted)?;
         upsert_room(&transaction, &Room::from(room))?;
         stats.rooms += 1;
         project::visit(
-            snapshot.reader(),
+            snapshot,
             path,
             room,
             || checkpoint(interrupted),
@@ -242,7 +239,10 @@ fn build_generation(
             },
         )?;
     }
-    transaction.metadata(METADATA, &serde_json::to_vec(&Catalog::from(snapshot))?)?;
+    transaction.metadata(
+        METADATA,
+        &serde_json::to_vec(&Catalog::from(snapshot.stamp()))?,
+    )?;
     transaction.commit()?;
     drop(writer);
 
@@ -250,10 +250,10 @@ fn build_generation(
     let state = reader.state(METADATA)?;
     ensure!(
         state.count == stats.rooms + stats.messages
-            && serde_json::from_slice::<Catalog>(&state.value)? == Catalog::from(snapshot),
+            && serde_json::from_slice::<Catalog>(&state.value)? == Catalog::from(snapshot.stamp()),
         "rebuilt index does not match its source archive"
     );
-    for room in &snapshot.rooms {
+    for room in rooms {
         let term = room_key(&room.room.id);
         ensure!(
             reader
@@ -269,7 +269,7 @@ fn build_generation(
     }
 
     checkpoint(interrupted)?;
-    validated_source(root, snapshot)?;
+    validated_source(root, snapshot.stamp())?;
     File::open(&db)?.sync_all()?;
     File::open(directory)?.sync_all()?;
     File::open(path)?.sync_all()?;
@@ -324,7 +324,7 @@ fn retire_generations(path: &Path, active: Pointer) {
     }
 }
 
-fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>> {
+fn index_for(root: &Path, expected: &PublishedStamp) -> Result<Option<Pointer>> {
     let path = index_root(root);
     let Some(current) = pointer(&path).unwrap_or(None) else {
         return Ok(None);
@@ -338,17 +338,21 @@ fn index_for(root: &Path, expected: &PublishedArchive) -> Result<Option<Pointer>
     let Ok(catalog) = serde_json::from_slice::<Catalog>(&state.value) else {
         return Ok(None);
     };
-    ensure!(
-        catalog.account == expected.account && catalog.homeserver == expected.homeserver,
-        "Xapian index belongs to a different account or homeserver"
-    );
+    catalog
+        .stamp
+        .identity
+        .require_account(
+            Some(expected.identity.account.as_str()),
+            Some(&expected.identity.homeserver),
+        )
+        .context("Xapian index belongs to a different account or homeserver")?;
     Ok(catalog.matches(expected).then_some(current))
 }
 
 #[cfg(test)]
-pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedArchive) -> Result<()> {
+pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedSnapshot) -> Result<()> {
     ensure!(
-        index_for(root, snapshot)?.is_some(),
+        index_for(root, snapshot.stamp())?.is_some(),
         "search index is missing or stale; run ./matrix-export index rebuild before archive compaction"
     );
     Ok(())
@@ -356,66 +360,67 @@ pub fn verify_current_for_maintenance(root: &Path, snapshot: &PublishedArchive) 
 
 pub fn ensure_current(
     archive: &Archive,
-    snapshot: &PublishedArchive,
+    snapshot: &PublishedSnapshot,
+    rooms: &[PublishedRoom],
     interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
     let path = writer_root(archive.root())?;
-    match index_for(archive.root(), snapshot)? {
+    match index_for(archive.root(), snapshot.stamp())? {
         Some(active) => {
             retire_generations(&path, active);
             Ok(())
         }
-        None => rebuild(archive.root(), &path, snapshot, interrupted).map(|_| ()),
+        None => rebuild(archive.root(), &path, snapshot, rooms, interrupted).map(|_| ()),
     }
 }
 
 pub fn advance_to(
     archive: &Archive,
-    previous: Option<&PublishedArchive>,
-    current: &PublishedArchive,
+    publication: &Publication,
+    current: &PublishedSnapshot,
     interrupted: Option<&AtomicBool>,
 ) -> Result<()> {
-    if previous.is_some_and(|previous| previous.same_source(current)) {
-        return ensure_current(archive, current, interrupted);
+    ensure!(
+        current.stamp() == &publication.stamp,
+        "publication does not match current snapshot"
+    );
+    validated_source(archive.root(), current.stamp())?;
+    let previous = publication.previous_stamp();
+    if previous.as_ref() == Some(current.stamp()) {
+        return ensure_current(archive, current, &publication.rooms, interrupted);
     }
     let root = archive.root();
     let path = writer_root(root)?;
-    if let Some(previous) = previous
-        && archive.previous_revision() == Some(previous.run_id)
+    if let Some(previous) = previous.as_ref()
         && let Some(active) = index_for(root, previous)?
     {
         let db = generation(&path, active.generation).join("db");
         let reader = xapian::Reader::open(&db)?;
         let mut spool = BufWriter::new(tempfile::tempfile_in(&path)?);
-        for room in &current.rooms {
-            if archive
-                .changed_rooms()
-                .binary_search(&room.room.id.to_string())
+        for room in &publication.rooms {
+            if publication
+                .changed_rooms
+                .binary_search(&room.room.id)
                 .is_ok()
             {
                 checkpoint(interrupted)?;
                 let info = Room::from(room);
-                let before = previous
-                    .rooms
-                    .iter()
-                    .find(|old| old.room.id == room.room.id)
-                    .map(Room::from);
+                let term = room_document_key(&room.room.id);
+                let before = reader
+                    .query(Query {
+                        terms: &[ROOM, &term],
+                        limit: 1,
+                        ..Query::default()
+                    })?
+                    .into_iter()
+                    .next()
+                    .map(|data| serde_json::from_slice::<Room>(&data))
+                    .transpose()?;
                 if before.as_ref() != Some(&info) {
                     write_operation(&mut spool, &IndexOperation::Room(info))?;
                 }
-                if archive
-                    .event_rooms()
-                    .binary_search(&room.room.id.to_string())
-                    .is_ok()
-                {
-                    delta_room(
-                        current.reader(),
-                        &path,
-                        &reader,
-                        &mut spool,
-                        room,
-                        interrupted,
-                    )?;
+                if publication.event_rooms.binary_search(&room.room.id).is_ok() {
+                    delta_room(current, &path, &reader, &mut spool, room, interrupted)?;
                 }
             }
         }
@@ -441,13 +446,16 @@ pub fn advance_to(
             }
         }
         checkpoint(interrupted)?;
-        validated_source(root, current)?;
-        transaction.metadata(METADATA, &serde_json::to_vec(&Catalog::from(current))?)?;
+        validated_source(root, current.stamp())?;
+        transaction.metadata(
+            METADATA,
+            &serde_json::to_vec(&Catalog::from(current.stamp()))?,
+        )?;
         transaction.commit()?;
         retire_generations(&path, active);
         Ok(())
     } else {
-        ensure_current(archive, current, interrupted)
+        ensure_current(archive, current, &publication.rooms, interrupted)
     }
 }
 
@@ -465,7 +473,7 @@ fn write_operation(output: &mut impl Write, operation: &IndexOperation) -> Resul
 }
 
 fn delta_room(
-    source: &archive::storage::PublishedRead,
+    source: &PublishedSnapshot,
     path: &Path,
     reader: &xapian::Reader,
     spool: &mut impl Write,
@@ -521,12 +529,12 @@ pub struct Reader {
 
 impl Reader {
     pub fn open(root: &Path, account: Option<&str>) -> Result<Self> {
-        let snapshot = require_snapshot(root, account)?;
-        Self::open_snapshot(root, snapshot)
+        let stamp = require_stamp(root, account)?;
+        Self::open_stamp(root, stamp)
             .context("local index unavailable; run ./matrix-export index rebuild")
     }
 
-    fn open_snapshot(root: &Path, snapshot: PublishedArchive) -> Result<Self> {
+    fn open_stamp(root: &Path, stamp: PublishedStamp) -> Result<Self> {
         archive::verify_private_dir(root)?;
         let path = index_root(root);
         archive::verify_private_dir(&path)?;
@@ -553,10 +561,10 @@ impl Reader {
             let state = db.state(METADATA)?;
             let catalog: Catalog = serde_json::from_slice(&state.value)?;
             ensure!(
-                catalog.matches(&snapshot),
+                catalog.matches(&stamp),
                 "search index is stale, incompatible, or belongs to another archive"
             );
-            validated_source(root, &snapshot)?;
+            validated_source(root, &stamp)?;
             return Ok(Self {
                 db,
                 _lease: lease,

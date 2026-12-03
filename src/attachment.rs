@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::{
     Args, LocalArgs,
-    archive::{PublishedArchive, PublishedRoom, verify_private_dir},
+    archive::{PublishedRoom, PublishedSnapshot, verify_private_dir},
     auth::Auth,
     event::{Event, EventStatus, MessageContent, ReplacementDecision},
     matrix,
@@ -57,7 +57,7 @@ async fn run_with_auth(
         .canonicalize()
         .context("opening archive directory")?;
     verify_private_dir(&root)?;
-    let snapshot = PublishedArchive::load(&root, local.user.as_deref().map(|id| id.as_str()))?
+    let snapshot = PublishedSnapshot::load(&root, local.user.as_deref().map(|id| id.as_str()))?
         .context("no published Matrix archive")?;
     resolve_attachment(&snapshot, room, event)?;
     let directory = match directory {
@@ -72,10 +72,7 @@ async fn run_with_auth(
         !directory.starts_with(&root),
         "download directory must be outside the archive"
     );
-    let account = snapshot
-        .account
-        .parse()
-        .context("invalid archive account")?;
+    let account = snapshot.stamp().identity.account.clone();
     let args = Args {
         user: account,
         output: root.clone(),
@@ -86,10 +83,10 @@ async fn run_with_auth(
     };
     drop(snapshot);
     let auth = open_auth(&args).await?;
-    let current = PublishedArchive::load(&root, Some(args.user.as_str()))?
+    let current = PublishedSnapshot::load(&root, Some(args.user.as_str()))?
         .context("no published Matrix archive")?;
     let resolved = resolve_attachment(&current, room, event)?;
-    let source_homeserver = current.homeserver.clone();
+    let source_homeserver = current.stamp().identity.homeserver.clone();
     drop(current);
     let client = auth
         .connect()
@@ -120,16 +117,16 @@ async fn run_with_auth(
 }
 
 fn resolve_attachment(
-    snapshot: &PublishedArchive,
+    snapshot: &PublishedSnapshot,
     room: &RoomId,
     event: &EventId,
 ) -> Result<ResolvedMessage> {
     let room = snapshot
-        .rooms
-        .iter()
+        .rooms()?
+        .into_iter()
         .find(|entry| entry.room.id == room)
         .context("room is unavailable in the local archive")?;
-    let event = attachment_event(snapshot.reader(), room, event)?;
+    let event = attachment_event(snapshot, &room, event)?;
     ensure!(
         event.content().attachment(),
         "no attachment on this message"
@@ -153,7 +150,7 @@ impl ResolvedMessage {
 }
 
 fn attachment_event(
-    reader: &crate::archive::storage::PublishedRead,
+    reader: &PublishedSnapshot,
     room: &PublishedRoom,
     id: &EventId,
 ) -> Result<ResolvedMessage> {
@@ -389,7 +386,7 @@ mod tests {
             .unwrap()
             .unwrap();
             archive.commit_page(&run, &room.id, &[event], None).unwrap();
-            archive.publish(&run, None).unwrap().run_id
+            archive.publish(&run, None).unwrap().stamp.revision
         };
         let before = publish(
             &mut archive,
@@ -534,14 +531,13 @@ mod tests {
         };
         let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
         let apply = |archive: &mut Archive, events: &[Event]| {
-            let before = archive.published_snapshot().unwrap();
             let run = archive
                 .start(std::slice::from_ref(&room), false, None)
                 .unwrap();
             archive.commit_page(&run, &room.id, events, None).unwrap();
-            archive.publish(&run, None).unwrap();
+            let publication = archive.publish(&run, None).unwrap();
             let snapshot = archive.published_snapshot().unwrap().unwrap();
-            search::advance_to(archive, before.as_ref(), &snapshot, None).unwrap();
+            search::advance_to(archive, &publication, &snapshot, None).unwrap();
             snapshot
         };
         let snapshot = apply(
@@ -592,7 +588,7 @@ mod tests {
             ],
         );
         let assert_attachment =
-            |snapshot: &PublishedArchive, id: &EventId, selected: &str, name: &str| {
+            |snapshot: &PublishedSnapshot, id: &EventId, selected: &str, name: &str| {
                 let resolved = resolve_attachment(snapshot, &room.id, id).unwrap();
                 assert_eq!(resolved.event.event_id.as_str(), selected);
                 let content = resolved.content();

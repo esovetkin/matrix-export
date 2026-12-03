@@ -44,14 +44,16 @@ fn raw_message(id: &str, timestamp: i64, sender: &str) -> Value {
 }
 
 fn archive_summary(root: &Path) -> Value {
-    let snapshot = crate::archive::PublishedArchive::load(root, None)
+    let snapshot = crate::archive::PublishedSnapshot::load(root, None)
         .unwrap()
         .unwrap();
-    json!({"run_id":snapshot.run_id,"rooms":snapshot.rooms})
+    json!({"run_id":snapshot.stamp().revision,"rooms":snapshot.rooms().unwrap()})
 }
 
 fn room_events(root: &Path, room: &str) -> Vec<Value> {
-    let snapshot = crate::archive::storage::PublishedRead::open(root, None).unwrap();
+    let snapshot = crate::archive::PublishedSnapshot::load(root, None)
+        .unwrap()
+        .unwrap();
     let mut events = Vec::new();
     snapshot
         .visit_events(&matrix_sdk::ruma::RoomId::parse(room).unwrap(), |event| {
@@ -182,7 +184,7 @@ fn resumes_transactional_pages_and_retains_previous_publications() {
             None,
         )
         .unwrap();
-    assert_eq!(archive_summary(&root)["run_id"], run.id);
+    assert_eq!(archive_summary(&root)["run_id"], run.id.to_string());
     assert!(archive.publish(&fresh, None).unwrap().partial());
     assert_eq!(room_events(&root, "!group:example.test").len(), 1);
     let lines = room_events(&root, dm.as_str());
@@ -870,9 +872,9 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
             .commit_page(&original, &info.id, &[event], None)
             .unwrap();
     }
-    archive.publish(&original, None).unwrap();
+    let publication = archive.publish(&original, None).unwrap();
     let previous = archive.published_snapshot().unwrap().unwrap();
-    crate::search::advance_to(&archive, None, &previous, None).unwrap();
+    crate::search::advance_to(&archive, &publication, &previous, None).unwrap();
 
     let rescan = archive.start(&rooms, true, None).unwrap();
     let mut progress = archive.rooms(&rescan).unwrap().into_iter();
@@ -953,7 +955,7 @@ async fn full_rescan_retains_history_only_for_failed_rooms() {
     assert_eq!(manifest.rooms[3].messages, 1);
 
     let current = archive.published_snapshot().unwrap().unwrap();
-    crate::search::advance_to(&archive, Some(&previous), &current, None).unwrap();
+    crate::search::advance_to(&archive, &manifest, &current, None).unwrap();
     let index = crate::search::Reader::open(&root, Some(USER)).unwrap();
     let original = event_id!("$original");
     assert_eq!(
@@ -1265,9 +1267,9 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         archive
             .commit_page(&baseline, &b.id, &[message(&b, "$b1", 2)], None)
             .unwrap();
-        archive.publish(&baseline, None).unwrap();
+        let publication = archive.publish(&baseline, None).unwrap();
         let original = archive.published_snapshot().unwrap().unwrap();
-        search::advance_to(&archive, None, &original, None).unwrap();
+        search::advance_to(&archive, &publication, &original, None).unwrap();
         let b_events = room_events(&root, b.id.as_str());
 
         if resume_old_run {
@@ -1345,10 +1347,11 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         archive
             .commit_page(&fallback, &a.id, &[message(&a, "$a1", 1)], None)
             .unwrap();
-        assert!(archive.publish(&fallback, None).unwrap().partial());
+        let publication = archive.publish(&fallback, None).unwrap();
+        assert!(publication.partial());
         let refreshed_snapshot = archive.published_snapshot().unwrap().unwrap();
-        search::advance_to(&archive, Some(&original), &refreshed_snapshot, None).unwrap();
-        archive.collect_after_index(&refreshed_snapshot).unwrap();
+        search::advance_to(&archive, &publication, &refreshed_snapshot, None).unwrap();
+        archive.collect_after_index().unwrap();
         let refreshed_manifest = archive_summary(&root);
         let archived_b = summary(&refreshed_manifest, b.id.as_str());
         assert_eq!(archived_b["status"], "partial");
@@ -1387,14 +1390,14 @@ async fn fresh_inventory_omissions_preserve_history_after_later_cleanup() {
         archive
             .room_error(&next, &b.id, "Matrix HTTP 404 (M_NOT_FOUND)")
             .unwrap();
-        archive.publish(&next, None).unwrap();
+        let publication = archive.publish(&next, None).unwrap();
         let current = archive.published_snapshot().unwrap().unwrap();
-        search::advance_to(&archive, Some(&refreshed_snapshot), &current, None).unwrap();
-        archive.collect_after_index(&current).unwrap();
+        search::advance_to(&archive, &publication, &current, None).unwrap();
+        archive.collect_after_index().unwrap();
 
         assert!(
             !root
-                .join(format!("snapshots/{}.json", original.run_id))
+                .join(format!("snapshots/{}.json", original.stamp().revision))
                 .exists()
         );
         assert_eq!(room_events(&root, b.id.as_str()), b_events);

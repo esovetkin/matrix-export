@@ -31,19 +31,21 @@ fn message(room: &RoomInfo, id: &str, timestamp: i64) -> Event {
     .unwrap()
 }
 
-fn finish(archive: &mut Archive, run: &Run) -> PublishedArchive {
-    let before = archive.published_snapshot().unwrap();
-    archive.publish(run, None).unwrap();
-    let after = archive.published_snapshot().unwrap().unwrap();
-    search::advance_to(archive, before.as_ref(), &after, None).unwrap();
-    archive.collect_after_index(&after).unwrap();
-    after
+fn finish(archive: &mut Archive, run: &Run) -> PublishedSnapshot {
+    finish_publication(archive, run).1
 }
 
-fn event_values(snapshot: &PublishedArchive, room: &RoomInfo) -> Vec<serde_json::Value> {
+fn finish_publication(archive: &mut Archive, run: &Run) -> (Publication, PublishedSnapshot) {
+    let publication = archive.publish(run, None).unwrap();
+    let after = archive.published_snapshot().unwrap().unwrap();
+    search::advance_to(archive, &publication, &after, None).unwrap();
+    archive.collect_after_index().unwrap();
+    (publication, after)
+}
+
+fn event_values(snapshot: &PublishedSnapshot, room: &RoomInfo) -> Vec<serde_json::Value> {
     let mut values = Vec::new();
     snapshot
-        .reader()
         .visit_events(&room.id, |event| {
             values.push(serde_json::to_value(event)?);
             Ok(())
@@ -83,7 +85,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
             )
             .unwrap();
         archive.commit_page(&run, &room.id, &[], None).unwrap();
-        assert!(first.same_source(&finish(&mut archive, &run)));
+        assert_eq!(first.stamp(), finish(&mut archive, &run).stamp());
         assert_eq!(
             archive.published_token().unwrap().as_deref(),
             Some(token.as_str())
@@ -99,25 +101,25 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         .unwrap();
     archive.commit_page(&run, &room.id, &[], None).unwrap();
     let next = finish(&mut archive, &run);
-    assert_ne!(first.run_id, next.run_id);
+    assert_ne!(first.stamp().revision, next.stamp().revision);
     assert_eq!(event_values(&first, &room), event_values(&next, &room));
     let run = archive
         .start(std::slice::from_ref(&room), true, None)
         .unwrap();
     archive.commit_page(&run, &room.id, &events, None).unwrap();
-    assert!(next.same_source(&finish(&mut archive, &run)));
+    assert_eq!(next.stamp(), finish(&mut archive, &run).stamp());
     let run = archive
         .start(std::slice::from_ref(&room), false, None)
         .unwrap();
     archive
         .commit_page(&run, &room.id, &[message(&room, "$later", 500)], None)
         .unwrap();
-    archive.publish(&run, None).unwrap();
+    let publication = archive.publish(&run, None).unwrap();
     let current = archive.published_snapshot().unwrap().unwrap();
     assert!(
         search::advance_to(
             &archive,
-            Some(&next),
+            &publication,
             &current,
             Some(&AtomicBool::new(true))
         )
@@ -225,14 +227,14 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
                 .unwrap();
             assert_eq!(staged, if full_scan { 1 + count } else { count });
             assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
-            let snapshot = finish(&mut archive, &run);
-            assert!(initial.same_source(&snapshot));
+            let (publication, snapshot) = finish_publication(&mut archive, &run);
+            assert_eq!(initial.stamp(), snapshot.stamp());
             assert_eq!(
                 event_values(&initial, &room),
                 event_values(&snapshot, &room)
             );
-            assert!(archive.changed_rooms().is_empty());
-            assert!(archive.event_rooms().is_empty());
+            assert!(publication.changed_rooms.is_empty());
+            assert!(publication.event_rooms.is_empty());
             assert_eq!(stored_record(&archive), baseline);
             assert_eq!(
                 archive.published_token().unwrap().as_deref(),
@@ -255,9 +257,10 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
         archive
             .commit_page(&run, &room.id, &events(Some(count)), None)
             .unwrap();
-        assert!(initial.same_source(&finish(&mut archive, &run)));
+        let (publication, snapshot) = finish_publication(&mut archive, &run);
+        assert_eq!(initial.stamp(), snapshot.stamp());
         assert_eq!(stored_record(&archive), reordered);
-        assert!(archive.event_rooms().is_empty());
+        assert!(publication.event_rooms.is_empty());
         assert_eq!(
             search::Reader::open(&root, None).unwrap().revision,
             index_revision
@@ -269,9 +272,9 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
         archive
             .commit_page(&run, &room.id, &[changed], None)
             .unwrap();
-        let updated = finish(&mut archive, &run);
-        assert_ne!(updated.run_id, initial.run_id);
-        assert_eq!(archive.event_rooms(), &[room.id.to_string()]);
+        let (publication, updated) = finish_publication(&mut archive, &run);
+        assert_ne!(updated.stamp().revision, initial.stamp().revision);
+        assert_eq!(publication.event_rooms, vec![room.id.clone()]);
         assert_eq!(
             search::Reader::open(&root, None)
                 .unwrap()
@@ -405,7 +408,6 @@ fn check_resumed_export_redactions(fresh: bool) {
     let published = finish(&mut archive, &resumed);
     assert_eq!(archive.published_token().unwrap().as_deref(), Some("s2"));
     published
-        .reader()
         .visit_events(&room.id, |event| {
             assert_eq!(event.status, EventStatus::Redacted);
             assert_eq!(event.raw["content"], json!({}));
@@ -460,7 +462,7 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
         )
         .unwrap();
     let initial = finish(&mut archive, &run);
-    assert_eq!(initial.rooms[0].undecryptable, 1);
+    assert_eq!(initial.rooms().unwrap()[0].undecryptable, 1);
     let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
     assert_eq!(
         reader
@@ -502,11 +504,11 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
             .unwrap()
     );
     let mixed = finish(&mut archive, &run);
-    assert_eq!(mixed.rooms[0].status, "partial");
-    assert!(mixed.rooms[0].error.is_none());
-    assert_eq!(mixed.rooms[0].events, 4);
-    assert_eq!(mixed.rooms[0].undecryptable, 1);
-    mixed.reader().validate_all().unwrap();
+    assert_eq!(mixed.rooms().unwrap()[0].status, "partial");
+    assert!(mixed.rooms().unwrap()[0].error.is_none());
+    assert_eq!(mixed.rooms().unwrap()[0].events, 4);
+    assert_eq!(mixed.rooms().unwrap()[0].undecryptable, 1);
+    mixed.validate_all().unwrap();
     let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
     for (id, status, body) in [
         ("$retained", EventStatus::Readable, "$retained"),
@@ -515,7 +517,7 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
         ("$new-locked", EventStatus::Undecryptable, ""),
     ] {
         let id = matrix_sdk::ruma::EventId::parse(id).unwrap();
-        let stored = mixed.reader().event(&room.id, &id).unwrap().unwrap();
+        let stored = mixed.event(&room.id, &id).unwrap().unwrap();
         assert_eq!(stored.status, status);
         if status == EventStatus::Readable {
             assert_eq!(stored.raw["content"]["body"], body);
@@ -527,7 +529,7 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
         assert_eq!(indexed.body, body);
     }
     let omitted = matrix_sdk::ruma::event_id!("$omitted");
-    assert!(mixed.reader().event(&room.id, omitted).unwrap().is_none());
+    assert!(mixed.event(&room.id, omitted).unwrap().is_none());
     assert!(reader.message(&room.id, omitted).unwrap().is_none());
     drop(reader);
 
@@ -545,7 +547,7 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
             None,
         )
         .unwrap();
-    assert!(mixed.same_source(&finish(&mut archive, &run)));
+    assert_eq!(mixed.stamp(), finish(&mut archive, &run).stamp());
 
     let run = archive.start(rooms, true, None).unwrap();
     archive
@@ -557,9 +559,9 @@ fn full_rescan_preserves_best_known_representation_of_returned_events() {
         )
         .unwrap();
     let complete = finish(&mut archive, &run);
-    assert_eq!(complete.rooms[0].status, "complete");
-    assert_eq!(complete.rooms[0].events, 2);
-    assert_eq!(complete.rooms[0].undecryptable, 0);
+    assert_eq!(complete.rooms().unwrap()[0].status, "complete");
+    assert_eq!(complete.rooms().unwrap()[0].events, 2);
+    assert_eq!(complete.rooms().unwrap()[0].undecryptable, 0);
     let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
     for id in ["$retained", "$recovered"] {
         let indexed = reader
@@ -614,14 +616,10 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
             .unwrap();
         assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
         let increased = finish(&mut archive, &run);
-        assert_ne!(initial.run_id, increased.run_id);
-        assert_eq!(increased.rooms[0].events, 3);
-        assert_eq!(increased.rooms[0].status, "complete");
-        let stored = increased
-            .reader()
-            .event(&room.id, root_id)
-            .unwrap()
-            .unwrap();
+        assert_ne!(initial.stamp().revision, increased.stamp().revision);
+        assert_eq!(increased.rooms().unwrap()[0].events, 3);
+        assert_eq!(increased.rooms().unwrap()[0].status, "complete");
+        let stored = increased.event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
         assert_eq!(stored.thread_count, Some(2));
         assert_eq!(stored.raw["content"]["body"], "$root");
@@ -642,15 +640,14 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
         archive.commit_page(&run, &room.id, &events, None).unwrap();
         assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
         let decreased = finish(&mut archive, &run);
-        assert_ne!(increased.run_id, decreased.run_id);
-        assert_eq!(decreased.rooms[0].status, "complete");
-        assert_eq!(decreased.rooms[0].undecryptable, 0);
-        assert_eq!(decreased.rooms[0].events, if full_scan { 2 } else { 3 });
-        let stored = decreased
-            .reader()
-            .event(&room.id, root_id)
-            .unwrap()
-            .unwrap();
+        assert_ne!(increased.stamp().revision, decreased.stamp().revision);
+        assert_eq!(decreased.rooms().unwrap()[0].status, "complete");
+        assert_eq!(decreased.rooms().unwrap()[0].undecryptable, 0);
+        assert_eq!(
+            decreased.rooms().unwrap()[0].events,
+            if full_scan { 2 } else { 3 }
+        );
+        let stored = decreased.event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
         assert_eq!(stored.thread_count, Some(1));
         assert_eq!(stored.raw["content"]["body"], "$root");
@@ -668,7 +665,7 @@ fn rescans_use_latest_thread_count_without_losing_decrypted_content() {
             .commit_page(&run, &room.id, &[no_count, reply("$one", 2)], None)
             .unwrap();
         assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
-        assert!(decreased.same_source(&finish(&mut archive, &run)));
+        assert_eq!(decreased.stamp(), finish(&mut archive, &run).stamp());
     }
 }
 
@@ -746,10 +743,13 @@ async fn exhausted_empty_thread_reconciles_historical_count_across_rescans() {
             let run = archive.start(rooms, full_scan, None).unwrap();
             assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
             let snapshot = finish(&mut archive, &run);
-            assert_eq!(snapshot.rooms[0].status, "complete");
-            assert!(snapshot.rooms[0].error.is_none());
-            assert_eq!(snapshot.rooms[0].events, if full_scan { 2 } else { 3 });
-            let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+            assert_eq!(snapshot.rooms().unwrap()[0].status, "complete");
+            assert!(snapshot.rooms().unwrap()[0].error.is_none());
+            assert_eq!(
+                snapshot.rooms().unwrap()[0].events,
+                if full_scan { 2 } else { 3 }
+            );
+            let stored = snapshot.event(&room.id, root_id).unwrap().unwrap();
             assert_eq!(stored.thread_count, Some(0));
             assert_eq!(stored.raw["content"]["body"], "$root");
             let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
@@ -758,13 +758,7 @@ async fn exhausted_empty_thread_reconciles_historical_count_across_rescans() {
                 "$root"
             );
             if full_scan {
-                assert!(
-                    snapshot
-                        .reader()
-                        .event(&room.id, reply_id)
-                        .unwrap()
-                        .is_none()
-                );
+                assert!(snapshot.event(&room.id, reply_id).unwrap().is_none());
                 assert!(reader.message(&room.id, reply_id).unwrap().is_none());
             } else {
                 let indexed = reader.message(&room.id, reply_id).unwrap().unwrap();
@@ -772,9 +766,9 @@ async fn exhausted_empty_thread_reconciles_historical_count_across_rescans() {
                 assert!(indexed.body.is_empty());
             }
             if let Some(revision) = revision {
-                assert_eq!(snapshot.run_id, revision);
+                assert_eq!(snapshot.stamp().revision, revision);
             }
-            revision = Some(snapshot.run_id);
+            revision = Some(snapshot.stamp().revision);
         }
     }
 }
@@ -871,16 +865,16 @@ async fn empty_thread_backfill_does_not_override_current_count_or_incomplete_sca
         .unwrap();
         assert_eq!(archive.missing_threads(&run, &room.id).unwrap(), [root_id]);
         let snapshot = finish(&mut archive, &run);
-        assert_eq!(snapshot.rooms[0].status, "partial");
+        assert_eq!(snapshot.rooms().unwrap()[0].status, "partial");
         assert_eq!(
-            snapshot.rooms[0].error.as_deref(),
+            snapshot.rooms().unwrap()[0].error.as_deref(),
             Some(if outcome == "cycle" {
                 "homeserver repeated a thread cursor"
             } else {
                 "homeserver advertised additional thread replies it did not return"
             })
         );
-        let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+        let stored = snapshot.event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.thread_count, Some(count));
     }
 }
@@ -928,12 +922,12 @@ fn thread_count_updates_survive_multiple_pending_representations() {
         .unwrap();
     assert!(archive.missing_threads(&run, &room.id).unwrap().is_empty());
     let snapshot = finish(&mut archive, &run);
-    let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+    let stored = snapshot.event(&room.id, root_id).unwrap().unwrap();
     assert_eq!(stored.status, EventStatus::Readable);
     assert_eq!(stored.raw["content"]["body"], "$root");
     assert_eq!(stored.thread_count, Some(0));
     assert!(stored.raw.pointer("/unsigned/m.relations").is_none());
-    assert_eq!(snapshot.rooms[0].status, "complete");
+    assert_eq!(snapshot.rooms().unwrap()[0].status, "complete");
 }
 
 #[test]
@@ -983,7 +977,7 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
             )
             .unwrap();
         let initial = finish(&mut archive, &run);
-        let stored = initial.reader().event(&room.id, root_id).unwrap().unwrap();
+        let stored = initial.event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.thread_count, Some(2));
         assert!(stored.raw.pointer(bundle_path).is_none());
         assert_eq!(stored.raw["unsigned"]["age"], 42);
@@ -1013,12 +1007,12 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
                 .unwrap();
         }
         let snapshot = finish(&mut archive, &run);
-        assert_eq!(snapshot.rooms[0].undecryptable, 0);
+        assert_eq!(snapshot.rooms().unwrap()[0].undecryptable, 0);
         assert_eq!(
-            snapshot.rooms[0].status,
+            snapshot.rooms().unwrap()[0].status,
             if observe_root { "complete" } else { "partial" }
         );
-        let stored = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+        let stored = snapshot.event(&room.id, root_id).unwrap().unwrap();
         assert_eq!(stored.status, EventStatus::Readable);
         assert_eq!(stored.raw["content"]["body"], "$root");
         assert_eq!(stored.thread_count, Some(if observe_root { 1 } else { 2 }));
@@ -1033,27 +1027,17 @@ fn redacting_bundled_thread_replies_drops_embedded_bodies() {
             "$root"
         );
         if full_scan && observe_root {
-            assert!(
-                snapshot
-                    .reader()
-                    .event(&room.id, removed_id)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(snapshot.event(&room.id, removed_id).unwrap().is_none());
             assert!(reader.message(&room.id, removed_id).unwrap().is_none());
         } else {
-            let removed = snapshot
-                .reader()
-                .event(&room.id, removed_id)
-                .unwrap()
-                .unwrap();
+            let removed = snapshot.event(&room.id, removed_id).unwrap().unwrap();
             assert_eq!(removed.status, EventStatus::Redacted);
             assert_eq!(removed.raw["content"], json!({}));
             let indexed = reader.message(&room.id, removed_id).unwrap().unwrap();
             assert_eq!(indexed.status, EventStatus::Redacted);
             assert!(indexed.body.is_empty());
         }
-        snapshot.reader().validate_all().unwrap();
+        snapshot.validate_all().unwrap();
     }
 }
 
@@ -1095,12 +1079,7 @@ fn sync_timeline_and_replayed_pages_keep_only_valid_thread_counts() {
     let id = matrix_sdk::ruma::event_id!("$root");
     let bundle = "/unsigned/m.relations/m.thread";
     assert_eq!(
-        initial
-            .reader()
-            .event(&room.id, id)
-            .unwrap()
-            .unwrap()
-            .thread_count,
+        initial.event(&room.id, id).unwrap().unwrap().thread_count,
         Some(0)
     );
     let run = archive.start(rooms, false, None).unwrap();
@@ -1112,7 +1091,7 @@ fn sync_timeline_and_replayed_pages_keep_only_valid_thread_counts() {
             None,
         )
         .unwrap();
-    assert!(initial.same_source(&finish(&mut archive, &run)));
+    assert_eq!(initial.stamp(), finish(&mut archive, &run).stamp());
 
     let run = archive.start(rooms, false, None).unwrap();
     let mut invalid = parent(json!(-1), "invalid aggregate body");
@@ -1123,7 +1102,6 @@ fn sync_timeline_and_replayed_pages_keep_only_valid_thread_counts() {
         .unwrap();
     let snapshot = finish(&mut archive, &run);
     let stored = snapshot
-        .reader()
         .event(&room.id, matrix_sdk::ruma::event_id!("$invalid"))
         .unwrap()
         .unwrap();
@@ -1158,13 +1136,12 @@ fn full_rescans_preserve_known_redactions() {
         .unwrap();
     let snapshot = finish(&mut archive, &run);
 
-    let check_redacted = |snapshot: &PublishedArchive| {
+    let check_redacted = |snapshot: &PublishedSnapshot| {
         let reader = search::Reader::open(root, Some(ACCOUNT)).unwrap();
         let indexed = reader.message(&room.id, &target.event_id).unwrap().unwrap();
         assert_eq!(indexed.status, EventStatus::Redacted);
         assert!(indexed.body.is_empty());
         snapshot
-            .reader()
             .visit_events(&room.id, |event| {
                 if event.event_id == target.event_id {
                     assert_eq!(event.status, EventStatus::Redacted);
@@ -1183,7 +1160,7 @@ fn full_rescans_preserve_known_redactions() {
             .commit_page(&run, &room.id, std::slice::from_ref(event), None)
             .unwrap();
         let snapshot = finish(&mut archive, &run);
-        assert_eq!(snapshot.rooms[0].events, 1);
+        assert_eq!(snapshot.rooms().unwrap()[0].events, 1);
         if event.event_id == target.event_id {
             check_redacted(&snapshot);
         } else {
@@ -1218,7 +1195,7 @@ fn full_rescans_preserve_events_received_as_redacted() {
         .commit_page(&run, &room.id, &redacted, None)
         .unwrap();
     finish(&mut archive, &run);
-    let check_redacted = |snapshot: &PublishedArchive| {
+    let check_redacted = |snapshot: &PublishedSnapshot| {
         let reader = search::Reader::open(&root, Some(ACCOUNT)).unwrap();
         for target in &targets {
             let indexed = reader.message(&room.id, &target.event_id).unwrap().unwrap();
@@ -1226,7 +1203,6 @@ fn full_rescans_preserve_events_received_as_redacted() {
             assert!(indexed.body.is_empty());
         }
         snapshot
-            .reader()
             .visit_events(&room.id, |event| {
                 assert_eq!(event.status, EventStatus::Redacted);
                 assert_eq!(event.raw["content"], json!({}));
@@ -1247,7 +1223,7 @@ fn full_rescans_preserve_events_received_as_redacted() {
         let run = archive.start(rooms, true, None).unwrap();
         archive.commit_page(&run, &room.id, events, None).unwrap();
         let snapshot = finish(&mut archive, &run);
-        assert_eq!(snapshot.rooms[0].events as usize, events.len());
+        assert_eq!(snapshot.rooms().unwrap()[0].events as usize, events.len());
         if !events.is_empty() {
             check_redacted(&snapshot);
         }
@@ -1275,7 +1251,12 @@ fn compact_preserves_pending_and_published_history() {
         .commit_page(&run, &room.id, &[message(&room, "$committed", 2)], None)
         .unwrap();
     archive.publish(&run, None).unwrap();
-    let revision = archive.published_snapshot().unwrap().unwrap().run_id;
+    let revision = archive
+        .published_snapshot()
+        .unwrap()
+        .unwrap()
+        .stamp()
+        .revision;
     assert!(search::Reader::open(&root, None).is_err());
     let pending = archive
         .start(std::slice::from_ref(&room), false, None)
@@ -1294,7 +1275,12 @@ fn compact_preserves_pending_and_published_history() {
     assert!(search::Reader::open(&root, None).is_err());
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
     assert_eq!(
-        archive.published_snapshot().unwrap().unwrap().run_id,
+        archive
+            .published_snapshot()
+            .unwrap()
+            .unwrap()
+            .stamp()
+            .revision,
         revision
     );
     let run = archive
@@ -1306,7 +1292,7 @@ fn compact_preserves_pending_and_published_history() {
         Some("cursor")
     );
     archive.commit_page(&run, &room.id, &[], None).unwrap();
-    assert_eq!(finish(&mut archive, &run).rooms[0].events, 3);
+    assert_eq!(finish(&mut archive, &run).rooms().unwrap()[0].events, 3);
 }
 
 #[test]
@@ -1344,7 +1330,11 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
     ] {
         let snapshot = archive.published_snapshot().unwrap().unwrap();
         let selection = select_rooms(
-            snapshot.rooms.into_iter().map(|entry| entry.room),
+            snapshot
+                .rooms()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.room),
             reported,
             full,
         )
@@ -1367,8 +1357,8 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
             !room.info.membership.accessible() && !room.check_history && room.error.is_none()
         }));
         let published = finish(&mut archive, &run);
-        let retained = published
-            .rooms
+        let summaries = published.rooms().unwrap();
+        let retained = summaries
             .iter()
             .find(|entry| entry.room.id == joined.id)
             .unwrap();
@@ -1377,8 +1367,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
         assert_eq!(retained.status, "skipped");
         assert_eq!(retained.events, 1);
         assert_eq!(event_values(&published, &joined), original_events);
-        let unseen = published
-            .rooms
+        let unseen = summaries
             .iter()
             .find(|entry| entry.room.id == new_invite.id)
             .unwrap();
@@ -1400,7 +1389,7 @@ fn invited_rooms_keep_archived_history_after_cleanup() {
     }
     assert!(
         !root
-            .join(format!("snapshots/{}.json", before.run_id))
+            .join(format!("snapshots/{}.json", before.stamp().revision))
             .exists()
     );
 }
@@ -1432,7 +1421,7 @@ fn synthetic_archive_benchmark() {
         let initial = archive.published_snapshot().unwrap().unwrap();
         let publication_elapsed = start.elapsed();
         let start = Instant::now();
-        search::ensure_current(&archive, &initial, None).unwrap();
+        search::ensure_current(&archive, &initial, &initial.rooms().unwrap(), None).unwrap();
         let rebuild_elapsed = start.elapsed();
         let start = Instant::now();
         let run = archive
@@ -1440,7 +1429,7 @@ fn synthetic_archive_benchmark() {
             .unwrap();
         archive.commit_page(&run, &room.id, &[], None).unwrap();
         let stable = finish(&mut archive, &run);
-        assert_eq!(stable.run_id, initial.run_id);
+        assert_eq!(stable.stamp().revision, initial.stamp().revision);
         let no_change = start.elapsed();
         let start = Instant::now();
         let run = archive
@@ -1450,7 +1439,7 @@ fn synthetic_archive_benchmark() {
             .commit_page(&run, &room.id, &[message(&room, "$addition", count)], None)
             .unwrap();
         let added = finish(&mut archive, &run);
-        assert_eq!(added.rooms[0].events, count as u64 + 1);
+        assert_eq!(added.rooms().unwrap()[0].events, count as u64 + 1);
         let addition = start.elapsed();
         let start = Instant::now();
         room.name = Some("Renamed benchmark".into());
@@ -1459,7 +1448,7 @@ fn synthetic_archive_benchmark() {
             .unwrap();
         archive.commit_page(&run, &room.id, &[], None).unwrap();
         let renamed = finish(&mut archive, &run);
-        assert_ne!(renamed.run_id, added.run_id);
+        assert_ne!(renamed.stamp().revision, added.stamp().revision);
         let metadata = start.elapsed();
         let start = Instant::now();
         let redaction = || {
@@ -1495,7 +1484,7 @@ fn synthetic_archive_benchmark() {
             )
             .unwrap();
         let rescanned = finish(&mut archive, &run);
-        assert_eq!(rescanned.run_id, redacted.run_id);
+        assert_eq!(rescanned.stamp().revision, redacted.stamp().revision);
         let full_scan = start.elapsed();
 
         let start = Instant::now();
@@ -1522,7 +1511,7 @@ fn synthetic_archive_benchmark() {
         drop(redacted);
         drop(rescanned);
         drop(archive);
-        let db = storage::open(&root, true).unwrap();
+        let db = storage::open_writer(&root, None, None).unwrap();
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         let db_bytes = std::fs::metadata(root.join(storage::FILE)).unwrap().len();
         let index_bytes = std::fs::read_dir(root.join("search"))
@@ -1584,10 +1573,20 @@ fn incremental_write_amplification_is_delta_bounded() {
     assert!(redacted < 1024 * 1024);
     let mut full = events;
     full.extend([addition, redaction]);
-    let revision = archive.published_snapshot().unwrap().unwrap().run_id;
+    let revision = archive
+        .published_snapshot()
+        .unwrap()
+        .unwrap()
+        .stamp()
+        .revision;
     let rescan = measure(&mut archive, &room, &full, true);
     assert_eq!(
-        archive.published_snapshot().unwrap().unwrap().run_id,
+        archive
+            .published_snapshot()
+            .unwrap()
+            .unwrap()
+            .stamp()
+            .revision,
         revision
     );
     eprintln!(
@@ -1677,7 +1676,6 @@ fn sql_merge_matches_domain_policy_for_pending_and_published_events() {
             archive.publish(&run, None).unwrap();
             let snapshot = archive.published_snapshot().unwrap().unwrap();
             let actual = snapshot
-                .reader()
                 .event(&room.id, matrix_sdk::ruma::event_id!("$root"))
                 .unwrap()
                 .unwrap();
@@ -1791,11 +1789,11 @@ fn v6_upgrade_preserves_pending_observations_and_removes_legacy_bundles() {
     )
     .unwrap();
     drop(raw);
-    assert!(storage::open(&root, false).is_err());
+    assert!(storage::open_read(&root).is_err());
     search::rebuild_local(&root, Some(ACCOUNT)).unwrap();
     let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
     let snapshot = archive.published_snapshot().unwrap().unwrap();
-    let published = snapshot.reader().event(&room.id, root_id).unwrap().unwrap();
+    let published = snapshot.event(&room.id, root_id).unwrap().unwrap();
     assert_eq!(published.thread_count, Some(1));
     assert!(!published.raw.to_string().contains("obsolete body"));
     let resumed = archive.start(rooms, false, None).unwrap();
@@ -1823,7 +1821,6 @@ fn v6_upgrade_preserves_pending_observations_and_removes_legacy_bundles() {
     let snapshot = finish(&mut archive, &resumed);
     assert_eq!(
         snapshot
-            .reader()
             .event(&room.id, root_id)
             .unwrap()
             .unwrap()
@@ -1832,7 +1829,6 @@ fn v6_upgrade_preserves_pending_observations_and_removes_legacy_bundles() {
     );
     assert_eq!(
         snapshot
-            .reader()
             .event(&room.id, matrix_sdk::ruma::event_id!("$reply"))
             .unwrap()
             .unwrap()
@@ -1843,5 +1839,160 @@ fn v6_upgrade_preserves_pending_observations_and_removes_legacy_bundles() {
         archive.published_token().unwrap().as_deref(),
         Some("after-upgrade")
     );
-    snapshot.reader().validate_all().unwrap();
+    snapshot.validate_all().unwrap();
+}
+
+#[test]
+fn stamp_inspection_does_not_load_room_or_event_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let room = info("!identity:example.test");
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+
+    let (identity, revision) = ArchiveIdentity::inspect(&root, Some(ACCOUNT)).unwrap();
+    assert_eq!(identity.account.as_str(), ACCOUNT);
+    assert_eq!(identity.homeserver, SERVER);
+    assert_eq!(revision, None);
+    assert!(PublishedStamp::load(&root, None).unwrap().is_none());
+    assert!(archive.published_snapshot().unwrap().is_none());
+
+    let run = archive
+        .start(std::slice::from_ref(&room), false, None)
+        .unwrap();
+    archive
+        .commit_page(&run, &room.id, &[message(&room, "$one", 1)], None)
+        .unwrap();
+    let (publication, snapshot) = finish_publication(&mut archive, &run);
+    assert_eq!(publication.stamp.identity, identity);
+    assert_eq!(publication.stamp.revision, run.id);
+    drop(snapshot);
+
+    archive
+        .db
+        .execute("UPDATE rooms SET info='{}'", [])
+        .unwrap();
+    archive
+        .db
+        .execute("UPDATE events SET record='{}'", [])
+        .unwrap();
+    let stamp = PublishedStamp::load(&root, Some(ACCOUNT)).unwrap().unwrap();
+    assert_eq!(stamp, publication.stamp);
+    assert!(PublishedStamp::load(&root, Some("@bob:example.test")).is_err());
+
+    let snapshot = PublishedSnapshot::load(&root, None).unwrap().unwrap();
+    assert_eq!(snapshot.stamp(), &stamp);
+    assert!(snapshot.rooms().is_err());
+    assert!(
+        snapshot
+            .event(&room.id, matrix_sdk::ruma::event_id!("$one"))
+            .is_err()
+    );
+    drop(snapshot);
+
+    let reader = search::Reader::open(&root, None).unwrap();
+    assert!(
+        reader
+            .message(&room.id, matrix_sdk::ruma::event_id!("$one"))
+            .unwrap()
+            .is_some()
+    );
+    let busy: i64 = archive
+        .db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+}
+
+#[test]
+fn publication_results_distinguish_metadata_changes_events_and_deletions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut rooms = [info("!a:example.test"), info("!b:example.test")];
+    let a = rooms[0].id.clone();
+    let b = rooms[1].id.clone();
+    let mut archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
+    let run = archive.start(&rooms, false, None).unwrap();
+    for room in &rooms {
+        archive
+            .commit_page(&run, &room.id, &[message(room, "$one", 1)], None)
+            .unwrap();
+    }
+    let (initial, old_snapshot) = finish_publication(&mut archive, &run);
+    assert_eq!(initial.previous_revision, None);
+    assert_eq!(initial.stamp.revision, run.id);
+    assert_eq!(initial.changed_rooms, [a.clone(), b.clone()]);
+    assert_eq!(initial.event_rooms, initial.changed_rooms);
+    assert_eq!(initial.rooms, old_snapshot.rooms().unwrap());
+    assert!(!initial.partial());
+    let first_index = search::Reader::open(&root, None).unwrap().revision;
+    let run = archive.start(&rooms, false, None).unwrap();
+    for room in &rooms {
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+    }
+    let (unchanged, snapshot) = finish_publication(&mut archive, &run);
+    assert_eq!(unchanged.previous_stamp().as_ref(), Some(&initial.stamp));
+    assert_eq!(unchanged.stamp, initial.stamp);
+    assert!(unchanged.changed_rooms.is_empty() && unchanged.event_rooms.is_empty());
+    assert_eq!(
+        first_index,
+        search::Reader::open(&root, None).unwrap().revision
+    );
+    drop(snapshot);
+
+    rooms[0].name = Some("Renamed".into());
+    let run = archive.start(&rooms, false, None).unwrap();
+    for room in &rooms {
+        archive.commit_page(&run, &room.id, &[], None).unwrap();
+    }
+    let metadata = archive.publish(&run, None).unwrap();
+    let current = archive.published_snapshot().unwrap().unwrap();
+    assert_eq!(metadata.previous_revision, Some(initial.stamp.revision));
+    assert_eq!(metadata.stamp.revision, run.id);
+    assert_eq!(metadata.changed_rooms.as_slice(), std::slice::from_ref(&a));
+    assert!(metadata.event_rooms.is_empty());
+    assert!(search::advance_to(&archive, &initial, &current, None).is_err());
+    search::advance_to(&archive, &metadata, &current, None).unwrap();
+    let reader = search::Reader::open(&root, None).unwrap();
+    assert!(reader.revision.same_generation(first_index));
+    assert_eq!(
+        reader
+            .rooms()
+            .unwrap()
+            .iter()
+            .find(|room| room.info.id == a)
+            .unwrap()
+            .label(),
+        "Renamed"
+    );
+    assert_eq!(old_snapshot.rooms().unwrap(), initial.rooms);
+    assert_eq!(current.rooms().unwrap(), metadata.rooms);
+    drop(current);
+
+    let run = archive.start(&rooms, true, None).unwrap();
+    archive.commit_page(&run, &a, &[], None).unwrap();
+    archive
+        .commit_page(&run, &b, &[message(&rooms[1], "$one", 1)], None)
+        .unwrap();
+    let (deleted, current) = finish_publication(&mut archive, &run);
+    assert_eq!(deleted.previous_stamp().as_ref(), Some(&metadata.stamp));
+    assert_eq!(deleted.changed_rooms.as_slice(), std::slice::from_ref(&a));
+    assert_eq!(deleted.event_rooms.as_slice(), std::slice::from_ref(&a));
+    let id = matrix_sdk::ruma::event_id!("$one");
+    assert!(current.event(&a, id).unwrap().is_none());
+    assert!(old_snapshot.event(&a, id).unwrap().is_some());
+    assert!(current.event(&b, id).unwrap().is_some());
+    let delta = search::Reader::open(&root, None).unwrap();
+    assert!(delta.message(&a, id).unwrap().is_none());
+    assert!(delta.message(&b, id).unwrap().is_some());
+    assert!(search::advance_to(&archive, &metadata, &old_snapshot, None).is_err());
+    drop(archive);
+    search::rebuild_local(&root, None).unwrap();
+    let rebuilt = search::Reader::open(&root, None).unwrap();
+    assert_eq!(delta.rooms().unwrap(), rebuilt.rooms().unwrap());
+    for room in [&a, &b] {
+        assert_eq!(
+            delta.timeline(room, None, None).unwrap(),
+            rebuilt.timeline(room, None, None).unwrap()
+        );
+    }
 }

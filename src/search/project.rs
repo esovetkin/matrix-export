@@ -191,7 +191,7 @@ impl RoomRelations {
 }
 
 pub fn visit(
-    archive: &crate::archive::storage::PublishedRead,
+    archive: &crate::archive::PublishedSnapshot,
     scratch: &Path,
     room: &PublishedRoom,
     mut check: impl FnMut() -> Result<()>,

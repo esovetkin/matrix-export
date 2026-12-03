@@ -15,7 +15,10 @@ use matrix_sdk::ruma::{EventId, RoomId};
 use rusqlite::{Connection, OpenFlags, functions::FunctionFlags, params, types::ValueRef};
 use uuid::Uuid;
 
-use super::{private_dir, try_lock, verify_private_dir};
+use super::{
+    ArchiveIdentity, Publication, PublishedRoom, PublishedStamp, private_dir, require_archive_file,
+    try_lock, verify_private_dir,
+};
 
 pub const FILE: &str = "archive.sqlite3";
 pub const VERSION: i64 = 7;
@@ -142,7 +145,6 @@ fn open_database(root: &Path, write: bool) -> Result<(Connection, i64)> {
     let db = Connection::open_with_flags(root.join(FILE), flags)?;
     configure(&db, write)?;
     let version = validate(&db)?;
-    identity(&db, None, None)?;
     Ok((db, version))
 }
 
@@ -152,28 +154,35 @@ pub fn preflight(root: &Path, account: Option<&str>, homeserver: Option<&str>) -
     Ok(())
 }
 
-pub fn upgrade_if_needed(root: &Path) -> Result<()> {
+pub fn upgrade_if_needed(root: &Path, account: Option<&str>) -> Result<()> {
     let (db, version) = open_database(root, false)?;
     drop(db);
     if version != VERSION {
-        drop(open(root, true)?);
+        drop(open_writer(root, account, None)?);
     }
     Ok(())
 }
 
-pub fn open(root: &Path, write: bool) -> Result<Connection> {
-    let (mut db, version) = open_database(root, write)?;
-    if write {
-        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
-        if version == 6 {
-            migrate_v6(&mut db)?;
-        }
-    } else {
-        ensure!(
-            version == VERSION,
-            "archive schema v6 requires an upgrade; run matrix-export index rebuild or sync"
-        );
+pub fn open_read(root: &Path) -> Result<Connection> {
+    let (db, version) = open_database(root, false)?;
+    ensure!(
+        version == VERSION,
+        "archive schema v6 requires an upgrade; run matrix-export index rebuild or sync"
+    );
+    Ok(db)
+}
+
+pub fn open_writer(
+    root: &Path,
+    account: Option<&str>,
+    homeserver: Option<&str>,
+) -> Result<Connection> {
+    let (mut db, version) = open_database(root, true)?;
+    identity(&db, account, homeserver)?;
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    ensure!(mode.eq_ignore_ascii_case("wal"), "could not enable WAL");
+    if version == 6 {
+        migrate_v6(&mut db)?;
     }
     Ok(db)
 }
@@ -344,111 +353,93 @@ pub fn initialize(root: &Path, account: &str, homeserver: &str) -> Result<Connec
     File::open(root)?
         .sync_all()
         .context("syncing archive directory")?;
-    open(root, true)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Identity {
-    pub archive_id: Uuid,
-    pub account: String,
-    pub homeserver: String,
-    pub revision: Option<Uuid>,
+    open_writer(root, Some(account), Some(homeserver))
 }
 
 pub fn identity(
     db: &Connection,
     account: Option<&str>,
     homeserver: Option<&str>,
-) -> Result<Identity> {
+) -> Result<(ArchiveIdentity, Option<Uuid>)> {
     let (id, user, server, revision): (String, String, String, Option<String>) = db.query_row(
         "SELECT archive_id, account, homeserver, revision FROM archive_state WHERE singleton=1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    ensure!(
-        matrix_sdk::ruma::UserId::parse(&user).is_ok(),
-        "invalid archive account"
-    );
     let url = url::Url::parse(&server)?;
     ensure!(
         matches!(url.scheme(), "http" | "https") && url.has_host(),
         "invalid archive homeserver"
     );
-    ensure!(
-        account.is_none_or(|account| account == user)
-            && homeserver.is_none_or(|homeserver| homeserver == server),
-        "archive belongs to a different account or homeserver"
-    );
-    Ok(Identity {
+    let identity = ArchiveIdentity {
         archive_id: Uuid::parse_str(&id)?,
-        account: user,
+        account: matrix_sdk::ruma::UserId::parse(&user).context("invalid archive account")?,
         homeserver: server,
-        revision: revision.as_deref().map(Uuid::parse_str).transpose()?,
-    })
+    };
+    identity.require_account(account, homeserver)?;
+    Ok((
+        identity,
+        revision.as_deref().map(Uuid::parse_str).transpose()?,
+    ))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct PublishedRoom {
-    pub info: RoomInfo,
-    pub status: String,
-    pub error: Option<String>,
-    pub done: bool,
-    pub events: u64,
-    pub messages: u64,
-    pub undecryptable: u64,
-    pub oldest_event_ts: Option<i64>,
-    pub newest_event_ts: Option<i64>,
+pub(super) fn rooms(db: &Connection) -> Result<Vec<PublishedRoom>> {
+    let mut statement = db.prepare(
+        "SELECT room_id,info,status,error,events,messages,undecryptable,oldest_event_ts,newest_event_ts FROM rooms ORDER BY room_id")?;
+    let mut rows = statement.query([])?;
+    let mut rooms = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let room: RoomInfo = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        ensure!(room.id.as_str() == id, "published room identity mismatch");
+        rooms.push(PublishedRoom {
+            room,
+            status: row.get(2)?,
+            error: row.get(3)?,
+            events: row.get(4)?,
+            messages: row.get(5)?,
+            undecryptable: row.get(6)?,
+            oldest_event_ts: row.get(7)?,
+            newest_event_ts: row.get(8)?,
+        });
+    }
+    Ok(rooms)
 }
 
-pub struct PublishedRead {
+pub struct PublishedSnapshot {
     db: Connection,
-    pub identity: Identity,
+    stamp: PublishedStamp,
 }
 
-impl PublishedRead {
-    pub fn open(root: &Path, account: Option<&str>) -> Result<Self> {
-        let db = open(root, false)?;
+impl PublishedSnapshot {
+    pub fn load(root: &Path, account: Option<&str>) -> Result<Option<Self>> {
+        require_archive_file(root)?;
+        if !root.join(FILE).try_exists()? {
+            return Ok(None);
+        }
+        let db = open_read(root)?;
         db.execute_batch("BEGIN")?;
-        let identity = identity(&db, account, None)?;
-        Ok(Self { db, identity })
+        let (identity, revision) = identity(&db, account, None)?;
+        Ok(revision.map(|revision| Self {
+            db,
+            stamp: PublishedStamp { identity, revision },
+        }))
+    }
+
+    pub fn stamp(&self) -> &PublishedStamp {
+        &self.stamp
     }
 
     pub fn rooms(&self) -> Result<Vec<PublishedRoom>> {
-        let mut statement = self.db.prepare(
-            "SELECT room_id,info,status,error,done,events,messages,undecryptable,oldest_event_ts,newest_event_ts FROM rooms ORDER BY room_id")?;
-        let mut rows = statement.query([])?;
-        let mut rooms = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let info: RoomInfo = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            ensure!(info.id.as_str() == id, "published room identity mismatch");
-            rooms.push(PublishedRoom {
-                info,
-                status: row.get(2)?,
-                error: row.get(3)?,
-                done: row.get(4)?,
-                events: row.get(5)?,
-                messages: row.get(6)?,
-                undecryptable: row.get(7)?,
-                oldest_event_ts: row.get(8)?,
-                newest_event_ts: row.get(9)?,
-            });
-        }
-        Ok(rooms)
+        rooms(&self.db)
     }
 
     pub fn visit_events(
         &self,
         room: &RoomId,
-        mut visit: impl FnMut(Event) -> Result<()>,
+        visit: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
-        let mut statement = self.db.prepare(
-            "SELECT event_id,timestamp,rank,record,thread_count,thread_root,replacement_target FROM events WHERE room_id=?1 ORDER BY timestamp,event_id")?;
-        let mut rows = statement.query([room.as_str()])?;
-        while let Some(row) = rows.next()? {
-            visit(decode_event(room, row)?)?;
-        }
-        Ok(())
+        visit_events(&self.db, room, visit)
     }
 
     pub fn event(&self, room: &RoomId, event: &EventId) -> Result<Option<Event>> {
@@ -478,49 +469,13 @@ impl PublishedRead {
         Ok(())
     }
 
+    pub fn validate_rooms(&self, rooms: &[PublishedRoom]) -> Result<()> {
+        validate_all(&self.db, rooms)
+    }
+
+    #[cfg(test)]
     pub fn validate_all(&self) -> Result<()> {
-        let result: String = self
-            .db
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        ensure!(result == "ok", "archive integrity check failed");
-        let mut statement = self.db.prepare("PRAGMA foreign_key_check")?;
-        ensure!(
-            statement.query([])?.next()?.is_none(),
-            "archive foreign key check failed"
-        );
-        ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM redactions r JOIN events e ON e.room_id=r.room_id AND e.event_id=r.target WHERE e.rank<2)",[],|r|r.get::<_,bool>(0))?,"archive contains an unredacted tombstone target");
-        for room in self.rooms()? {
-            let mut events = 0;
-            let mut messages = 0;
-            let mut undecryptable = 0;
-            let mut oldest = None;
-            let mut newest = None;
-            self.visit_events(&room.info.id, |event| {
-                events += 1;
-                messages += u64::from(matches!(
-                    event.event_type.as_str(),
-                    "m.room.message" | "m.sticker"
-                ));
-                undecryptable +=
-                    u64::from(event.status == crate::event::EventStatus::Undecryptable);
-                oldest.get_or_insert(event.origin_server_ts);
-                newest = Some(event.origin_server_ts);
-                Ok(())
-            })?;
-            ensure!(
-                (events, messages, undecryptable, oldest, newest)
-                    == (
-                        room.events,
-                        room.messages,
-                        room.undecryptable,
-                        room.oldest_event_ts,
-                        room.newest_event_ts
-                    ),
-                "archive room summary mismatch for {}",
-                room.info.id
-            );
-        }
-        Ok(())
+        self.validate_rooms(&self.rooms()?)
     }
 
     #[cfg(test)]
@@ -531,6 +486,62 @@ impl PublishedRead {
             |row| row.get(0),
         )?)
     }
+}
+
+fn visit_events(
+    db: &Connection,
+    room: &RoomId,
+    mut visit: impl FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT event_id,timestamp,rank,record,thread_count,thread_root,replacement_target FROM events WHERE room_id=?1 ORDER BY timestamp,event_id")?;
+    let mut rows = statement.query([room.as_str()])?;
+    while let Some(row) = rows.next()? {
+        visit(decode_event(room, row)?)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_all(db: &Connection, rooms: &[PublishedRoom]) -> Result<()> {
+    let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    ensure!(result == "ok", "archive integrity check failed");
+    let mut statement = db.prepare("PRAGMA foreign_key_check")?;
+    ensure!(
+        statement.query([])?.next()?.is_none(),
+        "archive foreign key check failed"
+    );
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM redactions r JOIN events e ON e.room_id=r.room_id AND e.event_id=r.target WHERE e.rank<2)",[],|r|r.get::<_,bool>(0))?,"archive contains an unredacted tombstone target");
+    for room in rooms {
+        let mut events = 0;
+        let mut messages = 0;
+        let mut undecryptable = 0;
+        let mut oldest = None;
+        let mut newest = None;
+        visit_events(db, &room.room.id, |event| {
+            events += 1;
+            messages += u64::from(matches!(
+                event.event_type.as_str(),
+                "m.room.message" | "m.sticker"
+            ));
+            undecryptable += u64::from(event.status == crate::event::EventStatus::Undecryptable);
+            oldest.get_or_insert(event.origin_server_ts);
+            newest = Some(event.origin_server_ts);
+            Ok(())
+        })?;
+        ensure!(
+            (events, messages, undecryptable, oldest, newest)
+                == (
+                    room.events,
+                    room.messages,
+                    room.undecryptable,
+                    room.oldest_event_ts,
+                    room.newest_event_ts
+                ),
+            "archive room summary mismatch for {}",
+            room.room.id
+        );
+    }
+    Ok(())
 }
 
 fn decode_record(room: &str, id: &str, timestamp: i64, rank: i32, record: &str) -> Result<Event> {
@@ -571,13 +582,6 @@ fn decode_event(room: &RoomId, row: &rusqlite::Row<'_>) -> Result<Event> {
         "archived event relationship facts do not match content"
     );
     Ok(event)
-}
-
-pub struct Publication {
-    pub previous_revision: Option<Uuid>,
-    pub revision: Uuid,
-    pub changed_rooms: Vec<String>,
-    pub event_rooms: Vec<String>,
 }
 
 // Content and its derived facts travel together; counts are independent observations.
@@ -652,7 +656,7 @@ fn same_event(previous: &str, latest: &str) -> String {
 pub(super) fn thread_gaps(
     db: &Connection,
     room: &str,
-    run: &str,
+    run: Uuid,
     full: bool,
 ) -> Result<Vec<ThreadGap>> {
     let mut stmt = db.prepare(&format!("WITH effective AS (
@@ -670,7 +674,7 @@ pub(super) fn thread_gaps(
     ) SELECT e.event_id,e.current_count,e.root_observed,coalesce(r.total,0) FROM visible e LEFT JOIN replies r ON e.event_id=r.thread_root
     WHERE EXISTS(SELECT 1 FROM pending_rooms WHERE run_id=?1 AND room_id=?2)
     AND e.thread_count>coalesce(r.total,0) ORDER BY e.event_id", merged_fields("e","p", "rank,thread_root,thread_count")))?;
-    let mut rows = stmt.query(params![run, room, full])?;
+    let mut rows = stmt.query(params![run.to_string(), room, full])?;
     let mut roots = Vec::new();
     while let Some(row) = rows.next()? {
         roots.push(ThreadGap {
@@ -691,17 +695,17 @@ pub(super) fn thread_gaps(
 pub fn publish(
     db: &mut Connection,
     run_id: Uuid,
-    recovery_error: Option<&str>,
+    recovery_error: Option<String>,
 ) -> Result<Publication> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let previous = identity(&tx, None, None)?;
+    let (identity, previous_revision) = identity(&tx, None, None)?;
     let (base, token): (Option<String>, Option<String>) = tx.query_row(
         "SELECT base_revision,sync_token FROM pending_run WHERE run_id=?1",
         [run_id.to_string()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure!(
-        base == previous.revision.map(|id| id.to_string()),
+        base == previous_revision.map(|id| id.to_string()),
         "pending run has a different base revision"
     );
     tx.execute_batch(&format!("
@@ -771,10 +775,18 @@ pub fn publish(
         stmt.query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?
     };
+    let changed_rooms = changed_rooms
+        .into_iter()
+        .map(matrix_sdk::ruma::RoomId::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let event_rooms = event_rooms
+        .into_iter()
+        .map(matrix_sdk::ruma::RoomId::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let old_error: Option<String> =
         tx.query_row("SELECT recovery_error FROM archive_state", [], |r| r.get(0))?;
-    let revision = match previous.revision {
-        Some(id) if changed_rooms.is_empty() && old_error.as_deref() == recovery_error => id,
+    let revision = match previous_revision {
+        Some(id) if changed_rooms.is_empty() && old_error == recovery_error => id,
         _ => run_id,
     };
     tx.execute("UPDATE archive_state SET revision=?1,sync_token=?2,recovery_error=?3,
@@ -785,14 +797,17 @@ pub fn publish(
         [run_id.to_string()],
     )?;
     tx.execute_batch("DROP TABLE changed_rooms; DROP TABLE changed_events; DROP TABLE candidate_ids; DROP TABLE inherited;")?;
+    let rooms = rooms(&tx)?;
     #[cfg(test)]
     publication_crash_point("before");
     tx.commit()?;
     #[cfg(test)]
     publication_crash_point("after");
     Ok(Publication {
-        previous_revision: previous.revision,
-        revision,
+        previous_revision,
+        stamp: PublishedStamp { identity, revision },
+        recovery_error,
+        rooms,
         changed_rooms,
         event_rooms,
     })
@@ -958,7 +973,7 @@ mod tests {
         let _lock = writer_lock(&root).unwrap();
         let writer = initialize(&root, "@alice:example.test", "https://example.test/").unwrap();
         assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
-        let mut reader = open(&root, false).unwrap();
+        let mut reader = open_read(&root).unwrap();
         let snapshot = reader.transaction().unwrap();
         let token = |db: &Connection| {
             db.query_row("SELECT sync_token FROM archive_state", [], |r| {
@@ -986,15 +1001,15 @@ mod tests {
         assert!(identity(&db, Some("@bob:example.test"), None).is_err());
         assert!(identity(&db, None, Some("https://other.test/")).is_err());
         db.pragma_update(None, "user_version", VERSION + 1).unwrap();
-        assert!(open(&root, false).is_err());
+        assert!(open_read(&root).is_err());
         db.pragma_update(None, "user_version", VERSION).unwrap();
         drop(db);
         let path = root.join(FILE);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(open(&root, false).is_err());
+        assert!(open_read(&root).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&path, root.join(format!("{FILE}-wal"))).unwrap();
-        assert!(open(&root, false).is_err());
+        assert!(open_read(&root).is_err());
     }
 
     #[test]
@@ -1011,11 +1026,16 @@ mod tests {
             params![id, info.to_string()],
         )
         .unwrap();
-        let before = PublishedRead::open(&root, None).unwrap();
+        db.execute(
+            "UPDATE archive_state SET revision=?1",
+            [Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        let before = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         assert!(before.rooms().unwrap().is_empty());
         db.execute("INSERT INTO rooms SELECT room_id,info,'empty',NULL,1,0,0,0,NULL,NULL FROM pending_rooms", []).unwrap();
         assert!(before.rooms().unwrap().is_empty());
-        let after = PublishedRead::open(&root, None).unwrap();
+        let after = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         assert_eq!(after.rooms().unwrap().len(), 1);
         after.validate_all().unwrap();
         assert_eq!(after.sync_token().unwrap(), None);
@@ -1065,18 +1085,21 @@ mod tests {
         .unwrap();
         let result = publish(&mut db, first, None).unwrap();
         assert_eq!(result.previous_revision, None);
-        assert_eq!(result.revision, first);
-        assert_eq!(result.changed_rooms, vec![room.to_owned()]);
-        let reader = PublishedRead::open(&root, None).unwrap();
+        assert_eq!(result.stamp.revision, first);
+        assert_eq!(
+            result.changed_rooms,
+            vec![matrix_sdk::ruma::RoomId::parse(room).unwrap()]
+        );
+        let reader = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         reader.validate_all().unwrap();
         assert_eq!(reader.sync_token().unwrap().as_deref(), Some("first"));
         let second = Uuid::new_v4();
         db.execute("INSERT INTO pending_run(singleton,run_id,base_revision,started_at_ms,full_scan,sync_token) VALUES(1,?1,?2,0,0,'second')", params![second.to_string(),first.to_string()]).unwrap();
         let result = publish(&mut db, second, None).unwrap();
-        assert_eq!(result.revision, first);
+        assert_eq!(result.stamp.revision, first);
         assert!(result.changed_rooms.is_empty());
         assert_eq!(reader.sync_token().unwrap().as_deref(), Some("first"));
-        let next = PublishedRead::open(&root, None).unwrap();
+        let next = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         assert_eq!(next.sync_token().unwrap().as_deref(), Some("second"));
     }
 
@@ -1118,7 +1141,7 @@ mod tests {
         assert!(!commit_page(&mut db, run, room.as_str(), &[], Some("cursor")).unwrap());
         assert!(commit_page(&mut db, run, room.as_str(), &[], None).unwrap());
         publish(&mut db, run, None).unwrap();
-        let reader = PublishedRead::open(&root, None).unwrap();
+        let reader = PublishedSnapshot::load(&root, None).unwrap().unwrap();
         let event = reader
             .event(&room, matrix_sdk::ruma::event_id!("$one"))
             .unwrap()
@@ -1189,15 +1212,15 @@ mod tests {
                 assert!(!root.join(format!("{FILE}{suffix}")).exists(), "{point}");
             }
             let previous = if installed {
-                let db = open(&root, false).unwrap();
+                let db = open_read(&root).unwrap();
                 let mode: String = db
                     .pragma_query_value(None, "journal_mode", |r| r.get(0))
                     .unwrap();
                 assert_eq!(mode, "delete");
-                let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
-                reader.validate_all().unwrap();
-                assert_eq!(reader.identity.revision, None);
-                Some(reader.identity.archive_id)
+                let (identity, revision) = identity(&db, Some(ACCOUNT), None).unwrap();
+                validate_all(&db, &rooms(&db).unwrap()).unwrap();
+                assert_eq!(revision, None);
+                Some(identity.archive_id)
             } else {
                 None
             };
@@ -1218,22 +1241,28 @@ mod tests {
             );
 
             let mut archive = crate::archive::Archive::open(&root, ACCOUNT, SERVER).unwrap();
-            let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
-            reader.validate_all().unwrap();
-            assert_eq!(reader.identity.homeserver, SERVER);
-            assert_eq!(reader.identity.revision, None);
-            assert!(reader.rooms().unwrap().is_empty());
-            assert_eq!(reader.sync_token().unwrap(), None);
+            let db = open_read(&root).unwrap();
+            let (identity, revision) = identity(&db, Some(ACCOUNT), None).unwrap();
+            validate_all(&db, &rooms(&db).unwrap()).unwrap();
+            assert_eq!(identity.homeserver, SERVER);
+            assert_eq!(revision, None);
+            assert!(
+                PublishedSnapshot::load(&root, Some(ACCOUNT))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(rooms(&db).unwrap().is_empty());
+            assert_eq!(archive.published_token().unwrap(), None);
             if let Some(previous) = previous {
-                assert_eq!(reader.identity.archive_id, previous);
+                assert_eq!(identity.archive_id, previous);
             }
-            let archive_id = reader.identity.archive_id;
-            drop(reader);
+            let archive_id = identity.archive_id;
+            drop(db);
             assert_eq!(
                 fs::metadata(root.join(FILE)).unwrap().permissions().mode() & 0o077,
                 0
             );
-            let db = open(&root, false).unwrap();
+            let db = open_read(&root).unwrap();
             let mode: String = db
                 .pragma_query_value(None, "journal_mode", |r| r.get(0))
                 .unwrap();
@@ -1249,13 +1278,12 @@ mod tests {
             archive.commit_page(&run, &rooms[0].id, &[], None).unwrap();
             archive.publish(&run, None).unwrap();
             drop(archive);
-            let reader = PublishedRead::open(&root, Some(ACCOUNT)).unwrap();
+            let reader = PublishedSnapshot::load(&root, Some(ACCOUNT))
+                .unwrap()
+                .unwrap();
             reader.validate_all().unwrap();
-            assert_eq!(reader.identity.archive_id, archive_id);
-            assert_eq!(
-                reader.identity.revision,
-                Some(Uuid::parse_str(&run.id).unwrap())
-            );
+            assert_eq!(reader.stamp().identity.archive_id, archive_id);
+            assert_eq!(reader.stamp().revision, run.id);
             assert_eq!(reader.rooms().unwrap().len(), 1);
         }
     }
@@ -1267,7 +1295,7 @@ mod tests {
         };
         let root = std::path::PathBuf::from(root);
         let _lock = writer_lock(&root).unwrap();
-        let mut db = open(&root, true).unwrap();
+        let mut db = open_writer(&root, None, None).unwrap();
         let run: String = db
             .query_row("SELECT run_id FROM pending_run", [], |r| r.get(0))
             .unwrap();
@@ -1313,19 +1341,22 @@ mod tests {
             }
             child.kill().unwrap();
             child.wait().unwrap();
-            let db = open(&root, true).unwrap();
-            let reader = PublishedRead::open(&root, None).unwrap();
+            let db = open_writer(&root, None, None).unwrap();
+            let (_, revision) = identity(&db, None, None).unwrap();
+            let token: Option<String> = db
+                .query_row("SELECT sync_token FROM archive_state", [], |row| row.get(0))
+                .unwrap();
             let pending: bool = db
                 .query_row("SELECT EXISTS(SELECT 1 FROM pending_run)", [], |r| r.get(0))
                 .unwrap();
             if point == "before" {
                 assert!(pending);
-                assert_eq!(reader.identity.revision, None);
-                assert_eq!(reader.sync_token().unwrap(), None);
+                assert_eq!(revision, None);
+                assert_eq!(token, None);
             } else {
                 assert!(!pending);
-                assert_eq!(reader.identity.revision, Some(run));
-                assert_eq!(reader.sync_token().unwrap().as_deref(), Some("next"));
+                assert_eq!(revision, Some(run));
+                assert_eq!(token.as_deref(), Some("next"));
             }
         }
     }
@@ -1342,7 +1373,7 @@ mod tests {
             .mode(0o600)
             .open(&path)
             .unwrap();
-        assert!(open(&root, true).is_err());
+        assert!(open_writer(&root, None, None).is_err());
         assert!(initialize(&root, "@alice:example.test", "https://example.test/").is_err());
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
     }

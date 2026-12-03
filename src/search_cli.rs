@@ -508,7 +508,7 @@ mod tests {
             .unwrap();
         archive.publish(&run, None).unwrap();
         let snapshot = archive.published_snapshot().unwrap().unwrap();
-        ensure_current(&archive, &snapshot, None).unwrap();
+        ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
         let reader = Reader::open(&root, None).unwrap();
 
         for (query, count) in [
@@ -593,12 +593,8 @@ mod tests {
         ]);
         archive.commit_page(&run, &room, &events, None).unwrap();
         archive.publish(&run, None).unwrap();
-        ensure_current(
-            &archive,
-            &archive.published_snapshot().unwrap().unwrap(),
-            None,
-        )
-        .unwrap();
+        let snapshot = archive.published_snapshot().unwrap().unwrap();
+        ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
 
         let reader = Reader::open(&root, None).unwrap();
         let all = collect_rows(&reader, "", false).unwrap();
@@ -722,18 +718,19 @@ mod tests {
             update_member_names(&store, &room, &mut info.member_names).await;
             archive.update_room_info(&run, &info).unwrap();
             archive.commit_page(&run, &room, &[], None).unwrap();
-            archive.publish(&run, None).unwrap();
+            let publication = archive.publish(&run, None).unwrap();
             let current = archive.published_snapshot().unwrap().unwrap();
             assert!(
                 previous
-                    .rooms
+                    .rooms()
+                    .unwrap()
                     .iter()
-                    .zip(&current.rooms)
+                    .zip(&current.rooms().unwrap())
                     .all(|(before, after)| {
                         before.room.id == after.room.id && before.events == after.events
                     })
             );
-            advance_to(&archive, Some(&previous), &current, None).unwrap();
+            advance_to(&archive, &publication, &current, None).unwrap();
 
             let reader = Reader::open(&root, None).unwrap();
             let detail = message_detail(&reader, &room, event).unwrap();

@@ -82,16 +82,7 @@ async fn export(
         args.user.as_str(),
         client.homeserver().as_str(),
     )?;
-    let mut previous = archive.published_snapshot()?;
-    if let Some(previous) = previous.as_mut() {
-        previous.release_reader();
-    }
-    if let Some(previous) = &previous
-        && !args.full
-    {
-        archive.require_incremental_base(previous)?;
-    }
-    let published_token = archive.published_token()?;
+    let (published_token, previous_rooms) = archive.published_inventory()?;
     let since = if args.full {
         None
     } else {
@@ -106,12 +97,9 @@ async fn export(
             Ok((id, records))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let previous_rooms = previous
-        .iter()
-        .flat_map(|snapshot| &snapshot.rooms)
-        .map(|room| room.room.clone());
+    let prior_inventory = previous_rooms.iter().cloned();
     let RoomSelection { mut rooms, omitted } =
-        select_rooms(previous_rooms, sync.rooms, sync.fresh)?;
+        select_rooms(prior_inventory, sync.rooms, sync.fresh)?;
     matrix::update_space_children(client, &mut rooms, &omitted).await;
     let rooms = rooms.into_values().collect::<Vec<_>>();
     let run = archive.start(
@@ -191,10 +179,9 @@ async fn export(
         .await?;
     }
 
-    let previous_names: BTreeMap<_, _> = previous
+    let previous_names: BTreeMap<_, _> = previous_rooms
         .iter()
-        .flat_map(|snapshot| &snapshot.rooms)
-        .map(|room| (&room.room.id, &room.room.member_names))
+        .map(|room| (&room.id, &room.member_names))
         .collect();
     for progress in archive.rooms(&run)? {
         let mut info = progress.info;
@@ -229,10 +216,11 @@ async fn export(
     let current = archive
         .published_snapshot()?
         .context("published archive is missing")?;
-    search::advance_to(&archive, previous.as_ref(), &current, Some(interrupted))
+    search::advance_to(&archive, &publication, &current, Some(interrupted))
         .context("archive published, but Xapian indexing failed; rerun sync or ./matrix-export index rebuild")?;
+    drop(current);
     archive
-        .collect_after_index(&current)
+        .collect_after_index()
         .context("archive and search index are current, but archive cleanup failed")?;
     let failed_rooms = publication
         .rooms
