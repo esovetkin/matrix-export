@@ -53,9 +53,26 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 
 (defvar matrix-export-search-history nil)
 (defvar matrix-export-viewer-history nil)
-(defvar matrix-export--read-states nil)
-(defvar matrix-export--fold-state nil)
-(defvar-local matrix-export--read-state-location nil)
+;; Each refresh owns a new view. Groups and results are stored newest-added
+;; first for constant-time appends; the message index references the same rows.
+(cl-defstruct matrix-export--view
+  (query "") (threaded t) loading
+  (groups (make-hash-table :test 'equal)) order
+  (messages (make-hash-table :test 'equal))
+  (count 0) read-state selected pending)
+
+(cl-defstruct matrix-export--group
+  id thread folded results before after bounds
+  (rows (make-hash-table :test 'equal)) (unread 0))
+
+;; (group, message) identifies an occurrence; promotion from context to a
+;; result keeps that identity. The marker is only a derived rendering position.
+(cl-defstruct matrix-export--row
+  id group role data marker)
+
+(defvar matrix-export--preferences (make-hash-table :test 'equal))
+(defvar-local matrix-export--view nil)
+(defvar-local matrix-export--preview-generation 0)
 (defvar-local matrix-export--preview nil)
 (defvar-local matrix-export--preview-window nil)
 (defvar-local matrix-export--preview-id nil)
@@ -63,14 +80,6 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
 (defvar-local matrix-export--sync-process nil)
 (defvar-local matrix-export--sync-log nil)
 (defvar-local matrix-export--sync-log-owner nil)
-(defvar-local matrix-export--query "")
-(defvar-local matrix-export--threaded nil)
-(defvar-local matrix-export--folded-threads nil)
-(defvar-local matrix-export--unread-replies nil)
-(defvar-local matrix-export--unread-reply-threads nil)
-(defvar-local matrix-export--context-bounds nil)
-(defvar-local matrix-export--context-entries nil)
-(defvar-local matrix-export--pending-selection nil)
 (defvar-local matrix-export--command nil)
 (defvar-local matrix-export--status "")
 
@@ -181,30 +190,28 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
       (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time (/ milliseconds 1000.0)))
     ""))
 
-(defun matrix-export--load-local-state (path cached kind)
-  (let ((file (expand-file-name path user-emacs-directory)))
-    (if (equal file (car cached))
-        cached
-      (let ((state (make-hash-table :test 'equal)))
-        (condition-case problem
-            (when (file-exists-p file)
-              (with-temp-buffer
-                (let ((coding-system-for-read 'utf-8-unix))
-                  (insert-file-contents file))
-                (while (not (eobp))
-                  (let ((record (ignore-errors
-                                  (json-parse-string
-                                   (buffer-substring-no-properties (point) (line-end-position))
-                                   :array-type 'list :false-object :false))))
-                    (when (and (consp record) (stringp (car record)) (stringp (cadr record)))
-                      (let ((id (cons (car record) (cadr record))))
-                        (if (eq (nth 2 record) :false)
-                            (remhash id state)
-                          (puthash id t state)))))
-                  (forward-line 1))))
-          (file-error (message "Matrix %s state could not be loaded (%s)"
-                               kind (error-message-string problem))))
-        (cons file state)))))
+(defun matrix-export--load-local-state (file kind &optional previous)
+  (let ((state (make-hash-table :test 'equal)))
+    (condition-case problem
+        (when (file-exists-p file)
+          (with-temp-buffer
+            (let ((coding-system-for-read 'utf-8-unix))
+              (insert-file-contents file))
+            (while (not (eobp))
+              (let ((record (ignore-errors
+                              (json-parse-string
+                               (buffer-substring-no-properties (point) (line-end-position))
+                               :array-type 'list :false-object :false))))
+                (when (and (consp record) (stringp (car record)) (stringp (cadr record)))
+                  (let ((id (cons (car record) (cadr record))))
+                    (if (eq (nth 2 record) :false)
+                        (remhash id state)
+                      (puthash id t state)))))
+              (forward-line 1))))
+      (file-error
+       (message "Matrix %s state could not be loaded (%s)" kind (error-message-string problem))
+       (setq state (or previous (make-hash-table :test 'equal)))))
+    state))
 
 (defun matrix-export--append-local-state (file records kind)
   (let ((coding-system-for-write 'utf-8-unix))
@@ -227,54 +234,6 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
                            kind (error-message-string problem))
                   nil))))
 
-(defun matrix-export--read-state-path (&optional resolve)
-  (let ((file (expand-file-name matrix-export-read-state-file user-emacs-directory)))
-    (when (or resolve (not (equal file (car matrix-export--read-state-location))))
-      (setq matrix-export--read-state-location
-            (cons file (condition-case nil (file-truename file) (file-error file)))))
-    (cdr matrix-export--read-state-location)))
-
-(defun matrix-export--for-read-state-buffers (file update)
-  (dolist (buffer (buffer-list))
-    (with-current-buffer buffer
-      (when (and (derived-mode-p 'matrix-export-search-mode)
-                 matrix-export--unread-replies
-                 (equal file (matrix-export--read-state-path)))
-        (save-restriction
-          (widen)
-          (funcall update))))))
-
-(defun matrix-export--load-read-state (&optional reload)
-  (let* ((file (matrix-export--read-state-path reload))
-         (cache (or matrix-export--read-states
-                    (setq matrix-export--read-states (make-hash-table :test 'equal))))
-         (previous (gethash file cache))
-         (messages (or (unless reload previous)
-                       (puthash file (cdr (matrix-export--load-local-state file nil "read")) cache))))
-    (when (and previous (not (eq previous messages))
-               (or (/= (hash-table-count previous) (hash-table-count messages))
-                   (cl-loop for id being the hash-keys of previous
-                            thereis (not (gethash id messages)))))
-      (matrix-export--for-read-state-buffers
-       file (lambda ()
-              (matrix-export--reset-unread-replies)
-              (matrix-export--index-unread-replies tabulated-list-entries)
-              (matrix-export--refresh-unread-rows nil))))
-    messages))
-
-(defun matrix-export--saved-folds ()
-  (setq matrix-export--fold-state
-        (matrix-export--load-local-state matrix-export-fold-state-file
-                                         matrix-export--fold-state "fold"))
-  (cdr matrix-export--fold-state))
-
-(defun matrix-export--save-fold (id folded)
-  (let ((folds (matrix-export--saved-folds)))
-    (when (matrix-export--append-local-state
-           (car matrix-export--fold-state) (list (vector (car id) (cdr id) (or folded :false))) "fold")
-      (if folded (puthash id t folds) (remhash id folds))
-      t)))
-
 (defun matrix-export--clear-unread-face (start end)
   (let ((inhibit-read-only t))
     (while (< start end)
@@ -287,47 +246,63 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
           (put-text-property start next 'face (cdr face))))
         (setq start next)))))
 
-(defun matrix-export--refresh-unread-row (start end)
-  (let ((face (get-text-property start 'face)))
-    (if (matrix-export--row-unread-p (tabulated-list-get-id start)
-                                    (tabulated-list-get-entry start))
-        (unless (or (eq face 'matrix-export-unread)
-                    (eq (car-safe face) 'matrix-export-unread))
-          (let ((inhibit-read-only t))
-            (add-face-text-property start end 'matrix-export-unread)))
-      (matrix-export--clear-unread-face start end))))
+(defun matrix-export--state-path (kind)
+  (let ((file (expand-file-name (if (eq kind 'read)
+                                   matrix-export-read-state-file
+                                 matrix-export-fold-state-file)
+                               user-emacs-directory)))
+    (condition-case nil (file-truename file) (file-error file))))
 
-(defun matrix-export--refresh-unread-rows (ids &optional roots)
-  (save-excursion
-    (if (and ids (null matrix-export--context-entries)
-             (null roots) (= (hash-table-count ids) 1) (gethash (tabulated-list-get-id) ids))
-        (matrix-export--refresh-unread-row (line-beginning-position) (line-beginning-position 2))
-      (goto-char (point-min))
-      (let ((matches (lambda (_ id)
-                       (and id (or (null ids) (gethash id ids) (and roots (gethash id roots))))))
-            match)
-        (while (setq match (text-property-search-forward 'tabulated-list-id nil matches))
-          (matrix-export--refresh-unread-row (prop-match-beginning match) (prop-match-end match)))))
-    (set-buffer-modified-p nil)))
+(defun matrix-export--state (kind &optional reload)
+  (let* ((file (matrix-export--state-path kind))
+         (previous (gethash file matrix-export--preferences))
+         (state (or (unless reload previous)
+                    (matrix-export--load-local-state file kind previous)))
+         changed)
+    (when (and (eq kind 'read) previous (not (eq state previous)))
+      (setq changed (make-hash-table :test 'equal))
+      (maphash (lambda (id _) (unless (gethash id previous) (puthash id t changed))) state)
+      (maphash (lambda (id _) (unless (gethash id state) (puthash id t changed))) previous)
+      (when (zerop (hash-table-count changed))
+        (setq state previous changed nil)))
+    (puthash file state matrix-export--preferences)
+    (when changed (matrix-export--notify-read file changed state previous))
+    state))
 
-(defun matrix-export--apply-read-rows (ids)
-  (let (roots)
-    (maphash
-     (lambda (id _)
-       (when-let* ((root (gethash id matrix-export--unread-reply-threads)))
-         (remhash id matrix-export--unread-reply-threads)
-         (let ((remaining (1- (gethash root matrix-export--unread-replies))))
-           (if (> remaining 0)
-               (puthash root remaining matrix-export--unread-replies)
-             (remhash root matrix-export--unread-replies)
-             (when (gethash root matrix-export--folded-threads)
-               (unless roots (setq roots (make-hash-table :test 'equal)))
-               (puthash root t roots))))))
-     ids)
-    (matrix-export--refresh-unread-rows ids roots)))
+(defun matrix-export--load-read-state (&optional reload)
+  (let ((state (matrix-export--state 'read reload)))
+    (when (and matrix-export--view
+               (not (eq state (matrix-export--view-read-state matrix-export--view))))
+      (matrix-export--rebase-read-state state))
+    state))
+
+(defun matrix-export--saved-folds (&optional reload)
+  (matrix-export--state 'fold reload))
+
+(defun matrix-export--save-fold (id folded)
+  (let ((folds (matrix-export--saved-folds)))
+    (when (matrix-export--append-local-state
+           (matrix-export--state-path 'fold)
+           (list (vector (car id) (cdr id) (or folded :false))) "fold")
+      (if folded (puthash id t folds) (remhash id folds))
+      t)))
+
+(defun matrix-export--notify-read (file changed state previous)
+  (unless (zerop (hash-table-count changed))
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and matrix-export--view
+                   (equal file (matrix-export--state-path 'read)))
+          (save-restriction
+            (widen)
+            (if (eq previous (matrix-export--view-read-state matrix-export--view))
+                (progn
+                  (setf (matrix-export--view-read-state matrix-export--view) state)
+                  (matrix-export--apply-read-rows changed state))
+              (matrix-export--rebase-read-state state))))))))
 
 (defun matrix-export--mark-read (ids)
-  (let* ((file (matrix-export--read-state-path t))
+  (let* ((file (matrix-export--state-path 'read))
          (messages (matrix-export--load-read-state))
          (changed (make-hash-table :test 'equal))
          records)
@@ -337,378 +312,498 @@ Nil uses the system Downloads directory with a matrix-export subdirectory."
         (push (vector (car id) (cdr id)) records)))
     (when (and records (matrix-export--append-local-state file (nreverse records) "read"))
       (maphash (lambda (id _) (puthash id t messages)) changed)
-      (matrix-export--for-read-state-buffers
-       file (lambda () (matrix-export--apply-read-rows changed))))))
+      (matrix-export--notify-read file changed messages messages))))
 
-(defun matrix-export--message-row-id ()
-  (when-let* ((entry (tabulated-list-get-entry)))
-    (unless (string-empty-p (aref entry 1))
-      (tabulated-list-get-id))))
+(defun matrix-export--data-id (data)
+  (cons (alist-get 'room_id data) (alist-get 'event_id data)))
 
-(defun matrix-export-mark-read ()
-  "Mark the current message, folded thread, or selected messages as read locally."
-  (interactive)
-  (if (use-region-p)
-      (let ((start (region-beginning))
-            (end (region-end))
-            ids)
-        (if (and (= start (point-min)) (= end (point-max)))
-            (dolist (entries (list tabulated-list-entries matrix-export--context-entries))
-              (dolist (entry entries)
-                (unless (string-empty-p (aref (cadr entry) 1))
-                  (push (car entry) ids))))
-          (save-excursion
-            (goto-char start)
-            (while (< (point) end)
-              (when-let* ((id (matrix-export--message-row-id)))
-                (push id ids))
-              (forward-line 1))))
-        (matrix-export--mark-read (nreverse ids))
-        (deactivate-mark))
-    (when-let* ((id (tabulated-list-get-id))
-                (entry (tabulated-list-get-entry)))
-      (let ((ids (when (matrix-export--message-row-id) (list id))))
-        (when (and (equal id (matrix-export--thread-key entry))
-                   (not (matrix-export--context-group entry))
-                   (gethash id matrix-export--folded-threads)
-                   (gethash id matrix-export--unread-replies))
-          (maphash (lambda (reply thread)
-                     (when (equal thread id)
-                       (push reply ids)))
-                   matrix-export--unread-reply-threads))
-        (when ids
-          (matrix-export--mark-read (nreverse ids)))))))
+(defun matrix-export--data-thread (data)
+  (when-let* ((thread (alist-get 'thread_info data)))
+    (cons (alist-get 'room_id data) (alist-get 'root thread))))
 
-(defun matrix-export--tabulated-row (row)
-  (let* ((room (alist-get 'room_id row))
-         (thread (alist-get 'thread_info row))
-         (label (concat (when (eq (alist-get 'reply row) t) "  -> ")
-                        (when thread (format "[%d/%d] " (alist-get 'position thread)
-                                             (alist-get 'total thread)))
-                        (alist-get 'thread row))))
-    (when thread
-      (put-text-property 0 (length label) 'matrix-export-thread
-                         (cons room (alist-get 'root thread)) label))
-    (list (cons room (alist-get 'event_id row))
-          (vector (propertize (matrix-export--date (alist-get 'when row)) 'face 'shadow)
-                  (propertize (or (alist-get 'display_name row) (alist-get 'from row))
-                              'face 'font-lock-variable-name-face)
-                  (propertize (alist-get 'room row) 'face 'font-lock-type-face)
-                  label))))
+(defun matrix-export--group (id &optional view)
+  (gethash id (matrix-export--view-groups (or view matrix-export--view))))
 
-(defun matrix-export--thread-key (entry)
-  (when entry
-    (get-text-property 0 'matrix-export-thread (aref entry 3))))
+(defun matrix-export--group-root (group)
+  (gethash (matrix-export--group-id group) (matrix-export--group-rows group)))
 
-(defun matrix-export--message-unread-p (id entry)
-  (and (not (string-empty-p (aref entry 1)))
-       (not (gethash id (matrix-export--load-read-state)))))
+(defun matrix-export--occurrence (row)
+  (cons (matrix-export--row-group row) (matrix-export--row-id row)))
 
-(defun matrix-export--context-group (entry)
-  (when entry
-    (get-text-property 0 'matrix-export-context (aref entry 3))))
+(defun matrix-export--lookup (key)
+  (when-let* ((key)
+              (group (matrix-export--group (car key))))
+    (gethash (cdr key) (matrix-export--group-rows group))))
 
-(defun matrix-export--row-unread-p (id entry)
-  (or (matrix-export--message-unread-p id entry)
-      (and (not (matrix-export--context-group entry))
-           (gethash id matrix-export--folded-threads)
-           (gethash id matrix-export--unread-replies))))
+(defun matrix-export--row-at-point (&optional position)
+  (matrix-export--lookup (tabulated-list-get-id position)))
 
-(defun matrix-export--reset-unread-replies ()
-  (setq matrix-export--unread-replies (make-hash-table :test 'equal)
-        matrix-export--unread-reply-threads (make-hash-table :test 'equal)))
+(defun matrix-export--message-row-id (&optional position)
+  (when-let* ((row (matrix-export--row-at-point position))
+              ((matrix-export--archived-p row)))
+    (matrix-export--row-id row)))
 
-(defun matrix-export--index-unread-replies (entries)
-  (let* ((root (matrix-export--thread-key (cadar entries)))
-         (continued (and root (not (equal root (caar entries)))
-                         (gethash root matrix-export--folded-threads)
-                         (not (gethash root matrix-export--unread-replies)))))
-    (dolist (row entries)
-      (let* ((id (car row))
-             (entry (cadr row))
-             (thread (matrix-export--thread-key entry)))
-        (when (and thread (not (equal id thread))
-                   (matrix-export--message-unread-p id entry))
-          (puthash id thread matrix-export--unread-reply-threads)
-          (puthash thread (1+ (gethash thread matrix-export--unread-replies 0))
-                   matrix-export--unread-replies))))
-    (when (and continued (gethash root matrix-export--unread-replies))
-      root)))
+(defun matrix-export--reply-p (row)
+  (and (eq (matrix-export--row-role row) 'result)
+       (not (equal (matrix-export--row-id row) (matrix-export--row-group row)))))
 
-(defun matrix-export--print-row (id entry)
-  (let ((thread (matrix-export--thread-key entry)))
-    (unless (and thread (not (equal thread id))
-                 (gethash thread matrix-export--folded-threads))
-      (let ((start (point))
-            (inhibit-read-only t))
-        (tabulated-list-print-entry id entry)
-        (when (matrix-export--row-unread-p id entry)
-          (add-face-text-property start (point) 'matrix-export-unread))))))
+(defun matrix-export--archived-p (row)
+  (not (string-empty-p (or (alist-get 'from (matrix-export--row-data row)) ""))))
+
+(defun matrix-export--message-unread-p (row messages)
+  (and (matrix-export--archived-p row)
+       (not (gethash (matrix-export--row-id row) messages))))
+
+(defun matrix-export--row-unread-p (row messages)
+  (or (matrix-export--message-unread-p row messages)
+      (let ((group (matrix-export--group (matrix-export--row-group row))))
+        (and (eq (matrix-export--row-role row) 'result)
+             (equal (matrix-export--row-id row) (matrix-export--group-id group))
+             (matrix-export--group-folded group)
+             (> (matrix-export--group-unread group) 0)))))
+
+(defun matrix-export--group-visible (group)
+  (append (matrix-export--group-before group)
+          (if (matrix-export--group-folded group)
+              (let ((root (matrix-export--group-root group)))
+                (when root (list root)))
+            (reverse (matrix-export--group-results group)))
+          (reverse (matrix-export--group-after group))))
+
+(defun matrix-export--columns (row)
+  (let* ((data (matrix-export--row-data row))
+         (thread (alist-get 'thread_info data)))
+    (vector (propertize (matrix-export--date (alist-get 'when data)) 'face 'shadow)
+            (propertize (or (alist-get 'display_name data) (alist-get 'from data) "")
+                        'face 'font-lock-variable-name-face)
+            (propertize (alist-get 'room data) 'face 'font-lock-type-face)
+            (concat (unless (eq (matrix-export--row-role row) 'result) "  [Context] ")
+                    (when (eq (alist-get 'reply data) t) "  -> ")
+                    (when thread (format "[%d/%d] " (alist-get 'position thread)
+                                         (alist-get 'total thread)))
+                    (alist-get 'thread data)))))
+
+(defun matrix-export--entries ()
+  (matrix-export--load-read-state)
+  (cl-loop for group in (reverse (matrix-export--view-order matrix-export--view))
+           append (mapcar (lambda (row) (list (matrix-export--occurrence row)
+                                             (matrix-export--columns row)))
+                          (matrix-export--group-visible group))))
+
+(defun matrix-export--print-columns (key columns unread)
+  (let ((start (point)))
+    (tabulated-list-print-entry key columns)
+    (when unread
+      (let ((inhibit-read-only t))
+        (add-face-text-property start (point) 'matrix-export-unread)))))
+
+(defun matrix-export--locate-row (row position)
+  (if (matrix-export--row-marker row)
+      (set-marker (matrix-export--row-marker row) position)
+    (setf (matrix-export--row-marker row) (copy-marker position t))))
+
+(defun matrix-export--print-row (key columns)
+  (let ((row (matrix-export--lookup key))
+        (start (point)))
+    (matrix-export--print-columns key columns
+                                  (matrix-export--row-unread-p row (matrix-export--view-read-state matrix-export--view)))
+    (matrix-export--locate-row row start)))
+
+(defun matrix-export--render-rows (rows messages)
+  "Insert ROWS as one block, then index their visible positions."
+  (when rows
+    (let* ((format tabulated-list-format)
+           (padding tabulated-list-padding)
+           (entries (mapcar (lambda (row)
+                              (list (matrix-export--occurrence row)
+                                    (matrix-export--columns row)
+                                    (matrix-export--row-unread-p row messages)))
+                            rows))
+           (start (point))
+           offsets
+           (text (with-temp-buffer
+                   (setq tabulated-list-format format tabulated-list-padding padding)
+                   (dolist (entry entries)
+                     (push (1- (point)) offsets)
+                     (apply #'matrix-export--print-columns entry))
+                   (buffer-string))))
+      (let ((inhibit-read-only t))
+        (insert text))
+      (cl-mapc (lambda (row offset)
+                 (matrix-export--locate-row row (+ start offset)))
+               rows (nreverse offsets)))))
+
+(defun matrix-export--position (row)
+  (when (and row (matrix-export--row-marker row))
+    (marker-position (matrix-export--row-marker row))))
+
+(defun matrix-export--row-end (row)
+  (save-excursion
+    (goto-char (matrix-export--position row))
+    (line-beginning-position 2)))
+
+(defun matrix-export--erase-row (row)
+  (when-let* ((start (matrix-export--position row)))
+    (let ((inhibit-read-only t))
+      (delete-region start (matrix-export--row-end row))
+      (set-marker (matrix-export--row-marker row) nil))))
+
+(defun matrix-export--refresh-unread-row (row messages)
+  (when-let* ((start (matrix-export--position row)))
+    (let ((end (matrix-export--row-end row))
+          (inhibit-read-only t))
+      (matrix-export--clear-unread-face start end)
+      (when (matrix-export--row-unread-p row messages)
+        (add-face-text-property start end 'matrix-export-unread)))))
+
+(defun matrix-export--refresh-root (group messages)
+  (when-let* ((root (matrix-export--group-root group)))
+    (matrix-export--refresh-unread-row root messages)))
+
+(defun matrix-export--rebase-read-state (messages)
+  "Recompute derived styling when a view changes its preference map."
+  (setf (matrix-export--view-read-state matrix-export--view) messages)
+  (dolist (group (matrix-export--view-order matrix-export--view))
+    (setf (matrix-export--group-unread group)
+          (cl-count-if (lambda (row)
+                         (and (matrix-export--reply-p row)
+                              (matrix-export--message-unread-p row messages)))
+                       (matrix-export--group-results group)))
+    (maphash (lambda (_ row) (matrix-export--refresh-unread-row row messages))
+             (matrix-export--group-rows group)))
+  (set-buffer-modified-p nil))
+
+(defun matrix-export--apply-read-rows (ids messages)
+  (let ((groups (make-hash-table :test 'eq)))
+    (maphash
+     (lambda (id _)
+       (dolist (row (gethash id (matrix-export--view-messages matrix-export--view)))
+         (let ((group (matrix-export--group (matrix-export--row-group row))))
+           (when (and (matrix-export--reply-p row) (matrix-export--archived-p row))
+             (cl-incf (matrix-export--group-unread group) (if (gethash id messages) -1 1))
+             (puthash group t groups))
+           (matrix-export--refresh-unread-row row messages))))
+     ids)
+    (maphash
+     (lambda (group _)
+       (matrix-export--refresh-root group messages))
+     groups))
+  (set-buffer-modified-p nil))
+
+(defun matrix-export--add-row (group data role)
+  (let* ((id (matrix-export--data-id data))
+         (row (make-matrix-export--row :id id :group (matrix-export--group-id group)
+                                       :role role :data data)))
+    (puthash id row (matrix-export--group-rows group))
+    (push row (gethash id (matrix-export--view-messages matrix-export--view)))
+    row))
+
+(defun matrix-export--merge-result (data folds messages)
+  "Merge DATA into the view; return the row and its previous role, if any."
+  (let* ((id (matrix-export--data-id data))
+         (thread (matrix-export--data-thread data))
+         (key (or thread id))
+         (group (or (matrix-export--group key)
+                    (let ((new (make-matrix-export--group :id key :thread thread
+                                                         :folded (and thread (gethash key folds)))))
+                      (puthash key new (matrix-export--view-groups matrix-export--view))
+                      (push new (matrix-export--view-order matrix-export--view))
+                      new)))
+         (row (gethash id (matrix-export--group-rows group)))
+         (previous (and row (matrix-export--row-role row))))
+    (unless (eq previous 'result)
+      (if row
+          (progn
+            (if (eq previous 'before)
+                (setf (matrix-export--group-before group) (delq row (matrix-export--group-before group)))
+              (setf (matrix-export--group-after group) (delq row (matrix-export--group-after group))))
+            (setf (matrix-export--row-role row) 'result
+                  (matrix-export--row-data row) data))
+        (setq row (matrix-export--add-row group data 'result)))
+      (push row (matrix-export--group-results group))
+      (cl-incf (matrix-export--view-count matrix-export--view))
+      (when (and (matrix-export--reply-p row) (matrix-export--message-unread-p row messages))
+        (cl-incf (matrix-export--group-unread group)))
+      (cons row previous))))
+
+(defun matrix-export--result-position (group)
+  (let ((prior (cadr (matrix-export--group-results group))))
+    (cond
+     ((matrix-export--position prior) (matrix-export--row-end prior))
+     ((matrix-export--group-before group)
+      (matrix-export--row-end (car (last (matrix-export--group-before group)))))
+     (t (point-max)))))
+
+(defun matrix-export--select-visible (key)
+  (when-let* ((row (matrix-export--lookup key))
+              (visible (if (matrix-export--position row)
+                           row
+                         (matrix-export--group-root (matrix-export--group (matrix-export--row-group row)))))
+              (position (matrix-export--position visible)))
+    (unless (equal (tabulated-list-get-id) (matrix-export--occurrence visible))
+      (goto-char position))
+    (setf (matrix-export--view-selected matrix-export--view) (matrix-export--occurrence visible))
+    t))
+
+(defun matrix-export--capture-selection ()
+  (let ((key (tabulated-list-get-id)))
+    (unless (equal key (matrix-export--view-selected matrix-export--view))
+      (setf (matrix-export--view-pending matrix-export--view) nil
+            (matrix-export--view-selected matrix-export--view) key))))
+
+(defun matrix-export--restore-pending ()
+  (when-let* ((pending (matrix-export--view-pending matrix-export--view))
+              (row (or (matrix-export--lookup pending)
+                       (seq-find (lambda (row) (eq (matrix-export--row-role row) 'result))
+                                 (gethash (cdr pending) (matrix-export--view-messages matrix-export--view)))))
+              ((matrix-export--select-visible (matrix-export--occurrence row))))
+    (setf (matrix-export--view-pending matrix-export--view) nil)
+    t))
+
+(defun matrix-export--append-search-rows (rows)
+  (matrix-export--capture-selection)
+  (let ((selected (matrix-export--view-selected matrix-export--view))
+        (folds (matrix-export--saved-folds))
+        (messages (matrix-export--load-read-state))
+        (dirty (make-hash-table :test 'eq))
+        (windows (matrix-export--window-anchors))
+        appended insertion)
+    (save-excursion
+      (cl-labels ((flush ()
+                    (when appended
+                      (goto-char insertion)
+                      (matrix-export--render-rows (nreverse appended) messages)
+                      (setq appended nil insertion nil))))
+        (dolist (data rows)
+          (when-let* ((change (matrix-export--merge-result data folds messages)))
+            (let* ((row (car change))
+                   (previous (cdr change))
+                   (group (matrix-export--group (matrix-export--row-group row)))
+                   (prior (cadr (matrix-export--group-results group)))
+                   (hidden (and (matrix-export--group-folded group) (matrix-export--reply-p row))))
+              (when previous
+                (flush)
+                (matrix-export--erase-row row))
+              (unless hidden
+                (when (and appended
+                           (not (or (eq prior (car appended))
+                                    (and (not prior) (= insertion (point-max))))))
+                  (flush))
+                (unless appended (setq insertion (matrix-export--result-position group)))
+                (push row appended))
+              (when hidden (puthash group t dirty)))))
+        (flush))
+      (maphash (lambda (group _) (matrix-export--refresh-root group messages)) dirty))
+    (let ((restored (matrix-export--restore-pending)))
+      (unless (or restored (matrix-export--select-visible selected))
+        (goto-char (point-min))
+        (setf (matrix-export--view-selected matrix-export--view) (tabulated-list-get-id)))
+      (unless restored (matrix-export--restore-window-anchors windows))
+      (matrix-export--refresh-selection restored)))
+  (set-buffer-modified-p nil))
+
+(defun matrix-export--window-anchors ()
+  (mapcar (lambda (window)
+            (cons window (tabulated-list-get-id (window-start window))))
+          (get-buffer-window-list (current-buffer) nil t)))
+
+(defun matrix-export--restore-window-anchors (anchors)
+  (dolist (window anchors)
+    (when-let* ((position (matrix-export--position (matrix-export--lookup (cdr window))))
+                ((/= position (window-start (car window)))))
+      (set-window-start (car window) position t))))
+
+(defun matrix-export--rerender-group (group old-visible selected)
+  (let ((start (matrix-export--position (car old-visible)))
+        (inhibit-read-only t))
+    (when start
+      (let ((windows (matrix-export--window-anchors)))
+        (delete-region start (matrix-export--row-end (car (last old-visible))))
+        (dolist (row old-visible) (set-marker (matrix-export--row-marker row) nil))
+        (goto-char start)
+        (let ((messages (matrix-export--load-read-state)))
+          (matrix-export--render-rows (matrix-export--group-visible group) messages))
+        (matrix-export--select-visible selected)
+        (matrix-export--restore-window-anchors windows))))
+  (set-buffer-modified-p nil)
+  (matrix-export--refresh-selection))
+
+(defun matrix-export--selected-row ()
+  (matrix-export--lookup (matrix-export--view-selected matrix-export--view)))
+
+(defun matrix-export--choose-row ()
+  (setf (matrix-export--view-pending matrix-export--view) nil
+        (matrix-export--view-selected matrix-export--view) (tabulated-list-get-id))
+  (matrix-export--selected-row))
 
 (defun matrix-export-toggle-thread ()
   "Fold or unfold the thread at point."
   (interactive)
-  (when-let* ((thread (and matrix-export--threaded
-                          (matrix-export--thread-key (tabulated-list-get-entry)))))
-    (let ((folded (not (gethash thread matrix-export--folded-threads)))
-          (inhibit-read-only t))
-      (when (matrix-export--save-fold thread folded)
-        (beginning-of-line)
-        (while (and (not (bobp)) (not (equal thread (tabulated-list-get-id))))
-          (forward-line -1))
-        (let ((root (list thread (tabulated-list-get-entry))))
-          (save-excursion
-            (forward-line 1)
-            (if (not folded)
-                (let ((replies (cdr (member root tabulated-list-entries))))
-                  (remhash thread matrix-export--folded-threads)
-                  (while (equal thread (matrix-export--thread-key (cadar replies)))
-                    (apply #'matrix-export--print-row (pop replies))))
-              (puthash thread t matrix-export--folded-threads)
-              (let ((start (point)))
-                (while (equal thread (matrix-export--thread-key (tabulated-list-get-entry)))
-                  (forward-line 1))
-                (delete-region start (point))))))
-        (matrix-export--refresh-unread-row (point) (line-beginning-position 2))
-        (set-buffer-modified-p nil)
-        (matrix-export--refresh-selection)))))
+  (when-let* ((row (matrix-export--choose-row))
+              ((eq (matrix-export--row-role row) 'result))
+              (group (matrix-export--group (matrix-export--row-group row)))
+              ((matrix-export--group-thread group))
+              ((matrix-export--view-threaded matrix-export--view)))
+    (let ((folded (not (matrix-export--group-folded group)))
+          (visible (matrix-export--group-visible group)))
+      (when (matrix-export--save-fold (matrix-export--group-id group) folded)
+        (setf (matrix-export--group-folded group) folded)
+        (matrix-export--rerender-group group visible
+                                       (cons (matrix-export--group-id group)
+                                             (matrix-export--group-id group)))))))
 
-(defun matrix-export--refresh-selection (&optional reload-preview)
-  (hl-line-highlight)
-  (matrix-export--follow-selection reload-preview))
+(defun matrix-export-mark-read ()
+  "Mark the current message, folded thread, or selected messages as read locally."
+  (interactive)
+  (let (ids)
+    (if (use-region-p)
+        (let ((start (region-beginning)) (end (region-end)))
+          (if (and (= start (point-min)) (= end (point-max)))
+              (maphash (lambda (id _) (push id ids)) (matrix-export--view-messages matrix-export--view))
+            (save-excursion
+              (goto-char start)
+              (while (< (point) end)
+                (when-let* ((id (matrix-export--message-row-id))) (push id ids))
+                (forward-line 1))))
+          (deactivate-mark))
+      (when-let* ((row (matrix-export--choose-row))
+                  (group (matrix-export--group (matrix-export--row-group row))))
+        (setq ids (if (and (eq (matrix-export--row-role row) 'result)
+                           (matrix-export--group-folded group))
+                      (mapcar #'matrix-export--row-id (matrix-export--group-results group))
+                    (list (matrix-export--row-id row))))))
+    (when ids
+      (matrix-export--mark-read
+       (seq-filter (lambda (id)
+                     (seq-some #'matrix-export--archived-p
+                               (gethash id (matrix-export--view-messages matrix-export--view))))
+                   ids)))
+    (matrix-export--refresh-selection)))
 
-(defun matrix-export--row-group (&optional position)
-  (let ((entry (tabulated-list-get-entry position)))
-    (when entry
-      (or (matrix-export--context-group entry)
-          (matrix-export--thread-key entry)
-          (tabulated-list-get-id position)))))
-
-(defun matrix-export--insert-context-row (row group seen)
-  (when row
-    (let* ((record (matrix-export--tabulated-row row))
-           (id (car record))
-           (entry (cadr record)))
-      (unless (gethash id seen)
-        (aset entry 3 (propertize (concat "  [Context] " (aref entry 3))
-                                 'matrix-export-context group))
-        (matrix-export--print-row id entry)
-        (push record matrix-export--context-entries)
-        (puthash id t seen)
-        t))))
-
-(defun matrix-export--insert-room-context (group older newer)
-  (let ((selection (copy-marker (point) t))
-        (seen (make-hash-table :test 'equal))
-        (inhibit-read-only t)
-        start added)
-    (when (gethash group matrix-export--folded-threads)
-      (let ((replies (cdr (seq-drop-while (lambda (row) (not (equal group (car row))))
-                                           tabulated-list-entries))))
-        (while (equal group (matrix-export--thread-key (cadar replies)))
-          (puthash (caar replies) t seen)
-          (setq replies (cdr replies)))))
-    (unwind-protect
-        (progn
-          (beginning-of-line)
-          (while (and (not (bobp))
-                      (equal group (matrix-export--row-group (line-beginning-position 0))))
-            (forward-line -1))
-          (setq start (point))
-          (while (and (not (eobp)) (equal group (matrix-export--row-group)))
-            (puthash (tabulated-list-get-id) t seen)
-            (forward-line 1))
-          (setq added (matrix-export--insert-context-row older group seen))
-          (goto-char start)
-          (setq added (or (matrix-export--insert-context-row newer group seen) added))
-          (set-buffer-modified-p nil))
-      (goto-char selection)
-      (set-marker selection nil))
-    (matrix-export--refresh-selection)
+(defun matrix-export--merge-context (group older newer)
+  (let (added)
+    (dolist (item (list (cons older 'after) (cons newer 'before)))
+      (when (and (car item)
+                 (not (gethash (matrix-export--data-id (car item)) (matrix-export--group-rows group))))
+        (let ((row (matrix-export--add-row group (car item) (cdr item))))
+          (if (eq (cdr item) 'before)
+              (push row (matrix-export--group-before group))
+            (push row (matrix-export--group-after group)))
+          (setq added t))))
     added))
+
+(defun matrix-export--insert-room-context (key older newer)
+  (let* ((group (matrix-export--group key))
+         (visible (matrix-export--group-visible group))
+         (selected (tabulated-list-get-id)))
+    (when (matrix-export--merge-context group older newer)
+      (matrix-export--rerender-group group visible selected)
+      t)))
 
 (defun matrix-export-expand-room-context ()
   "Add the next older and newer messages from the selected message's room."
   (interactive)
-  (let ((id (matrix-export--message-row-id))
-        (group (matrix-export--row-group)))
-    (unless id
-      (user-error "Select an archived message to expand its room context"))
-    (let* ((bounds (alist-get group matrix-export--context-bounds nil nil #'equal))
-           (older-from (or (car bounds) (cdr id)))
-           (newer-from (or (cdr bounds) (cdr id)))
-           (entries tabulated-list-entries)
-           (command matrix-export--command)
-           (context
-            (with-temp-buffer
-              (let ((status (apply #'process-file (car command) nil '(t t) nil
-                                   (append (cdr command)
-                                           (list "context" (concat "--room=" (car id))
-                                                 (concat "--event=" (cdr id))
-                                                 (concat "--older-from=" older-from)
-                                                 (concat "--newer-from=" newer-from))))))
-                (unless (eq status 0)
-                  (user-error "%s" (string-trim (buffer-string))))
-                (goto-char (point-min))
-                (json-parse-buffer :object-type 'alist :null-object nil)))))
-      (when (and (eq entries tabulated-list-entries) (equal group (matrix-export--row-group)))
-        (let ((older (alist-get 'older context))
-              (newer (alist-get 'newer context)))
-          (setf (alist-get group matrix-export--context-bounds nil nil #'equal)
-                (cons (or (alist-get 'event_id older) older-from)
-                      (or (alist-get 'event_id newer) newer-from)))
-          (unless (matrix-export--insert-room-context group older newer)
-            (message (if (or older newer) "Adjacent room messages are already in this group"
-                       "No more messages in this room"))))))))
-
-(defun matrix-export--remove-replaced-context (entries)
-  (when matrix-export--context-entries
-    (let ((replacements (make-hash-table :test 'equal)))
-      (setq matrix-export--context-entries
-            (seq-remove (lambda (row)
-                          (when-let* ((id (car row))
-                                      (group (matrix-export--context-group (cadr row)))
-                                      (replacement (assoc id entries))
-                                      ((equal group (or (matrix-export--thread-key (cadr replacement))
-                                                        id))))
-                            (puthash (cons id group) replacement replacements)))
-                        matrix-export--context-entries))
-      (unless (zerop (hash-table-count replacements))
-        (cl-labels ((replacement-at-point ()
-                     (gethash (cons (tabulated-list-get-id)
-                                    (matrix-export--context-group (tabulated-list-get-entry)))
-                              replacements)))
-          (let ((selected (replacement-at-point))
-                (inhibit-read-only t))
-            (save-excursion
+  (let* ((row (or (matrix-export--choose-row)
+                  (user-error "Select an archived message to expand its room context")))
+         (id (or (matrix-export--message-row-id)
+                 (user-error "Select an archived message to expand its room context")))
+         (group (matrix-export--group (matrix-export--row-group row)))
+         (view matrix-export--view)
+         (bounds (matrix-export--group-bounds group))
+         (older-from (or (car bounds) (cdr id)))
+         (newer-from (or (cdr bounds) (cdr id)))
+         (command matrix-export--command)
+         (context
+          (with-temp-buffer
+            (let ((status (apply #'process-file (car command) nil '(t t) nil
+                                 (append (cdr command)
+                                         (list "context" (concat "--room=" (car id))
+                                               (concat "--event=" (cdr id))
+                                               (concat "--older-from=" older-from)
+                                               (concat "--newer-from=" newer-from))))))
+              (unless (eq status 0)
+                (user-error "%s" (string-trim (buffer-string))))
               (goto-char (point-min))
-              (while (not (eobp))
-                (if (replacement-at-point)
-                    (delete-region (point) (line-beginning-position 2))
-                  (forward-line 1))))
-            selected))))))
+              (json-parse-buffer :object-type 'alist :null-object nil)))))
+    (when (eq view matrix-export--view)
+      (let ((older (alist-get 'older context))
+            (newer (alist-get 'newer context)))
+        (setf (matrix-export--group-bounds group)
+              (cons (or (alist-get 'event_id older) older-from)
+                    (or (alist-get 'event_id newer) newer-from)))
+        (unless (matrix-export--insert-room-context (matrix-export--group-id group) older newer)
+          (message (if (or older newer) "Adjacent room messages are already in this group"
+                     "No more messages in this room")))))))
 
-(defun matrix-export--append-search-rows (entries)
-  (let ((selected (matrix-export--remove-replaced-context entries)))
-    (save-excursion
-      (goto-char (point-max))
-      (when-let* ((thread (matrix-export--thread-key (cadar entries))))
-        (while (and (not (bobp))
-                    (equal thread (matrix-export--context-group
-                                   (tabulated-list-get-entry (line-beginning-position 0)))))
-          (forward-line -1))
-        (while (equal thread (matrix-export--thread-key (cadar entries)))
-          (apply tabulated-list-printer (pop entries))))
-      (goto-char (point-max))
-      (dolist (entry entries)
-        (apply tabulated-list-printer entry)))
-    (when selected
-      (let* ((thread (matrix-export--thread-key (cadr selected)))
-             (id (if (and thread (gethash thread matrix-export--folded-threads))
-                     thread
-                   (car selected)))
-             (match (save-excursion
-                      (goto-char (point-min))
-                      (while (and (not (eobp))
-                                  (or (not (equal id (tabulated-list-get-id)))
-                                      (matrix-export--context-group (tabulated-list-get-entry))))
-                        (forward-line 1))
-                      (unless (eobp) (point)))))
-        (when match
-          (goto-char match))))
-    (set-buffer-modified-p nil)))
-
-(defun matrix-export--result-status (count loading)
-  (setq matrix-export--status
-        (format " %s%d %s%s" (if matrix-export--threaded "Threaded · " "")
-                count (if (= count 1) "result" "results")
-                (if loading " · Loading…" "")))
+(defun matrix-export--result-status ()
+  (let ((count (matrix-export--view-count matrix-export--view)))
+    (setq matrix-export--status
+          (format " %s%d %s%s" (if (matrix-export--view-threaded matrix-export--view) "Threaded · " "")
+                  count (if (= count 1) "result" "results")
+                  (if (matrix-export--view-loading matrix-export--view) " · Loading…" ""))))
   (force-mode-line-update))
 
-(defun matrix-export--clear-results ()
-  (matrix-export--reset-unread-replies)
-  (setq tabulated-list-entries nil
-        matrix-export--context-bounds nil
-        matrix-export--context-entries nil
-        matrix-export--pending-selection nil)
-  (tabulated-list-print)
+(defun matrix-export--clear-results (&optional pending loading)
+  (let ((old matrix-export--view))
+    (dolist (group (matrix-export--view-order old))
+      (maphash (lambda (_ row)
+                 (when (matrix-export--row-marker row)
+                   (set-marker (matrix-export--row-marker row) nil)))
+               (matrix-export--group-rows group)))
+    (setq matrix-export--view
+          (make-matrix-export--view :query (matrix-export--view-query old)
+                                    :threaded (matrix-export--view-threaded old)
+                                    :pending pending :loading loading)))
+  (let ((inhibit-read-only t)) (erase-buffer))
+  (when (buffer-live-p matrix-export--preview)
+    (with-current-buffer matrix-export--preview
+      (cl-incf matrix-export--preview-generation)
+      (matrix-export--cancel)))
+  (set-buffer-modified-p nil)
   (matrix-export--refresh-selection))
-
-(defun matrix-export--pending-selection-id ()
-  (when (and matrix-export--pending-selection
-             (= (cdr matrix-export--pending-selection) (point)))
-    (car matrix-export--pending-selection)))
 
 (defun matrix-export-refresh ()
   "Reload the current Matrix search and saved read and fold state."
   (interactive)
-  (setq matrix-export--fold-state nil)
-  (matrix-export--load-read-state t)
+  (matrix-export--capture-selection)
+  (let ((pending (or (matrix-export--view-pending matrix-export--view)
+                     (matrix-export--view-selected matrix-export--view))))
+    (matrix-export--load-read-state t)
+    (matrix-export--saved-folds t)
+    (matrix-export--clear-results pending t))
   (setq matrix-export--status " Searching…")
   (force-mode-line-update)
-  (setq matrix-export--pending-selection
-        (when-let* ((id (or (matrix-export--pending-selection-id) (tabulated-list-get-id))))
-          (cons id (point))))
-  (let ((first t)
-        (count 0)
-        tail)
+  (let ((view matrix-export--view))
     (matrix-export--request
-     (append (list "search" "--stream" (concat "--query=" matrix-export--query))
-             (when matrix-export--threaded (list "--threads")))
+     (append (list "search" "--stream" (concat "--query=" (matrix-export--view-query view)))
+             (when (matrix-export--view-threaded view) (list "--threads")))
      (lambda (_)
-       (cond (first (matrix-export--clear-results))
-             (matrix-export--pending-selection
-              (setq matrix-export--pending-selection nil)
-              (matrix-export--refresh-selection)))
-       (matrix-export--result-status count nil))
+       (when (eq view matrix-export--view)
+         (matrix-export--capture-selection)
+         (let ((pending (matrix-export--view-pending view)))
+           (setf (matrix-export--view-loading view) nil
+                 (matrix-export--view-pending view) nil)
+           (matrix-export--refresh-selection pending))
+         (matrix-export--result-status)))
      (lambda (rows)
-       (when first
-         (setq matrix-export--folded-threads (copy-hash-table (matrix-export--saved-folds)))
-         (matrix-export--reset-unread-replies))
-       (let* ((entries (mapcar #'matrix-export--tabulated-row rows))
-              (first-batch first)
-              (selected (matrix-export--pending-selection-id))
-              (continued (matrix-export--index-unread-replies entries)))
-         (if first
-             (progn
-               (setq first nil
-                     matrix-export--context-bounds nil
-                     matrix-export--context-entries nil
-                     tabulated-list-entries entries)
-               (tabulated-list-print t))
-           (matrix-export--append-search-rows entries)
-           (setcdr tail entries))
-         (when continued
-           (let ((ids (make-hash-table :test 'equal)))
-             (puthash continued t ids)
-             (matrix-export--refresh-unread-rows ids)))
-         (setq tail (last entries)
-               count (+ count (length entries)))
-         (let ((restored
-                (when selected
-                  (or (equal selected (tabulated-list-get-id))
-                      (when-let* ((entry (assoc selected entries))
-                                  (position (text-property-any (point-min) (point-max)
-                                                               'tabulated-list-id (car entry))))
-                        (goto-char position))))))
-           (setq matrix-export--pending-selection
-                 (when (and selected (not restored)) (cons selected (point))))
-           (matrix-export--refresh-selection (or first-batch restored)))
-         (matrix-export--result-status count t)
-         (when (and first-batch (get-buffer-window (current-buffer)))
-           (redisplay))))
-     #'matrix-export--clear-results)))
+       (when (eq view matrix-export--view)
+         (let ((first (zerop (matrix-export--view-count view))))
+           (matrix-export--append-search-rows rows)
+           (matrix-export--result-status)
+           (when (and first (get-buffer-window (current-buffer))) (redisplay)))))
+     (lambda () (when (eq view matrix-export--view) (matrix-export--clear-results))))))
 
 (defun matrix-export-toggle-threads ()
   "Toggle grouping by thread and sorting by latest activity."
   (interactive)
-  (setq matrix-export--threaded (not matrix-export--threaded))
+  (let ((view matrix-export--view))
+    (setf (matrix-export--view-threaded view) (not (matrix-export--view-threaded view))))
   (matrix-export-refresh))
 
 (defun matrix-export--search-query (query)
-  (unless (equal query matrix-export--query)
+  (unless (equal query (matrix-export--view-query matrix-export--view))
     (matrix-export--cancel)
-    (setq matrix-export--query query)
+    (setf (matrix-export--view-query matrix-export--view) query)
     (matrix-export--clear-results)
     (deactivate-mark))
   (matrix-export-refresh))
@@ -770,9 +865,11 @@ An empty query shows all messages."
 (defun matrix-export-show-room ()
   "Show all archived messages from the selected message's room."
   (interactive)
-  (let ((id (matrix-export--message-row-id)))
+  (let ((id (when-let* ((row (matrix-export--choose-row))
+                        ((matrix-export--archived-p row)))
+              (matrix-export--row-id row))))
     (unless id (user-error "Select an archived message to show its room"))
-    (setq matrix-export--threaded t)
+    (setf (matrix-export--view-threaded matrix-export--view) t)
     (matrix-export--search-query (concat "room:" (json-serialize (car id))))))
 
 (defun matrix-export--quit-search ()
@@ -783,7 +880,7 @@ An empty query shows all messages."
          (with-current-buffer matrix-export--preview
            (matrix-export--message-pane)))
     (matrix-export--kill-preview))
-   ((not (string-empty-p matrix-export--query))
+   ((not (string-empty-p (matrix-export--view-query matrix-export--view)))
     (matrix-export--search-query ""))))
 
 (defun matrix-export--quit ()
@@ -850,60 +947,65 @@ An empty query shows all messages."
         matrix-export--status (if id " Loading…" ""))
   (let ((inhibit-read-only t))
     (erase-buffer))
-  (if id
-      (matrix-export--request
-       (list "message" (concat "--room=" (car id)) (concat "--event=" (cdr id)))
-       #'matrix-export--show-message)
-    (matrix-export--cancel))
+  (let ((generation (cl-incf matrix-export--preview-generation)))
+    (if id
+        (matrix-export--request
+         (list "message" (concat "--room=" (car id)) (concat "--event=" (cdr id)))
+         (lambda (detail)
+           (when (= generation matrix-export--preview-generation)
+             (matrix-export--show-message detail))))
+      (matrix-export--cancel)))
   (force-mode-line-update))
 
 (defun matrix-export--follow-selection (&optional reload-preview)
-  (unless (matrix-export--pending-selection-id)
-    (setq matrix-export--pending-selection nil)
+  (matrix-export--capture-selection)
+  (unless (matrix-export--view-pending matrix-export--view)
     (when (buffer-live-p matrix-export--preview)
-      (let ((id (tabulated-list-get-id)))
+      (let ((id (when-let* ((row (matrix-export--selected-row))) (matrix-export--row-id row))))
         (with-current-buffer matrix-export--preview
           (when (and (matrix-export--message-pane)
                      (or (and reload-preview id)
                          (not (equal id matrix-export--preview-id))))
             (matrix-export--load-preview id)))))))
 
+(defun matrix-export--refresh-selection (&optional reload-preview)
+  (hl-line-highlight)
+  (matrix-export--follow-selection reload-preview))
+
 (defun matrix-export--row-range ()
-  (when (tabulated-list-get-id)
+  (when (matrix-export--row-at-point)
     (cons (line-beginning-position) (line-beginning-position 2))))
 
+(defun matrix-export--post-command ()
+  (when (and (matrix-export--view-pending matrix-export--view)
+             (eq this-command 'mouse-set-point))
+    (matrix-export--choose-row))
+  (matrix-export--follow-selection))
+
 (defun matrix-export--track-selection ()
-  (matrix-export--load-read-state)
   (setq-local hl-line-sticky-flag t
+              tabulated-list-entries #'matrix-export--entries
               tabulated-list-printer #'matrix-export--print-row
               hl-line-range-function #'matrix-export--row-range
               mode-line-process '(:eval (concat matrix-export--status
                                                 (when matrix-export--sync-process " · Syncing…"))))
-  (unless matrix-export--folded-threads
-    (setq matrix-export--folded-threads (copy-hash-table (matrix-export--saved-folds))))
-  (unless matrix-export--unread-replies
-    (matrix-export--reset-unread-replies)
-    (matrix-export--index-unread-replies tabulated-list-entries))
   (hl-line-mode 1)
-  (when (buffer-live-p matrix-export--preview)
-    (let ((owner (current-buffer)))
-      (with-current-buffer matrix-export--preview
-        (setq matrix-export--sync-log-owner owner))))
-  (add-hook 'post-command-hook #'matrix-export--follow-selection nil t))
+  (add-hook 'post-command-hook #'matrix-export--post-command nil t))
 
 (defun matrix-export-open-message ()
   "Preview the selected message or thread root below the list."
   (interactive)
-  (let* ((id (tabulated-list-get-id))
+  (let* ((id (when-let* ((row (matrix-export--choose-row))) (matrix-export--row-id row)))
          (owner (current-buffer))
          (directory default-directory)
          (command matrix-export--command)
+         (settings (mapcar (lambda (variable) (cons variable (symbol-value variable)))
+                           '(matrix-export-download-directory matrix-export-homeserver
+                             matrix-export-element-url)))
          (pane (when (buffer-live-p matrix-export--preview)
                  (with-current-buffer matrix-export--preview
                    (matrix-export--message-pane)))))
     (unless id (user-error "No message on this line"))
-    (unless (equal id (matrix-export--pending-selection-id))
-      (setq matrix-export--pending-selection nil))
     (unless (and pane (eq (window-frame pane) (selected-frame)))
       (let ((new-pane (split-window (selected-window) nil 'below)))
         (when pane
@@ -920,12 +1022,23 @@ An empty query shows all messages."
             matrix-export--preview-window pane
             matrix-export--sync-log-owner owner
             matrix-export--command command)
+      (dolist (setting settings)
+        (set (make-local-variable (car setting)) (cdr setting)))
       (matrix-export--load-preview id))))
 
 (defun matrix-export--selected-message ()
   (if (derived-mode-p 'matrix-export-message-mode)
-      matrix-export--preview-id
-    (tabulated-list-get-id)))
+      (let ((id matrix-export--preview-id)
+            (owner matrix-export--sync-log-owner))
+        (if (buffer-live-p owner)
+            (with-current-buffer owner
+              (unless (matrix-export--view-pending matrix-export--view)
+                (when (equal id (when-let* ((row (matrix-export--selected-row)))
+                                  (matrix-export--row-id row))) id)))
+          id))
+    (when-let* ((row (matrix-export--choose-row)))
+      (matrix-export--refresh-selection)
+      (matrix-export--row-id row))))
 
 (defun matrix-export-open-in-element ()
   "Open the selected or previewed message in Element Web."
@@ -1106,7 +1219,7 @@ An empty query shows all messages."
   (setq tabulated-list-format
         [("When" 17 nil) ("From" 18 nil) ("Space/Room" 30 nil) ("Thread" 0 nil)]
         tabulated-list-padding 0
-        matrix-export--threaded t)
+        matrix-export--view (make-matrix-export--view))
   (add-hook 'kill-buffer-hook #'matrix-export--cancel nil t)
   (add-hook 'kill-buffer-hook #'matrix-export--kill-preview nil t)
   (matrix-export--track-selection)
@@ -1140,11 +1253,6 @@ An empty query shows all messages."
     (setq default-directory directory
           matrix-export--command command)
     (matrix-export-refresh)))
-
-(dolist (buffer (buffer-list))
-  (with-current-buffer buffer
-    (when (derived-mode-p 'matrix-export-search-mode)
-      (matrix-export--track-selection))))
 
 (provide 'matrix-export)
 ;;; matrix-export.el ends here
