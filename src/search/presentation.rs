@@ -1,6 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
-use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
@@ -48,7 +51,7 @@ pub fn single_line(text: &str) -> String {
         .join(" ")
 }
 
-pub fn room_labels(rooms: &[Room]) -> RoomLabels {
+fn room_labels(rooms: &[Room]) -> RoomLabels {
     let names = rooms
         .iter()
         .map(|room| {
@@ -88,4 +91,40 @@ pub fn room_labels(rooms: &[Room]) -> RoomLabels {
             (room.clone(), path.join("/"))
         })
         .collect()
+}
+
+pub struct RoomCatalog {
+    rooms: Vec<Room>,
+    by_id: BTreeMap<OwnedRoomId, usize>,
+    labels: OnceCell<RoomLabels>,
+}
+
+impl RoomCatalog {
+    pub(super) fn new(rooms: Vec<Room>) -> Self {
+        let by_id = rooms
+            .iter()
+            .enumerate()
+            .map(|(i, room)| (room.info.id.clone(), i))
+            .collect();
+        Self {
+            rooms,
+            by_id,
+            labels: OnceCell::new(),
+        }
+    }
+
+    pub fn rooms(&self) -> &[Room] {
+        &self.rooms
+    }
+
+    pub fn get(&self, id: &RoomId) -> Option<&Room> {
+        self.by_id.get(id).map(|&i| &self.rooms[i])
+    }
+
+    pub fn label(&self, id: &RoomId) -> Option<&str> {
+        self.labels
+            .get_or_init(|| room_labels(&self.rooms))
+            .get(id)
+            .map(String::as_str)
+    }
 }

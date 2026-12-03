@@ -125,7 +125,7 @@ fn retries_changed_revision_after_incremental_publication() {
     };
     let request = search("release", None, Utc::now());
     let deadline = Instant::now() + TIMEOUT;
-    let old_revision = Reader::open(&source.root, None).unwrap().revision;
+    let old_revision = Reader::open(&source.root, None).unwrap().revision();
     let first = source
         .read(None, deadline, |reader| {
             search_page(reader, &request, deadline)
@@ -160,7 +160,7 @@ fn retries_changed_revision_after_incremental_publication() {
         .unwrap();
     assert_eq!(calls, 2);
     assert_eq!(next["messages"][0]["event_id"], "$new");
-    let current_revision = Reader::open(&source.root, None).unwrap().revision;
+    let current_revision = Reader::open(&source.root, None).unwrap().revision();
     assert_ne!(old_revision, current_revision);
     assert!(old_revision.same_generation(current_revision));
 

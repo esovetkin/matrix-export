@@ -4,16 +4,16 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use serde::Serialize;
 
 use crate::search::{
-    Message, Reader, Room, SearchQuery,
-    presentation::{RoomLabels, message_preview, room_labels, sender_display_name, single_line},
+    Message, ReadMode, Reader, Room, SearchQuery, consistent_read,
+    presentation::{RoomCatalog, message_preview, sender_display_name, single_line},
+    stream_read,
 };
 
-type RoomsById<'a> = BTreeMap<&'a RoomId, &'a Room>;
 type ThreadKey = (OwnedRoomId, OwnedEventId);
 const FIRST_BATCH: usize = 24;
 const THREAD_LOOKUP_RATIO: u64 = 8;
@@ -74,46 +74,57 @@ pub fn search(
 ) -> Result<()> {
     let query = query.trim();
     if !stream {
-        return write_json(&with_reader(root, account, |reader| {
-            collect_rows(reader, query, threads)
-        })?);
+        return write_json(&consistent_read(
+            root,
+            account,
+            ReadMode::Latest,
+            || Ok(()),
+            |reader| collect_rows(reader, query, threads),
+        )?);
     }
 
-    let reader = Reader::open(root, account)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
-    let mut batch = Vec::new();
-    let mut limit = FIRST_BATCH;
-    visit_rows(&reader, query, threads, |row| {
-        batch.push(row);
-        if batch.len() == limit {
-            if limit == FIRST_BATCH {
-                ensure_current_reader(root, account, &reader)?;
-            }
-            write_json_line(&mut output, &batch)?;
-            batch.clear();
-            limit = 128;
-        }
-        Ok(())
-    })?;
-    ensure_current_reader(root, account, &reader)?;
-    if !batch.is_empty() {
-        write_json_line(&mut output, &batch)?;
-    }
-    Ok(())
+    stream_rows(root, account, query, threads, |batch| {
+        write_json_line(&mut output, batch)
+    })
 }
 
-fn ensure_current_reader(root: &Path, account: Option<&str>, reader: &Reader) -> Result<()> {
-    ensure!(
-        reader.is_current(root, account)?,
-        "search index changed while reading it; retry the command"
-    );
-    Ok(())
+fn stream_rows(
+    root: &Path,
+    account: Option<&str>,
+    query: &str,
+    threads: bool,
+    emit: impl FnMut(&Vec<Row>) -> Result<()>,
+) -> Result<()> {
+    stream_read(
+        root,
+        account,
+        |reader, emit| {
+            let mut batch = Vec::new();
+            let mut limit = FIRST_BATCH;
+            visit_rows(reader, query, threads, |row| {
+                batch.push(row);
+                if batch.len() == limit {
+                    emit(&batch)?;
+                    batch.clear();
+                    limit = 128;
+                }
+                Ok(())
+            })?;
+            Ok((!batch.is_empty()).then_some(batch))
+        },
+        emit,
+    )
 }
 
 pub fn message(root: &Path, account: Option<&str>, room: &RoomId, event: &EventId) -> Result<()> {
-    write_json(&with_reader(root, account, |reader| {
-        message_detail(reader, room, event)
-    })?)
+    write_json(&consistent_read(
+        root,
+        account,
+        ReadMode::Latest,
+        || Ok(()),
+        |reader| message_detail(reader, room, event),
+    )?)
 }
 
 pub fn context(
@@ -123,30 +134,32 @@ pub fn context(
     older_from: &EventId,
     newer_from: &EventId,
 ) -> Result<()> {
-    write_json(&with_reader(root, account, |reader| {
-        let (older, newer) = reader.room_context(room, older_from, newer_from)?;
-        let rooms = reader.rooms()?;
-        let labels = room_labels(&rooms);
-        let rooms = rooms.iter().map(|room| (&*room.info.id, room)).collect();
-        let row = |message: Message| {
-            let room = message.room_id.clone();
-            let event = message.event_id.clone();
-            Summary::from(message).row(&labels, &rooms, room, event, false, None)
-        };
-        Ok(RoomContext {
-            older: older.map(row),
-            newer: newer.map(row),
-        })
-    })?)
+    write_json(&consistent_read(
+        root,
+        account,
+        ReadMode::Latest,
+        || Ok(()),
+        |reader| {
+            let (older, newer) = reader.room_context(room, older_from, newer_from)?;
+            let rooms = reader.room_catalog(|| Ok(()))?;
+            let row = |message: Message| {
+                let room = message.room_id.clone();
+                let event = message.event_id.clone();
+                Summary::from(message).row(rooms, room, event, false, None)
+            };
+            Ok(RoomContext {
+                older: older.map(row),
+                newer: newer.map(row),
+            })
+        },
+    )?)
 }
 
 fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Detail> {
-    let rooms = reader.rooms()?;
+    let rooms = reader.room_catalog(|| Ok(()))?;
     let info = rooms
-        .iter()
-        .find(|entry| entry.info.id == room)
+        .get(room)
         .context("room is unavailable in the local index")?;
-    let labels = room_labels(&rooms);
     let message = reader.message(room, event)?;
     let in_reply_to = message
         .as_ref()
@@ -160,9 +173,9 @@ fn message_detail(reader: &Reader, room: &RoomId, event: &EventId) -> Result<Det
         .transpose()?;
     Ok(Detail {
         message: describe_message(info, event, message.as_ref()),
-        room: labels
-            .get(room)
-            .cloned()
+        room: rooms
+            .label(room)
+            .map(str::to_owned)
             .unwrap_or_else(|| room.to_string()),
         in_reply_to,
     })
@@ -192,25 +205,6 @@ fn write_json_line(out: &mut impl Write, data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn with_reader<T>(
-    root: &Path,
-    account: Option<&str>,
-    read: impl Fn(&Reader) -> Result<T>,
-) -> Result<T> {
-    for _ in 0..3 {
-        let reader = Reader::open(root, account)?;
-        match read(&reader) {
-            Err(error) if Reader::is_modified(&error) => continue,
-            result => {
-                if reader.is_current(root, account)? {
-                    return result;
-                }
-            }
-        }
-    }
-    bail!("search index changed while reading it; retry the command")
-}
-
 struct Summary {
     when: i64,
     from: String,
@@ -228,20 +222,19 @@ impl Summary {
 
     fn row(
         self,
-        labels: &RoomLabels,
-        rooms: &RoomsById<'_>,
+        rooms: &RoomCatalog,
         room_id: OwnedRoomId,
         event_id: OwnedEventId,
         reply: bool,
         thread_info: Option<ThreadPosition>,
     ) -> Row {
         Row {
-            room: labels
-                .get(&room_id)
-                .cloned()
+            room: rooms
+                .label(&room_id)
+                .map(str::to_owned)
                 .unwrap_or_else(|| room_id.to_string()),
             display_name: rooms
-                .get(&*room_id)
+                .get(&room_id)
                 .and_then(|room| sender_display_name(room, &self.from)),
             room_id,
             event_id,
@@ -299,9 +292,7 @@ fn visit_rows(
         }
     }
 
-    let rooms = reader.rooms()?;
-    let labels = room_labels(&rooms);
-    let rooms: RoomsById<'_> = rooms.iter().map(|room| (&*room.info.id, room)).collect();
+    let rooms = reader.room_catalog(|| Ok(()))?;
     if !threads && collect_matches && matched.len() <= FIRST_BATCH {
         let mut rows = Vec::with_capacity(matched.len());
         for ((room, root), (when, _)) in matched {
@@ -309,7 +300,7 @@ fn visit_rows(
                 .message(&room, &root)?
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
-            rows.push(summary.row(&labels, &rooms, room, root, false, None));
+            rows.push(summary.row(rooms, room, root, false, None));
         }
         rows.sort_unstable_by(|left, right| {
             (right.when, &right.room_id, &right.event_id).cmp(&(
@@ -336,8 +327,7 @@ fn visit_rows(
                 .map(Summary::from)
                 .unwrap_or_else(|| Summary::missing_root(when));
             emit(summary.row(
-                &labels,
-                &rooms,
+                rooms,
                 room.clone(),
                 root.clone(),
                 false,
@@ -355,8 +345,7 @@ fn visit_rows(
                     for reply in page.0 {
                         let event = reply.event_id.clone();
                         emit(Summary::from(reply).row(
-                            &labels,
-                            &rooms,
+                            rooms,
                             room.clone(),
                             event,
                             true,
@@ -467,6 +456,87 @@ mod tests {
         matrix::{Membership, RoomInfo, update_member_names},
         search::{advance_to, ensure_current},
     };
+
+    #[test]
+    fn cli_latest_retries_and_stream_does_not_restart_after_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("archive");
+        let account = "@alice:example.test";
+        let mut archive = Archive::open(&root, account, "https://example.test/").unwrap();
+        let info = RoomInfo {
+            id: "!main:example.test".try_into().unwrap(),
+            name: Some("Main".into()),
+            membership: Membership::Joined,
+            via: Vec::new(),
+            space_children: Vec::new(),
+            member_names: Default::default(),
+        };
+        let rooms = [info];
+        let event = |i: i64| {
+            Event::from_raw(&rooms[0].id, json!({
+            "type": "m.room.message", "event_id": format!("$event{i}"), "origin_server_ts": i,
+            "sender": account, "content": {"msgtype": "m.text", "body": "fixture message"}
+        })).unwrap().unwrap()
+        };
+        let run = archive.start(&rooms, false, None).unwrap();
+        archive
+            .commit_page(
+                &run,
+                &rooms[0].id,
+                &(0..160).map(event).collect::<Vec<_>>(),
+                None,
+            )
+            .unwrap();
+        let publication = archive.publish_fixture(&run).unwrap();
+        let current = archive.published_snapshot().unwrap().unwrap();
+        advance_to(&archive, &publication, &current, None).unwrap();
+        drop(current);
+
+        let mut calls = 0;
+        let rows = consistent_read(
+            &root,
+            Some(account),
+            ReadMode::Latest,
+            || Ok(()),
+            |reader| {
+                calls += 1;
+                let rows = collect_rows(reader, "room:Main", false)?;
+                if calls == 1 {
+                    let run = archive.start(&rooms, false, None)?;
+                    archive.commit_page(&run, &rooms[0].id, &[event(160)], None)?;
+                    let publication = archive.publish_fixture(&run)?;
+                    let current = archive.published_snapshot()?.unwrap();
+                    advance_to(&archive, &publication, &current, None)?;
+                }
+                Ok(rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(rows.len(), 161);
+        assert_eq!(rows[0].event_id.as_str(), "$event160");
+        drop(archive);
+
+        let mut outputs = Vec::new();
+        let error = stream_rows(&root, Some(account), "room:Main", false, |batch| {
+            outputs.extend(batch.iter().map(|row| row.event_id.clone()));
+            if outputs.len() == FIRST_BATCH {
+                crate::search::rebuild_local(&root, Some(account))?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::search::ReadFailure>(),
+            Some(crate::search::ReadFailure::Changed)
+        ));
+        assert_eq!(outputs.len(), FIRST_BATCH + 128);
+        assert!(
+            outputs
+                .iter()
+                .eq(rows.iter().take(outputs.len()).map(|row| &row.event_id))
+        );
+    }
 
     #[test]
     fn collapsed_search_tie_order_is_consistent_across_query_sizes() {

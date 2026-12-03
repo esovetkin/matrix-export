@@ -25,8 +25,9 @@ use tokio::sync::Semaphore;
 use crate::{
     event::EventStatus,
     search::{
-        Message, Reader, Revision, Room, SearchQuery, UnsupportedNgramWildcard,
-        presentation::{RoomLabels, message_preview, room_labels, sender_display_name},
+        Message, ReadFailure, ReadMode, Reader, Revision, Room, SearchQuery,
+        UnsupportedNgramWildcard, consistent_read,
+        presentation::{RoomCatalog, message_preview, sender_display_name},
     },
 };
 
@@ -102,10 +103,10 @@ struct Identity {
 }
 
 impl Identity {
-    fn project(message: &Message, room: &Room, labels: &RoomLabels) -> Self {
-        let label = labels
-            .get(&message.room_id)
-            .map_or(room.label(), String::as_str);
+    fn project(message: &Message, room: &Room, rooms: &RoomCatalog) -> Self {
+        let label = rooms
+            .label(&message.room_id)
+            .unwrap_or_else(|| room.label());
         Self {
             room_id: message.room_id.to_string(),
             room: label[..label.floor_char_boundary(MAX_LABEL)].to_owned(),
@@ -363,32 +364,19 @@ impl Source {
         mut operation: impl FnMut(&Reader) -> Result<T>,
     ) -> Result<T> {
         let account = self.account.as_ref().map(|user| user.as_str());
-        for _ in 0..3 {
-            check_deadline(deadline)?;
-            let reader = match Reader::open(&self.root, account) {
-                Ok(reader) => reader,
-                Err(error) if Reader::is_modified(&error) => continue,
-                Err(_) => return Err(ToolError::IndexUnavailable.into()),
-            };
-            let revision = reader.revision;
-            anyhow::ensure!(
-                expected.is_none_or(|value| value == revision),
-                ToolError::StaleCursor
-            );
-            let result = operation(&reader);
-            if result.as_ref().is_err_and(Reader::is_modified) {
-                continue;
-            }
-            check_deadline(deadline)?;
-            match reader.is_current(&self.root, account) {
-                Ok(true) => return result,
-                Ok(false) if expected.is_some() => return Err(ToolError::StaleCursor.into()),
-                Ok(false) => {}
-                Err(error) if Reader::is_modified(&error) => {}
-                Err(_) => return Err(ToolError::IndexUnavailable.into()),
-            }
-        }
-        Err(ToolError::IndexUnavailable.into())
+        let mode = expected.map_or(ReadMode::Latest, ReadMode::Continuation);
+        consistent_read(
+            &self.root,
+            account,
+            mode,
+            || check_deadline(deadline),
+            &mut operation,
+        )
+        .map_err(|error| match error.downcast_ref::<ReadFailure>() {
+            Some(ReadFailure::StaleContinuation) => ToolError::StaleCursor.into(),
+            Some(_) => ToolError::IndexUnavailable.into(),
+            None => error,
+        })
     }
 }
 
@@ -422,17 +410,17 @@ fn search_page(reader: &Reader, request: &ValidatedSearch, deadline: Instant) ->
     if candidates.is_empty() {
         return Ok(serde_json::to_value(page)?);
     }
-    let rooms = reader.rooms_with_checkpoint(|| check_deadline(deadline))?;
-    let labels = room_labels(&rooms);
+    let rooms = reader.room_catalog(|| check_deadline(deadline))?;
     let mut has_more = candidates.len() > request.limit;
     candidates.truncate(request.limit);
     let mut keys = Vec::with_capacity(candidates.len());
     for message in candidates {
-        let room =
-            find_room(&rooms, &message.room_id).context("indexed room metadata is missing")?;
+        let room = rooms
+            .get(&message.room_id)
+            .context("indexed room metadata is missing")?;
         keys.push(message.sort_key());
         page.messages.push(Hit {
-            identity: Identity::project(&message, room, &labels),
+            identity: Identity::project(&message, room, rooms),
             snippet: message_preview(&message, 768),
         });
     }
@@ -440,7 +428,7 @@ fn search_page(reader: &Reader, request: &ValidatedSearch, deadline: Instant) ->
         check_deadline(deadline)?;
         page.next_cursor = if has_more {
             Some(request.continuation(
-                reader.revision,
+                reader.revision(),
                 keys.last().ok_or(ToolError::ResultTooLarge)?,
             )?)
         } else {
@@ -470,9 +458,11 @@ fn get_message(
     let message = reader
         .message(room_id, event_id)?
         .ok_or(ToolError::MessageNotFound)?;
-    let rooms = reader.rooms_with_checkpoint(|| check_deadline(deadline))?;
-    let room = find_room(&rooms, room_id).context("indexed room metadata is missing")?;
-    let identity = Identity::project(&message, room, &room_labels(&rooms));
+    let rooms = reader.room_catalog(|| check_deadline(deadline))?;
+    let room = rooms
+        .get(room_id)
+        .context("indexed room metadata is missing")?;
+    let identity = Identity::project(&message, room, rooms);
     let text = message.description();
     let length = text.floor_char_boundary(MAX_BODY);
     let mut result = MessageResult {
@@ -494,10 +484,6 @@ fn get_message(
             .truncate(detail.body.floor_char_boundary(detail.body.len() / 2));
         detail.body_truncated = true;
     }
-}
-
-fn find_room<'a>(rooms: &'a [Room], id: &OwnedRoomId) -> Option<&'a Room> {
-    rooms.iter().find(|room| room.info.id == *id)
 }
 
 fn bounded_payload(payload: &impl Serialize) -> Result<Option<Value>> {

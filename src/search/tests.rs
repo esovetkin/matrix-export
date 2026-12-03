@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, fs, time::Instant};
 
-use matrix_sdk::ruma::{OwnedRoomId, RoomId, room_id};
+use matrix_sdk::ruma::{EventId, OwnedRoomId, RoomId, room_id};
 use serde_json::{Value, json};
 
 use super::*;
@@ -150,7 +150,10 @@ fn previous_index_version_requires_a_rebuild() {
         panic!("previous index version opened");
     };
     assert!(error.to_string().contains("index rebuild"));
-    assert!(verify_current_for_maintenance(&root, &snapshot).is_err());
+    assert!(matches!(
+        inspect_index(&root, snapshot.stamp()).unwrap(),
+        IndexState::Incompatible(_)
+    ));
 
     ensure_current(&archive, &snapshot, &snapshot.rooms().unwrap(), None).unwrap();
     assert!(!directory.exists());
@@ -252,7 +255,7 @@ fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_conten
         0
     );
     assert_eq!(search_count(&reader, "attachment:untrustedfilename"), 0);
-    let original_revision = reader.revision;
+    let original_revision = reader.revision();
     drop(reader);
 
     let run = archive.start(&rooms, false, None).unwrap();
@@ -268,7 +271,7 @@ fn encrypted_thread_placeholders_are_grouped_without_projecting_untrusted_conten
     let after = archive.published_snapshot().unwrap().unwrap();
     advance_to(&archive, &publication, &after, None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
-    assert!(reader.revision.same_generation(original_revision));
+    assert!(reader.revision().same_generation(original_revision));
     assert_eq!(reader.thread_size(&ROOM_ID, root_id).unwrap(), 2);
     let (replies, _) = reader.timeline(&ROOM_ID, Some(root_id), None).unwrap();
     assert_eq!(replies.len(), 1);
@@ -550,14 +553,14 @@ fn current_and_incremental_index_updates_tolerate_retirement_failure() {
     ensure_current(&archive, &before, &before.rooms().unwrap(), None).unwrap();
     let reader = Reader::open(&root, None).unwrap();
     let path = index_root(&root);
-    let old = generation(&path, reader.revision.generation);
+    let old = generation(&path, reader.revision().generation);
     rebuild(&root, &path, &before, &before.rooms().unwrap(), None).unwrap();
     assert!(old.is_dir());
     assert_eq!(search_count(&reader, "original"), 1);
     drop(reader);
 
     let active = pointer(&path).unwrap().unwrap();
-    let revision = Reader::open(&root, None).unwrap().revision;
+    let revision = Reader::open(&root, None).unwrap().revision();
     let permissions = fs::metadata(&old).unwrap().permissions();
     fs::set_permissions(&old, fs::Permissions::from_mode(0o500)).unwrap();
     let already_current = ensure_current(&archive, &before, &before.rooms().unwrap(), None);
@@ -566,7 +569,7 @@ fn current_and_incremental_index_updates_tolerate_retirement_failure() {
     }
     already_current.unwrap();
     assert_eq!(pointer(&path).unwrap(), Some(active));
-    assert_eq!(Reader::open(&root, None).unwrap().revision, revision);
+    assert_eq!(Reader::open(&root, None).unwrap().revision(), revision);
 
     let run = archive.start(&rooms, false, None).unwrap();
     archive
@@ -592,15 +595,18 @@ fn current_and_incremental_index_updates_tolerate_retirement_failure() {
     updated.unwrap();
     assert_eq!(pointer(&path).unwrap(), Some(active));
     let reader = Reader::open(&root, None).unwrap();
-    assert!(reader.revision.same_generation(revision));
-    assert_ne!(reader.revision, revision);
+    assert!(reader.revision().same_generation(revision));
+    assert_ne!(reader.revision(), revision);
     assert_eq!(ids(&reader, &ROOM_ID), expected(&["$original", "$new"]));
     assert_eq!(search_count(&reader, "new"), 1);
 
     ensure_current(&archive, &current, &current.rooms().unwrap(), None).unwrap();
     assert!(!old.exists());
     assert_eq!(pointer(&path).unwrap(), Some(active));
-    assert_eq!(Reader::open(&root, None).unwrap().revision, reader.revision);
+    assert_eq!(
+        Reader::open(&root, None).unwrap().revision(),
+        reader.revision()
+    );
 }
 
 #[test]
@@ -694,7 +700,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     advance_to(&archive, &publication, &current, None).unwrap();
     eprintln!("fixture one-room update: {:.2?}", start.elapsed());
     let reader = Reader::open(&root, None).unwrap();
-    assert_ne!(previous_reader.revision, reader.revision);
+    assert_ne!(previous_reader.revision(), reader.revision());
     assert_eq!(
         reader
             .rooms()
@@ -719,7 +725,7 @@ fn published_deltas_match_rebuild_and_recover_after_interruption() {
     drop(archive);
     rebuild_local(&root, None).unwrap();
     let fresh = Reader::open(&root, None).unwrap();
-    assert_ne!(fresh.revision.generation, reader.revision.generation);
+    assert_ne!(fresh.revision().generation, reader.revision().generation);
     assert!(generation(&index_root(&root), previous_gen.generation).is_dir());
     assert_eq!(complete, ids(&fresh, &ROOM_ID));
     assert_eq!(rooms_after_delta, fresh.rooms().unwrap());
@@ -915,4 +921,376 @@ fn typed_catalog_preserves_existing_serialized_format() {
     assert_eq!(catalog.stamp.identity.archive_id, archive_id);
     assert_eq!(catalog.stamp.revision, revision);
     assert_eq!(serde_json::to_value(catalog).unwrap(), value);
+}
+
+fn publish_message(archive: &mut Archive, id: &str, timestamp: i64) -> Publication {
+    let run = archive
+        .start(&[room(&ROOM_ID, "Main", Membership::Joined)], false, None)
+        .unwrap();
+    archive
+        .commit_page(
+            &run,
+            &ROOM_ID,
+            &[message(&ROOM_ID, id, timestamp, "fixture")],
+            None,
+        )
+        .unwrap();
+    archive.publish_fixture(&run).unwrap()
+}
+
+fn replace_catalog(root: &Path, data: &[u8]) {
+    let path = index_root(root);
+    let active = pointer(&path).unwrap().unwrap();
+    let mut writer =
+        xapian::Writer::open(&generation(&path, active.generation).join("db"), false).unwrap();
+    let transaction = writer.begin().unwrap();
+    transaction.metadata(METADATA, data).unwrap();
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn inspection_and_update_plans_distinguish_identity_revision_and_damage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let first = publish_message(&mut archive, "$first", 1);
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    let inspect = |stamp: &PublishedStamp| inspect_index(&root, stamp).unwrap();
+    assert!(matches!(inspect(&first.stamp), IndexState::Missing));
+    assert!(matches!(
+        update_plan(inspect(&first.stamp), Some(&first)).unwrap(),
+        UpdatePlan::Rebuild
+    ));
+    advance_to(&archive, &first, &snapshot, None).unwrap();
+    assert!(matches!(
+        update_plan(inspect(&first.stamp), Some(&first)).unwrap(),
+        UpdatePlan::Current(_)
+    ));
+    assert!(Reader::open(&root, Some("@bob:example.test")).is_err());
+
+    let second = publish_message(&mut archive, "$second", 2);
+    assert!(matches!(inspect(&second.stamp), IndexState::Stale(_)));
+    assert!(matches!(
+        update_plan(inspect(&second.stamp), Some(&second)).unwrap(),
+        UpdatePlan::Incremental(..)
+    ));
+    let third = publish_message(&mut archive, "$third", 3);
+    let current = archive.published_snapshot().unwrap().unwrap();
+    assert_ne!(second.stamp, third.stamp);
+    assert!(matches!(
+        update_plan(inspect(&third.stamp), Some(&third)).unwrap(),
+        UpdatePlan::Rebuild
+    ));
+    let old = Reader::open(&root, None);
+    assert!(old.is_err());
+    let path = index_root(&root);
+    let original = pointer(&path).unwrap().unwrap();
+    let cancelled = AtomicBool::new(true);
+    assert!(advance_to(&archive, &third, &current, Some(&cancelled)).is_err());
+    assert_eq!(pointer(&path).unwrap(), Some(original));
+    advance_to(&archive, &third, &current, None).unwrap();
+    assert_ne!(pointer(&path).unwrap(), Some(original));
+    let accessible = Reader::open(&root, None).unwrap();
+    assert_eq!(
+        ids(&accessible, &ROOM_ID),
+        expected(&["$first", "$second", "$third"])
+    );
+    drop(accessible);
+
+    for (account, homeserver) in [
+        (Some("@bob:example.test"), None),
+        (None, Some("https://other.test/")),
+    ] {
+        let mut catalog = Catalog::from(&third.stamp);
+        if let Some(account) = account {
+            catalog.stamp.identity.account = account.try_into().unwrap();
+        }
+        if let Some(homeserver) = homeserver {
+            catalog.stamp.identity.homeserver = homeserver.into();
+        }
+        replace_catalog(&root, &serde_json::to_vec(&catalog).unwrap());
+        assert!(matches!(
+            inspect(&third.stamp),
+            IndexState::ForeignAccount(_)
+        ));
+        assert!(advance_to(&archive, &third, &current, None).is_err());
+        assert!(Reader::open(&root, None).is_err());
+    }
+
+    let mut catalog = Catalog::from(&third.stamp);
+    catalog.stamp.identity.archive_id = Uuid::new_v4();
+    replace_catalog(&root, &serde_json::to_vec(&catalog).unwrap());
+    assert!(matches!(inspect(&third.stamp), IndexState::Incompatible(_)));
+    advance_to(&archive, &third, &current, None).unwrap();
+    replace_catalog(&root, b"not JSON");
+    assert!(matches!(inspect(&third.stamp), IndexState::Unusable(_)));
+    assert!(Reader::open(&root, None).is_err());
+    advance_to(&archive, &third, &current, None).unwrap();
+    fs::write(path.join("current.json"), b"{").unwrap();
+    assert!(matches!(inspect(&third.stamp), IndexState::Unusable(_)));
+    assert!(Reader::open(&root, None).is_err());
+    advance_to(&archive, &third, &current, None).unwrap();
+    assert!(matches!(inspect(&third.stamp), IndexState::Current(_)));
+    assert_eq!(
+        ids(&Reader::open(&root, None).unwrap(), &ROOM_ID),
+        expected(&["$first", "$second", "$third"])
+    );
+}
+
+#[test]
+fn consistent_read_modes_handle_generation_changes_and_published_staleness() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let first = publish_message(&mut archive, "$first", 1);
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, &first, &snapshot, None).unwrap();
+    let path = index_root(&root);
+    let mut calls = 0;
+    let latest = consistent_read(
+        &root,
+        None,
+        ReadMode::Latest,
+        || Ok(()),
+        |reader| {
+            calls += 1;
+            let revision = reader.revision();
+            if calls == 1 {
+                rebuild(&root, &path, &snapshot, &first.rooms, None)?;
+            }
+            Ok(revision)
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(latest, Reader::open(&root, None).unwrap().revision());
+    let mut calls = 0;
+    let error = consistent_read(
+        &root,
+        None,
+        ReadMode::Continuation(latest),
+        || Ok(()),
+        |_| {
+            calls += 1;
+            rebuild(&root, &path, &snapshot, &first.rooms, None)?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(matches!(
+        error.downcast_ref::<ReadFailure>(),
+        Some(ReadFailure::StaleContinuation)
+    ));
+
+    let mut emitted = Vec::new();
+    let error = stream_read(
+        &root,
+        None,
+        |reader, emit| {
+            let revision = reader.revision();
+            let old = generation(&path, revision.generation);
+            emit(&revision)?;
+            rebuild(&root, &path, &snapshot, &first.rooms, None)?;
+            assert!(old.is_dir());
+            assert_eq!(reader.message_count()?, 1);
+            emit(&reader.revision())?;
+            Ok(Some(revision))
+        },
+        |revision| {
+            emitted.push(*revision);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(emitted[0], emitted[1]);
+    assert!(matches!(
+        error.downcast_ref::<ReadFailure>(),
+        Some(ReadFailure::Changed)
+    ));
+
+    let mut emitted = false;
+    assert!(
+        stream_read(
+            &root,
+            None,
+            |_, emit| {
+                rebuild(&root, &path, &snapshot, &first.rooms, None)?;
+                emit(&())?;
+                Ok(None)
+            },
+            |_| {
+                emitted = true;
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert!(!emitted);
+
+    let original = Reader::open(&root, None).unwrap().revision();
+    let publication = publish_message(&mut archive, "$new", 2);
+    let error = consistent_read::<()>(
+        &root,
+        None,
+        ReadMode::Continuation(original),
+        || Ok(()),
+        |_| unreachable!(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ReadFailure>(),
+        Some(ReadFailure::StaleContinuation)
+    ));
+    let current = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, &publication, &current, None).unwrap();
+    assert_eq!(
+        consistent_read(
+            &root,
+            None,
+            ReadMode::Latest,
+            || Ok(()),
+            Reader::message_count
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn room_catalog_is_reused_within_filtered_read_and_not_across_revisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let first = publish_message(&mut archive, "$first", 1);
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, &first, &snapshot, None).unwrap();
+    consistent_read(
+        &root,
+        None,
+        ReadMode::Latest,
+        || Ok(()),
+        |reader| {
+            let before = reader.room_catalog(|| Ok(()))?;
+            assert_eq!(search_count(reader, "room:Main from:alice"), 1);
+            let mut checks = 0;
+            let after = reader.room_catalog(|| {
+                checks += 1;
+                Ok(())
+            })?;
+            assert_eq!(checks, 1);
+            assert!(std::ptr::eq(before, after));
+            assert_eq!(after.label(&ROOM_ID), Some("Main"));
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let run = archive
+        .start(
+            &[room(&ROOM_ID, "Renamed", Membership::Joined)],
+            false,
+            None,
+        )
+        .unwrap();
+    archive.commit_page(&run, &ROOM_ID, &[], None).unwrap();
+    let publication = archive.publish_fixture(&run).unwrap();
+    assert!(publication.event_rooms.is_empty());
+    let current = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, &publication, &current, None).unwrap();
+    consistent_read(
+        &root,
+        None,
+        ReadMode::Latest,
+        || Ok(()),
+        |reader| {
+            assert_eq!(search_count(reader, "room:Renamed"), 1);
+            assert_eq!(
+                reader.room_catalog(|| Ok(()))?.label(&ROOM_ID),
+                Some("Renamed")
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "synthetic many-room read benchmark"]
+fn many_room_consistent_reads_benchmark() {
+    use std::hint::black_box;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("archive");
+    let mut archive = Archive::open(&root, ACCOUNT, HOMESERVER).unwrap();
+    let members = (0..1024)
+        .map(|i| {
+            (
+                format!("@member{i}:example.test").try_into().unwrap(),
+                format!("Member display name {i}"),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let rooms = (0..96)
+        .map(|i| {
+            let id: OwnedRoomId = format!("!room{i}:example.test").try_into().unwrap();
+            let mut info = room(&id, &format!("Example room {i}"), Membership::Joined);
+            info.member_names = members.clone();
+            info
+        })
+        .collect::<Vec<_>>();
+    let run = archive.start(&rooms, false, None).unwrap();
+    for info in &rooms {
+        archive.commit_page(&run, &info.id, &[], None).unwrap();
+    }
+    let publication = archive.publish_fixture(&run).unwrap();
+    let snapshot = archive.published_snapshot().unwrap().unwrap();
+    advance_to(&archive, &publication, &snapshot, None).unwrap();
+
+    const ITERATIONS: u32 = 10;
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let snapshot = PublishedSnapshot::load(&root, None).unwrap().unwrap();
+        assert_eq!(black_box(snapshot.rooms().unwrap()).len(), rooms.len());
+    }
+    let full = start.elapsed() / ITERATIONS;
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        assert_eq!(
+            black_box(lifecycle::require_stamp(&root, None).unwrap()),
+            publication.stamp
+        );
+    }
+    let stamp = start.elapsed() / ITERATIONS;
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        assert_eq!(
+            consistent_read(
+                &root,
+                None,
+                ReadMode::Latest,
+                || Ok(()),
+                Reader::message_count
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let read = start.elapsed() / ITERATIONS;
+    let reader = Reader::open(&root, None).unwrap();
+    let start = Instant::now();
+    let catalog = reader.room_catalog(|| Ok(())).unwrap();
+    let load = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        assert!(std::ptr::eq(
+            catalog,
+            reader.room_catalog(|| Ok(())).unwrap()
+        ));
+    }
+    let reuse = start.elapsed() / ITERATIONS;
+    eprintln!(
+        "96 rooms × 1024 members: full SQLite snapshot + rooms {full:.2?}; stamp {stamp:.2?}; complete consistent count read {read:.2?}; indexed room catalog load {load:.2?}; reuse {reuse:.2?}"
+    );
 }

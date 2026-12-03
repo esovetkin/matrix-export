@@ -78,7 +78,9 @@ These commands work offline using `--config` and `--output`. With an explicit ou
 
 The Xapian index is stored under `<output>/search/`. Treat it as private because readable messages from encrypted rooms are searchable. If the archive publishes before indexing finishes or indexing fails, local searches report a stale index. A subsequent sync or `matrix-export index rebuild` repairs it from the published archive. Failure to remove retired index generations after a successful build or update produces a warning without invalidating the current index.
 
-Search requires index format v7. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it.
+Search requires index format v7. Use `matrix-export index rebuild` to rebuild an older index offline from a current archive, or let the next sync rebuild it. Synchronization reuses an already-current index without writing it, applies a delta only if the index matches the exact previous publication, and otherwise rebuilds a generation. An index for another account or homeserver requires explicit repair rather than automatic replacement.
+
+Search validates the lightweight archive stamp and Xapian generation/native revision before and after each consistent read. Non-streaming reads may retry before returning a result; MCP continuations require their original revision. CLI streaming keeps one leased reader, validates before its first batch and at completion, and reports an index change rather than restarting the stream. Retired generations remain available to readers until their leases are released. Room metadata is loaded lazily and reused only within that read.
 
 ## Search from an agent with MCP
 

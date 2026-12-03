@@ -68,7 +68,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         .collect::<Vec<_>>();
     archive.commit_page(&run, &room.id, &events, None).unwrap();
     let first = finish(&mut archive, &run);
-    let revision = search::Reader::open(&root, None).unwrap().revision;
+    let revision = search::Reader::open(&root, None).unwrap().revision();
     for i in 0..32 {
         let token = format!("checkpoint-{i}");
         let changes = BTreeMap::from([(room.id.clone(), vec![message(&room, "$history0", 0)])]);
@@ -92,7 +92,7 @@ fn token_only_sync_keeps_revision_and_one_event_baseline() {
         );
     }
     assert_eq!(
-        search::Reader::open(&root, None).unwrap().revision,
+        search::Reader::open(&root, None).unwrap().revision(),
         revision
     );
     room.name = Some("Renamed".into());
@@ -166,7 +166,7 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
             .commit_page(&run, &room.id, &events(Some(count)), None)
             .unwrap();
         let initial = finish(&mut archive, &run);
-        let index_revision = search::Reader::open(&root, None).unwrap().revision;
+        let index_revision = search::Reader::open(&root, None).unwrap().revision();
         let stored_record = |archive: &Archive| -> String {
             archive
                 .db
@@ -246,7 +246,7 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
                 Some(token.as_str())
             );
             assert_eq!(
-                search::Reader::open(&root, None).unwrap().revision,
+                search::Reader::open(&root, None).unwrap().revision(),
                 index_revision
             );
         }
@@ -267,7 +267,7 @@ fn thread_count_fallback_key_order_does_not_change_revision_or_index() {
         assert_eq!(stored_record(&archive), reordered);
         assert!(publication.event_rooms.is_empty());
         assert_eq!(
-            search::Reader::open(&root, None).unwrap().revision,
+            search::Reader::open(&root, None).unwrap().revision(),
             index_revision
         );
 
@@ -2028,7 +2028,7 @@ fn publication_results_distinguish_metadata_changes_events_and_deletions() {
     assert_eq!(initial.event_rooms, initial.changed_rooms);
     assert_eq!(initial.rooms, old_snapshot.rooms().unwrap());
     assert!(!initial.partial());
-    let first_index = search::Reader::open(&root, None).unwrap().revision;
+    let first_index = search::Reader::open(&root, None).unwrap().revision();
     let run = archive.start(&rooms, false, None).unwrap();
     for room in &rooms {
         archive.commit_page(&run, &room.id, &[], None).unwrap();
@@ -2039,7 +2039,7 @@ fn publication_results_distinguish_metadata_changes_events_and_deletions() {
     assert!(unchanged.changed_rooms.is_empty() && unchanged.event_rooms.is_empty());
     assert_eq!(
         first_index,
-        search::Reader::open(&root, None).unwrap().revision
+        search::Reader::open(&root, None).unwrap().revision()
     );
     drop(snapshot);
 
@@ -2057,7 +2057,7 @@ fn publication_results_distinguish_metadata_changes_events_and_deletions() {
     assert!(search::advance_to(&archive, &initial, &current, None).is_err());
     search::advance_to(&archive, &metadata, &current, None).unwrap();
     let reader = search::Reader::open(&root, None).unwrap();
-    assert!(reader.revision.same_generation(first_index));
+    assert!(reader.revision().same_generation(first_index));
     assert_eq!(
         reader
             .rooms()
@@ -2581,7 +2581,7 @@ fn published_v7_archive_and_current_index_remain_readable_before_upgrade() {
     let snapshot = finish(&mut archive, &run);
     let stamp = snapshot.stamp().clone();
     drop(snapshot);
-    let revision = search::Reader::open(&root, None).unwrap().revision;
+    let revision = search::Reader::open(&root, None).unwrap().revision();
     downgrade_pending_v7(&archive.db);
     archive.db.pragma_update(None, "user_version", 7).unwrap();
     drop(archive);
@@ -2591,7 +2591,7 @@ fn published_v7_archive_and_current_index_remain_readable_before_upgrade() {
         stamp
     );
     assert_eq!(
-        search::Reader::open(&root, None).unwrap().revision,
+        search::Reader::open(&root, None).unwrap().revision(),
         revision
     );
     let archive = Archive::open(&root, ACCOUNT, SERVER).unwrap();
@@ -2600,7 +2600,7 @@ fn published_v7_archive_and_current_index_remain_readable_before_upgrade() {
         &stamp
     );
     assert_eq!(
-        search::Reader::open(&root, None).unwrap().revision,
+        search::Reader::open(&root, None).unwrap().revision(),
         revision
     );
     assert_eq!(

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedUserId, RoomId};
 
 use super::{
     Message, Room,
@@ -202,7 +202,7 @@ impl<'a> SearchQuery<'a> {
             })
     }
 
-    pub fn filter_rooms(&self, mut rooms: Vec<Room>) -> Vec<Room> {
+    pub fn filter_rooms<'r>(&self, rooms: &'r [Room]) -> Vec<&'r Room> {
         let exact_ids: BTreeSet<_> = self
             .rooms
             .iter()
@@ -214,22 +214,24 @@ impl<'a> SearchQuery<'a> {
                 _ => None,
             })
             .collect();
-        rooms.retain(|room| {
-            self.rooms.iter().all(|filter| match filter {
-                RoomFilter::Id {
-                    id,
-                    name_fallback: Some(name),
-                } if !exact_ids.contains(id.as_str()) => {
-                    normalize_name(room.label()).contains(name)
-                }
-                RoomFilter::Id { id, .. } => room.info.id.as_str() == id,
-                RoomFilter::Name(name) => normalize_name(room.label()).contains(name),
-            })
-        });
         rooms
+            .iter()
+            .filter(|room| {
+                self.rooms.iter().all(|filter| match filter {
+                    RoomFilter::Id {
+                        id,
+                        name_fallback: Some(name),
+                    } if !exact_ids.contains(id.as_str()) => {
+                        normalize_name(room.label()).contains(name)
+                    }
+                    RoomFilter::Id { id, .. } => room.info.id.as_str() == id,
+                    RoomFilter::Name(name) => normalize_name(room.label()).contains(name),
+                })
+            })
+            .collect()
     }
 
-    pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<OwnedRoomId, Room>) -> bool {
+    pub fn matches_sender(&self, message: &Message, rooms: &BTreeMap<&RoomId, &Room>) -> bool {
         let mut identity = None;
         self.senders.iter().all(|filter| match filter {
             SenderFilter::Id(id) => message.sender == id.as_str(),
@@ -237,7 +239,7 @@ impl<'a> SearchQuery<'a> {
                 .get_or_insert_with(|| {
                     let sender = message.sender.to_lowercase();
                     rooms
-                        .get(&message.room_id)
+                        .get(&*message.room_id)
                         .and_then(|room| member_name(room, &message.sender))
                         .map(|name| format!("{} ({sender})", normalize_name(name)))
                         .unwrap_or(sender)
